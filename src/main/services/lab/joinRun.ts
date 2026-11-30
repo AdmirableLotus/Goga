@@ -356,7 +356,13 @@ export async function sendJoin(id: string, opts: JoinSendOptions = {}): Promise<
     proposal.status = 'refused'
     return refusal('No Brave session is attached, so nothing was sent. Open Brave for Cantina first.')
   }
-  if (driver.state() !== 'open') {
+  // The signed-in check is about a real host: the point is that the request goes out inside the
+  // session the user signed in to by hand. A request to this machine (127.0.0.1) needs no sign-in
+  // at all, and refusing it as "not signed in" blocked the local reproduction for no reason.
+  const isLoopback = (() => {
+    try { return ['127.0.0.1', '::1', 'localhost'].includes(new URL(proposal.url).hostname.toLowerCase()) } catch { return false }
+  })()
+  if (!isLoopback && driver.state() !== 'open') {
     proposal.status = 'refused'
     audit('blocked', `joining send refused: ${proposal.targetHost} — the Brave session is not signed in (${driver.label?.() ?? 'own profile'})`)
     publishEntry('stop', 'Not signed in', NOT_SIGNED_IN)

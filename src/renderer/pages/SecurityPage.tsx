@@ -226,6 +226,19 @@ export default function SecurityPage({ onNavigate }: { onNavigate?: (dest: Desti
                 <p className="g-caption" style={{ marginBottom: 0 }}>
                   Looking for remote debugging on port {brave.debugPort}. Brave must be started with{' '}
                   <code className="g-mono">--remote-debugging-port={brave.debugPort}</code> for Goga to attach.
+                  A Brave that is already open cannot be given that port afterwards: close every window and start
+                  it again from a shortcut whose Target ends with that flag.
+                </p>
+              )}
+              {brave.mode === 'everyday' && brave.debugPort && (
+                <p className="g-caption" style={{ marginBottom: 0 }}>
+                  One caveat, in Chromium 136 and later, which Brave follows: the debugging port is ignored when
+                  Brave starts on its <strong>default</strong> profile folder. Add an explicit{' '}
+                  <code className="g-mono">--user-data-dir=&quot;C:\Brave Goga&quot;</code> beside the port flag as well.
+                  That folder is a separate profile, so you sign in to Cantina in it yourself, by hand — Goga never
+                  enters a password, a code or a CAPTCHA. Check it yourself: with Brave started that way,{' '}
+                  <code className="g-mono">http://127.0.0.1:{brave.debugPort}/json/version</code> answers with a line
+                  naming Brave.
                 </p>
               )}
               {brave.tab && (

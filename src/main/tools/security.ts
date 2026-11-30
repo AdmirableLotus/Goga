@@ -1,6 +1,6 @@
 import { ToolRegistry } from './registry'
 import { decideScope, forbiddenTarget, parseTarget } from '../services/security/scope'
-import { activeProgram, addFinding, addProgram, audit, issueGrant, listFindings, listPrograms, readAudit, setActiveProgram } from '../services/security/store'
+import { activeProgram, addFinding, addProgram, audit, issueGrant, listFindings, listPrograms, readAudit, setActiveProgram, storeSummary } from '../services/security/store'
 import { importBugcrowd, importHackerOne, listHackerOnePrograms } from '../services/security/programs'
 import { probe, reflectionReport } from '../services/security/probe'
 import { curriculum, lessonById } from '../services/security/curriculum'
@@ -60,6 +60,35 @@ function renderTool(t: ToolReference): string {
   ].join('\n')
 }
 
+
+reg.register({
+  name: 'security.storeSummary',
+  description: 'What Goga\'s own security store holds on this machine, read from the store file: every imported program with its name, platform, handle and asset counts, how many audit entries there are, how many draft findings, and which program is active. Use this to answer any question about "your security store", "your imported programs" or "your data" — never from memory. Read-only.',
+  parameters: { type: 'object', properties: {} },
+  riskLevel: 'low', reversible: true, category: 'memory',
+}, async () => {
+  try {
+    const s = storeSummary()
+    if (!s.programCount && !s.auditCount) {
+      return { success: true, data: 'The security store on this machine is empty: no program has been imported and there is no audit history yet.' }
+    }
+    const lines = [
+      `The security store on this machine holds ${s.programCount} imported program(s) and ${s.auditCount} audit entr${s.auditCount === 1 ? 'y' : 'ies'}${s.findingCount ? `, plus ${s.findingCount} draft finding(s)` : ''}.`,
+      s.activeProgramName ? `Active program: ${s.activeProgramName}.` : 'No program is active, so every request would be refused.',
+      '',
+    ]
+    if (s.programCount) {
+      lines.push('Imported programs:')
+      for (const p of s.programs) {
+        lines.push(`  • ${p.name} (${p.source}, ${p.handle}) — ${p.assetCount} asset(s), ${p.eligibleCount} eligible for submission`)
+      }
+    } else {
+      lines.push('No program is imported.')
+    }
+    lines.push('', 'This is read from the store file itself. Reports in it stay drafts on this PC; nothing here has been submitted.')
+    return { success: true, data: lines.join('\n') }
+  } catch (err) { return failure(err) }
+})
 
 reg.register({
   name: 'security.scope',

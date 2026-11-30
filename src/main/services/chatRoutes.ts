@@ -20,6 +20,54 @@ export interface RouteCall {
 const DOMAIN = /\b((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:com|org|net|io|ai|dev|app|co|edu|gov|tv|me|us|uk|xyz|sh|so|gg|to|info|biz|cloud|site|tech|online|store|page|link|live|pro|one|run|world|zone|space|website|host|press|digital|agency|solutions|systems|network|tools|services|company|group|team|studio|design|works|media|labs|software|security|systems))\b/i
 
 /**
+ * "attach to brave" / "open brave for cantina" / "check the cantina sign-in".
+ *
+ * The Brave session was reachable only from the Security page's buttons, so a chat instruction
+ * couldn't attach or read the sign-in. This maps those sentences to the same three operations.
+ */
+export function parseBraveCommand(text: string): RouteCall | null {
+  const t = String(text ?? '').trim()
+  if (!t || t.length > 200) return null
+  const lower = t.toLowerCase()
+  if (!/\bbrave\b/.test(lower)) return null
+  // Keep it to the Cantina session: "open brave and google something" is browsing, not this.
+  if (/\b(sign(ed)? in|signed-in|check.*(sign|login)|am i signed)\b/.test(lower) && /\bcantina\b/.test(lower)) {
+    return { tool: 'brave.checkSignedIn', params: {}, intent: 'Checking the Cantina sign-in on the page Goga’s Brave tab is on' }
+  }
+  if (/\b(attach|connect)\b/.test(lower) && /\b(brave|cantina)\b/.test(lower)) {
+    return { tool: 'brave.attach', params: {}, intent: 'Attaching to the Brave Goga uses for Cantina' }
+  }
+  if (/\b(open|start)\b/.test(lower) && /\bbrave\b/.test(lower) && /\bcantina\b/.test(lower)) {
+    return { tool: 'brave.attach', params: {}, intent: 'Attaching to the Brave Goga uses for Cantina' }
+  }
+  return null
+}
+
+/**
+ * "what is in your security store" / "what programs have you imported" / "how many programs are
+ * in your store" / "list your imported bug bounty programs".
+ *
+ * This has to go to a tool that reads the store. A live chat answer invented two program names
+ * for it ("wstg-v4.2", "owasp-api-security-top-10") that the store has never held — the store
+ * holds five programmes with real asset counts, and 98 audit entries.
+ */
+export function parseStoreQuestion(text: string): RouteCall | null {
+  const t = String(text ?? '').trim()
+  if (!t || t.length > 300) return null
+  const lower = t.toLowerCase()
+  // A general security-knowledge question is about the world, not about what is stored here.
+  if (/^\s*(what|which|explain|describe|tell me about)\s+(is|are)?\s*(the\s+)?(owasp|wstg|top 10|xss|csrf|ssrf|sql|idor|a )/i.test(t)) return null
+  // It has to be about Goga's own stored records: "your store", "programs you imported",
+  // "what you have saved", "your audit log", "your findings".
+  const own = /\b(your|you've|you have|have you|did you|you hold)\b/i.test(lower)
+  const subject = /\b(store|imported|programs?|security data|audit|findings?|saved)\b/i.test(lower)
+  if (!own || !subject) return null
+  // "import programs for me" is an action; a store question asks what is already there.
+  if (/^\s*(import|add|load|open|check|scan|test)\b/i.test(t)) return null
+  return { tool: 'security.storeSummary', params: {}, intent: 'What the security store holds on this machine' }
+}
+
+/**
  * "is status.coinbase.com in scope for coinbase" / "check api.example.com against the scope"
  * / "is that in scope?" (with a target named earlier — the caller supplies it).
  *

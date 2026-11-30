@@ -15,7 +15,7 @@ import { OllamaClient } from './ollamaClient'
 import { BRAIN_LOAD_WAIT_MS, LocalLlamaService } from './localLlama'
 import { DesktopAdapter } from '../adapters/desktop'
 import { TaskMemoryService } from './taskMemory'
-import { FailureCycleTracker, isTaskTimedOut, TaskTimeoutController, TurnDeduplicator, canonicalizeParams, describeDone, isRepeatableLookup, REPEAT_LIMIT, stepOutput, MAX_RECOVERY, MAX_EQUIVALENT_FAILURES, OVERALL_TASK_TIMEOUT_MS, isPreconditionFailure, preconditionNextStep, refusalText } from './agentResilience'
+import { FailureCycleTracker, isTaskTimedOut, TaskTimeoutController, TurnDeduplicator, canonicalizeParams, describeDone, isRepeatableLookup, REPEAT_LIMIT, stepOutput, MAX_RECOVERY, MAX_EQUIVALENT_FAILURES, OVERALL_TASK_TIMEOUT_MS, isPreconditionFailure, preconditionNextStep, refusalText, failureReply } from './agentResilience'
 import { nanoid } from '../utils/nanoid'
 import { plannerDiagnostic, redactDiagnosticText } from './plannerDiagnostics'
 import { VerificationEngine } from './verificationEngine'
@@ -511,7 +511,14 @@ export class AgentLoop {
           this.log.warn(`Step ${i + 1} failed/unverified (attempt ${recoveryAttempts}/${MAX_RECOVERY}, cycle ${cycleTracker.count(toolCall.tool, toolCall.params, failure)}/${MAX_EQUIVALENT_FAILURES})`)
 
           if (cycled) {
-            finalReply = `I kept hitting the same failure (${toolCall.tool}: ${failure}) and stopped instead of looping. Try giving me a more specific instruction.`
+            // The number in the sentence is the number of times this exact step actually ran and
+            // failed — not a guess, and not the loop's own counters. The earlier wording said
+            // "I kept hitting the same failure" over a single attempt, and closed with advice
+            // about a more specific instruction when the instruction had been specific and a
+            // closed port was the real blocker.
+            const ran = completedSteps.filter(st => st.tool === toolCall.tool
+              && (!st.result.success || st.check?.outcome === 'failed')).length
+            finalReply = failureReply({ tool: toolCall.tool, failure, attempts: ran })
             this.setState({ status: 'error', error: 'repeated_failure_cycle' })
             break
           }

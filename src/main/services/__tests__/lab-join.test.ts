@@ -345,6 +345,22 @@ describe('reflection is never execution', () => {
     expect(result.caveat).toBe(NOT_SIGNED_IN)
     expect(driver.visits).toHaveLength(0)
   })
+
+  it('does not apply the sign-in gate to the local reproduction on 127.0.0.1', async () => {
+    // A request to this machine needs no Cantina session, and refusing it as "not signed in"
+    // blocked the local proof for no reason.
+    const { prepareJoin, decideJoin, sendJoin } = await import('../lab/joinRun')
+    const prepared = prepareJoin({ root: tmp, file: 'sink.php', targetUrl: 'http://127.0.0.1:8080/sink?v={payload}' })
+    const id = prepared.attempt!.id
+    expect(decideJoin(id, true).ok).toBe(true)
+    const driver = fakeDriver('Local reflection test', `You searched for ${prepared.attempt!.payload}`, 'login-required')
+    const result = await sendJoin(id, { driver })
+    expect(result.sent).toBe(true)
+    expect(result.reflected).toBe(true)
+    expect(result.executed).toBe(false)
+    expect(result.observationContext).toMatch(/reflected, not executed/i)
+    expect(driver.visits).toHaveLength(1)
+  })
 })
 
 describe('the promotion keeps the source evidence line', () => {

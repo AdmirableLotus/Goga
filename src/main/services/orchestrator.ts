@@ -53,7 +53,7 @@ import { classifyRunRequest, refusalFor, VERDICT_LABEL } from './security/toolbo
 import {
   parseScopeQuestion, parseLocalReview, looksLikeLocalReview, parseVenueCommand, parseMarketsCommand,
   parseBusinessPrepare, parseMonitorCommand, parseEvolutionDecision, parseDeveloperCommand,
-  parseLocalRootCommand,
+  parseLocalRootCommand, parseStoreQuestion, parseBraveCommand,
 } from './chatRoutes'
 import { findWordPressCopies, rememberedRoot, rememberRoot } from './localTarget'
 import { XSS_REQUEST, decideXssRoute } from './lab/xssRoute'
@@ -1084,6 +1084,16 @@ export class OrchestratorService {
    * only by pressing a button on a page.
    */
   private directRoute(content: string): { calls: { tool: string; params: Record<string, unknown> }[]; intent: string } | null {
+    // "what is in your security store" — read the store, never answer from the model. A live
+    // chat answer invented two program names for this question; the store has five, with real
+    // asset counts, and 98 audit entries.
+    const store = parseStoreQuestion(content)
+    if (store) return { calls: [{ tool: store.tool, params: store.params }], intent: store.intent }
+    // "attach to brave" / "check the cantina sign-in" — the Security page's Brave buttons, from
+    // chat, so a run that can't attach can be told to attach rather than only window-shop.
+    const brave = parseBraveCommand(content)
+    if (brave) return { calls: [{ tool: brave.tool, params: brave.params }], intent: brave.intent }
+
     // "do one xss bounty for me" - an XSS is proven from source, never from a scan. A live run
     // reached lab.scan three times against a target id that was never declared. This route is
     // checked first, because it is the only one that can produce evidence.

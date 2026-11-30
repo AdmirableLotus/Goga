@@ -186,6 +186,40 @@ export function readAudit(limit = 100): SecurityAuditEntry[] {
 }
 
 /**
+ * What the store on this machine actually holds, as counts.
+ *
+ * A question like "what is in your security store" has one right answer and it is on disk, not
+ * in a language model's imagination. This returns the counts themselves so the reply can be
+ * checked against them — a previous chat answer invented two program names ("wstg-v4.2",
+ * "owasp-api-security-top-10") that this store has never held.
+ */
+export interface StoreSummary {
+  programs: { id: string; name: string; handle: string; source: string; assetCount: number; eligibleCount: number }[]
+  programCount: number
+  auditCount: number
+  findingCount: number
+  activeProgramId: string | null
+  activeProgramName: string | null
+}
+
+export function storeSummary(): StoreSummary {
+  const s = load()
+  const active = s.activeProgramId ? s.programs.find(p => p.id === s.activeProgramId) ?? null : null
+  return {
+    programs: s.programs.map(p => ({
+      id: p.id, name: p.name, handle: p.handle, source: p.source,
+      assetCount: p.assets.length,
+      eligibleCount: p.assets.filter(a => a.eligibleForSubmission).length,
+    })),
+    programCount: s.programs.length,
+    auditCount: s.audit.length,
+    findingCount: s.findings.length,
+    activeProgramId: s.activeProgramId,
+    activeProgramName: active ? active.name : null,
+  }
+}
+
+/**
  * Requests the user has approved, by an opaque id. A grant is single-use and expires in
  * five minutes; the tool that sends a request must present one that matches its exact
  * target and method.
