@@ -13,6 +13,7 @@ import { AutoTrader, DEFAULT_AUTO_RULES, learningReport } from './services/tradi
 import { initGapJournal } from './services/gapJournal'
 import { messageOwnerOnPhone } from './services/telegram'
 import { alpacaKeys, marketData, paperTrading, tradingLimits } from './services/trading/desk'
+import { limits as brokerLimits, readState as brokerRiskState, tradingDay as brokerTradingDay } from './services/broker/risk'
 
 /**
  * Sleep mode: closing the window puts Goga in the tray by the clock instead of quitting.
@@ -94,7 +95,18 @@ export function startSleepMode(getWindow: () => BrowserWindow | null, createWind
   autoTrader = new AutoTrader({
     dir: userData,
     enabled: () => settings().autoTradeEnabled ?? false,
-    rules: () => ({ ...DEFAULT_AUTO_RULES, maxPositionPct: tradingLimits().maxPositionPct, dailyLossPct: tradingLimits().dailyLossPct }),
+    rules: () => ({
+      ...DEFAULT_AUTO_RULES,
+      maxPositionPct: tradingLimits().maxPositionPct,
+      dailyLossPct: tradingLimits().dailyLossPct,
+      // The same per-order cap the broker path applies, read from the same setting.
+      maxOrderNotional: brokerLimits().maxOrderNotional,
+    }),
+    // The kill switch and the daily-loss halt both stop this loop, not just the manual path.
+    halted: () => {
+      const s = brokerRiskState()
+      return s.halted || s.lossHaltDay === brokerTradingDay()
+    },
     account: alpacaAccount,
     bars: async (symbol, tf) => (await marketData().bars(symbol, tf)).bars,
     stockOpen: () => paperTrading().stockMarketOpen(),

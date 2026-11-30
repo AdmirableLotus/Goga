@@ -17,8 +17,9 @@ const falling = (n: number): Bar[] => uptrend(n).map((b, i) => ({ ...b, c: 300 -
 const account = (positions: Position[] = [], over: Partial<AccountView> = {}): AccountView =>
   ({ name: 'Alpaca paper account', equity: 100_000, cash: 80_000, dayPnlPct: 0, positions, openOrders: [], ...over })
 
+const NO_CAP = { ...DEFAULT_AUTO_RULES, maxOrderNotional: 1_000_000 }
 const input = (over: Partial<AutoInput>): AutoInput =>
-  ({ account: account(), looks: [], state: emptyAutoState(), rules: DEFAULT_AUTO_RULES, stockOpen: true, now, ...over })
+  ({ account: account(), looks: [], state: emptyAutoState(), rules: NO_CAP, stockOpen: true, now, ...over })
 
 /** The first length of the uptrend at which a fresh buy signal appears. */
 function signalBars(): Bar[] {
@@ -79,6 +80,17 @@ describe('auto-trader', () => {
     expect(r.state.closed).toHaveLength(2)
     expect(r.state.open.SPY).toBeUndefined()
     expect(r.state.benched.SPY).toBeDefined()
+  })
+
+  it('skips an order larger than the per-order cap instead of placing it', () => {
+    const bars = signalBars()
+    const withCap = { ...DEFAULT_AUTO_RULES, maxOrderNotional: 50 }
+    const capped = decide(input({ looks: [{ symbol: 'SPY', market: 'stock', bars }], rules: withCap }))
+    expect(capped.actions).toEqual([])
+    // The skip is counted, so "the cap blocked it" is never mistaken for "no signal".
+    expect(capped.capSkipped).toBeGreaterThan(0)
+    // The same market with the cap lifted is a trade — so the cap is what refused it.
+    expect(decide(input({ looks: [{ symbol: 'SPY', market: 'stock', bars }] })).actions.length).toBeGreaterThan(0)
   })
 
   it('drops a strategy that loses money live', () => {

@@ -33,12 +33,14 @@ export interface AutoRules {
   maxOpen: number
   maxPositionPct: number
   dailyLossPct: number
+  /** Largest single order, in dollars — the same cap the broker's own path applies. */
+  maxOrderNotional: number
   /** Losses in a row on one symbol before it is benched, and for how long. */
   benchAfterLosses: number
   benchDays: number
 }
 
-export const DEFAULT_AUTO_RULES: AutoRules = { riskPct: 0.5, maxOpen: 3, maxPositionPct: 10, dailyLossPct: 3, benchAfterLosses: 2, benchDays: 7 }
+export const DEFAULT_AUTO_RULES: AutoRules = { riskPct: 0.5, maxOpen: 3, maxPositionPct: 10, dailyLossPct: 3, maxOrderNotional: 2000, benchAfterLosses: 2, benchDays: 7 }
 
 export interface AutoPosition { symbol: string; market: AutoMarket; strategy: Strategy; entry: number; stop: number; target: number; qty: number; openedAt: string; lastPnl: number; lastPnlPct: number }
 export interface AutoClosed { symbol: string; strategy: Strategy; pnl: number; pnlPct: number; closedAt: string; why: string }
@@ -96,11 +98,14 @@ function lossStreak(closed: AutoClosed[], sym: string): number {
  * One round of decisions. Pure: returns what to sell and buy and the state with closures
  * already recorded. New buys are added to the state by the caller only once they are placed.
  */
-export function decide(input: AutoInput): { actions: AutoAction[]; state: AutoState } {
+export function decide(input: AutoInput): { actions: AutoAction[]; state: AutoState; capSkipped: number } {
   const { account, looks, rules, stockOpen, now } = input
   const state: AutoState = { open: { ...input.state.open }, closed: [...input.state.closed], benched: { ...input.state.benched }, lastSummaryDay: input.state.lastSummaryDay }
   const held = new Map(account.positions.map(p => [key(p.symbol), p]))
   const actions: AutoAction[] = []
+  // Orders a signal produced but the per-order cap refused. Reported, because a cap that quietly
+  // blocks every trade looks exactly like a market with no signal.
+  let capSkipped = 0
 
   // Positions Goga opened: gone means the stop or target filled at the broker.
   for (const [sym, pos] of Object.entries(state.open)) {
@@ -123,7 +128,7 @@ export function decide(input: AutoInput): { actions: AutoAction[]; state: AutoSt
   // Entries.
   const selling = new Set(actions.flatMap(a => a.kind === 'sell' ? [key(a.symbol)] : []))
   let open = Object.keys(state.open).filter(s => !selling.has(s)).length
-  if (account.dayPnlPct <= -rules.dailyLossPct) return { actions, state }
+  if (account.dayPnlPct <= -rules.dailyLossPct) return { actions, state, capSkipped }
   let cash = account.cash
   const ideas = looks.flatMap(look => {
     const sym = key(look.symbol)
@@ -140,6 +145,10 @@ export function decide(input: AutoInput): { actions: AutoAction[]; state: AutoSt
     const qty = look.market === 'stock' ? Math.floor(plan.suggestedQty) : plan.suggestedQty
     const value = qty * plan.entry
     if (!(qty > 0) || value > cash) continue
+    // The per-order cap, checked here so the autonomous path cannot place a bigger order than
+    // the same account's broker path would allow. A plan that lands over it is skipped, not
+    // resized: a resized order is a different trade than the signal chose.
+    if (rules.maxOrderNotional > 0 && value > rules.maxOrderNotional) { capSkipped++; continue }
     // Whole cents: Alpaca refuses sub-penny stop and target prices.
     const stop = Math.round(plan.stop * 100) / 100
     const target = Math.round(plan.targets[1].price * 100) / 100
@@ -153,7 +162,7 @@ export function decide(input: AutoInput): { actions: AutoAction[]; state: AutoSt
     cash -= value
     open++
   }
-  return { actions, state }
+  return { actions, state, capSkipped }
 }
 
 const STRATEGIES_TEXT: Record<Strategy, string> = {
@@ -187,6 +196,8 @@ export function learningReport(state: AutoState): string {
 export interface AutoTraderDeps {
   dir: string
   enabled: () => boolean
+  /** The broker's kill switch and daily loss halt. A halted account trades nothing here either. */
+  halted: () => boolean
   rules: () => AutoRules
   account: () => Promise<AccountView | null>
   bars: (symbol: string, tf: Timeframe) => Promise<Bar[]>
@@ -233,6 +244,12 @@ export class AutoTrader {
   /** One round: look, decide, act. Never throws. */
   async run(): Promise<AutoAction[]> {
     if (this.running || !this.deps.enabled()) return []
+    // The kill switch halts this loop too. Before this, `halted` was read only by the manual
+    // broker path, so a user who pressed it still had Goga's own loop placing paper orders.
+    if (this.deps.halted()) {
+      this.deps.log.warn('Auto-trader: the kill switch is on, so this round placed nothing')
+      return []
+    }
     this.running = true
     try {
       const account = await this.deps.account()
@@ -246,7 +263,14 @@ export class AutoTrader {
           this.deps.log.warn(`Auto-trader: no bars for ${w.symbol} (${err instanceof Error ? err.message : String(err)})`)
         }
       }
-      const { actions, state } = decide({ account, looks, state: this.readState(), rules, stockOpen, now })
+      const { actions, state, capSkipped } = decide({ account, looks, state: this.readState(), rules, stockOpen, now })
+      if (capSkipped) {
+        // A refusal is worth saying out loud: the signal existed and the cap is what stopped it.
+        this.deps.log.warn(`Auto-trader: ${capSkipped} order(s) skipped, each larger than the $${rules.maxOrderNotional} per-order cap`)
+        this.tell('info', 'A signal was skipped by the order cap',
+          `${capSkipped} order(s) the strategies wanted were each larger than the $${rules.maxOrderNotional} per-order cap, so none was placed. `
+          + 'The cap is the limit set in Settings → Trading; raise it there if you want positions that size.')
+      }
       const done: AutoAction[] = []
       for (const action of actions) {
         try {
@@ -256,6 +280,10 @@ export class AutoTrader {
             recordClose(state, pos, pos.lastPnl, pos.lastPnlPct, now, action.why, rules)
             this.tell('info', `I sold ${action.symbol}`, `${action.why}. ${result} Result about ${money(pos.lastPnl)} (${pct(pos.lastPnlPct)}).`)
           } else {
+            if (this.deps.halted()) {
+              this.deps.log.warn(`Auto-trader: the kill switch came on, so ${action.position.symbol} was not bought`)
+              continue
+            }
             const result = await this.deps.order(action.order)
             state.open[key(action.position.symbol)] = action.position
             const p = action.position

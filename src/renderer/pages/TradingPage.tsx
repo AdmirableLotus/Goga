@@ -136,6 +136,31 @@ export default function TradingPage() {
           </>}
         />
 
+        {/* The two ways an order can happen, kept visibly apart: autonomous mode places its own
+            paper orders with no press; a chat or page order waits here for one. */}
+        <Card title="Two ways an order happens" sub="Autonomous paper trading never waits for you; a chat order always does">
+          <div className="g-inset" style={{ fontSize: 'var(--fs-caption)' }}>
+            <p style={{ margin: '2px 0' }}>
+              <strong>Autonomous paper mode</strong> — switched on in the tray menu (&quot;Let Goga trade on paper to learn&quot;).
+              When it is on, Goga backtests strategies on real bars and places its own orders in the
+              <strong> paper</strong> account, with a stop and a target on each one, and does not ask you first.
+              It cannot reach real money: the paper order path has one fixed address,
+              <span className="g-mono"> paper-api.alpaca.markets</span>, and there is no setting that changes it.
+              The kill switch and the daily-loss halt stop it the same as any manual order, and the
+              per-order cap, per-position cap and position count apply to it too.
+            </p>
+            <p style={{ margin: '2px 0' }}>
+              <strong>An order from chat, or from this page</strong> — prepared as an intent and pinned until you
+              approve that exact one. It appears under &quot;Waiting for your approval&quot; below. Nothing is sent
+              until you press send on that intent, and the approval works once.
+            </p>
+            <p style={{ margin: '2px 0' }}>
+              Paper results are not evidence of profit. Nothing here predicts the market, and a strategy that made
+              money on history is not a promise about tomorrow.
+            </p>
+          </div>
+        </Card>
+
         {error && <Alert kind="error">{error}</Alert>}
         {notice && <Alert kind="ok">{notice}</Alert>}
 
