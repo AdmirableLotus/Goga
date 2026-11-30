@@ -85,6 +85,21 @@ function riskIn(text: string): number | undefined {
   return m ? Number(m[1]) : undefined
 }
 
+/**
+ * A share quantity the user stated, e.g. "buy 1 share of AAPL", "buy 10 TSLA", "buy $500 of
+ * NVDA" (dollar amount side of it), "sell 2.5 BTC". Returns null when no size was named, so
+ * the plan uses risk-based sizing and says so.
+ */
+export function quantityIn(text: string): { qty?: number; notional?: number } | null {
+  const dollar = text.match(/\$\s?(\d+(?:\.\d+)?)\s*(?:of\b|worth\b)/i)
+  if (dollar) return { notional: Number(dollar[1]) }
+  const m = text.match(/\b(?:buy|bought|sell|short|long|purchase|get)\s+(\d+(?:\.\d+)?)\s*(?:shares?|units?|coins?|of)?\b/i)
+    ?? text.match(/\b(\d+(?:\.\d+)?)\s*(?:shares?|units?|coins?)\b/i)
+  if (!m) return null
+  const qty = Number(m[1])
+  return qty > 0 ? { qty } : null
+}
+
 const RECURRENCE = /\b(every (hour|day|morning|evening|night|\d+ ?(min|mins|minutes|hours?))|hourly|daily|on your own|by yourself|keep an eye|keep watching|monitor|watch (it|the account|my account|my trades))\b/
 function hasRecurrence(lower: string): boolean { return RECURRENCE.test(lower) }
 const TRADING_TOPIC = /\b(alpaca|paper (trading|account)|trading account|my account|portfolio|positions|my trades|balance)\b/i
@@ -159,7 +174,18 @@ export function parseTradingCommand(raw: string): TradingCommand | null {
   if (/\b(buy|sell|long|short|plan a (buy|sell|trade)|go (long|short))\b/.test(lower)) {
     const side = /\b(buy|long)\b/.test(lower) ? 'buy' : 'sell'
     const symbol = symbolAfter(text, 'buy|sell|long|short|on') ?? symbolIn(text)
-    if (symbol) return { tool: 'trading.plan', params: { symbol, side, ...(riskIn(text) !== undefined ? { riskPct: riskIn(text) } : {}), ...(timeframeIn(text) ? { timeframe: timeframeIn(text) } : {}) } }
+    if (symbol) {
+      const size = quantityIn(text)
+      return {
+        tool: 'trading.plan',
+        params: {
+          symbol, side,
+          ...(size?.qty !== undefined ? { qty: size.qty } : {}),
+          ...(riskIn(text) !== undefined ? { riskPct: riskIn(text) } : {}),
+          ...(timeframeIn(text) ? { timeframe: timeframeIn(text) } : {}),
+        },
+      }
+    }
   }
 
   // Analyze a chart — the symbol must follow the analyze/chart word, or be a clear pair/crypto.

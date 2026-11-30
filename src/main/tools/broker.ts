@@ -61,7 +61,7 @@ reg.register({
 
 reg.register({
   name: 'broker.prepareOrder',
-  description: 'Work out a specific Alpaca order and check it against the limits WITHOUT sending anything. Returns a confirmation line with symbol, side, quantity, order type, estimated price and notional. Show it to the user and ask whether to place it — a separate step then sends it, and only with the user\'s approval of that exact order.',
+  description: 'Work out a specific Alpaca order and check it against the limits WITHOUT sending anything. Returns a confirmation line with symbol, side, quantity, order type, estimated price and notional, plus an intent id. Show the confirmation to the user and ask them to approve THAT exact order — approving is broker.approveIntent, and only then does broker.sendOrder send it once.',
   parameters: {
     type: 'object',
     properties: {
@@ -72,6 +72,8 @@ reg.register({
       notional: { type: 'number', description: 'Dollar amount instead of a share quantity.' },
       orderType: { type: 'string', enum: ['market', 'limit'], description: 'market (default) or limit.' },
       limitPrice: { type: 'number', description: 'Required for a limit order.' },
+      stopPrice: { type: 'number', description: 'Optional protective stop carried with a stock buy.' },
+      takeProfit: { type: 'number', description: 'Optional take-profit carried with a stock buy.' },
       reason: { type: 'string', description: 'Why this trade — kept in the audit log (at least 10 characters).' },
     },
     required: ['symbol', 'side', 'reason'],
@@ -87,15 +89,46 @@ reg.register({
       notional: p.notional === undefined || p.notional === null ? null : Number(p.notional),
       orderType: p.orderType === 'limit' ? 'limit' : 'market',
       limitPrice: p.limitPrice === undefined || p.limitPrice === null ? null : Number(p.limitPrice),
+      stopPrice: p.stopPrice === undefined || p.stopPrice === null ? null : Number(p.stopPrice),
+      takeProfit: p.takeProfit === undefined || p.takeProfit === null ? null : Number(p.takeProfit),
       reason: String(p.reason ?? ''),
     })
-    return { success: true, data: `Order prepared but NOT sent (id ${intent.id}, expires ${intent.expiresAt}):\n${intent.confirmation}\nChecks passed:\n${intent.checks.map(c => `  • ${c}`).join('\n')}\n\nIf the user approves this exact order, call broker.sendOrder with intentId "${intent.id}". If they do not, nothing happens and the intent expires.` }
+    return { success: true, data: `Order prepared but NOT sent (id ${intent.id}, expires ${intent.expiresAt}):\n${intent.confirmation}\nChecks passed:\n${intent.checks.map(c => `  • ${c}`).join('\n')}\n\nApproving this exact order is broker.approveIntent with intentId "${intent.id}"; only an approved, unexpired, unchanged intent can then be sent once by broker.sendOrder. If the user does not approve, nothing happens and the intent expires.` }
+  } catch (err) { return failure(err) }
+})
+
+reg.register({
+  name: 'broker.approveIntent',
+  description: 'Record the user\'s decision about ONE prepared order intent. This is the approval press, and it binds to that exact intent: same pair, side, size and prices. It approves or denies one intent id; it never sends an order, never widens an approval and never covers more than one intent. Refuses if the intent is unknown, already sent, expired, or was already decided. Only after this does broker.sendOrder send that exact order once.',
+  parameters: {
+    type: 'object',
+    properties: {
+      intentId: { type: 'string', description: 'The intent id from broker.prepareOrder.' },
+      approved: { type: 'boolean', description: 'true to approve this exact order, false to deny it.' },
+    },
+    required: ['intentId', 'approved'],
+  },
+  riskLevel: 'critical', reversible: false, category: 'web',
+}, async p => {
+  try {
+    const id = String(p.intentId ?? '').trim()
+    if (!id) return { success: false, error: 'broker.approveIntent needs the intent id from broker.prepareOrder' }
+    // Only a literal true approves. Anything else is a denial, so a malformed call cannot
+    // turn into an approval.
+    const approved = p.approved === true
+    const intent = broker().approveIntent(id, approved)
+    return {
+      success: true,
+      data: approved
+        ? `Approved intent ${intent.id}: ${intent.confirmation}\nThis approval covers this exact order once. Send it with broker.sendOrder intentId "${intent.id}".`
+        : `Denied intent ${intent.id}. Nothing was sent and nothing will be.`,
+    }
   } catch (err) { return failure(err) }
 })
 
 reg.register({
   name: 'broker.sendOrder',
-  description: 'Send ONE previously prepared and user-approved order to Alpaca. Needs the intentId from broker.prepareOrder. Gated on the approval prompt, and the broker itself refuses unless the user approved that exact intent.',
+  description: 'Send ONE previously prepared and user-approved order to Alpaca. Needs the intentId from broker.prepareOrder. The broker itself refuses unless the user approved that exact intent with broker.approveIntent, it is unexpired and unchanged, and it has not been sent before.',
   parameters: { type: 'object', properties: { intentId: { type: 'string', description: 'The intentId returned by broker.prepareOrder.' } }, required: ['intentId'] },
   riskLevel: 'critical', reversible: false, category: 'web',
 }, async p => {
@@ -103,6 +136,17 @@ reg.register({
     const r = await broker().sendOrder(String(p.intentId))
     return { success: r.ok, data: r.message, error: r.ok ? undefined : r.message }
   } catch (err) { return failure(err) }
+})
+
+reg.register({
+  name: 'broker.intents',
+  description: 'The order intents Goga is currently holding: prepared, unexpired and not yet sent, with their id, confirmation line and whether they are approved. Read-only. Use it to show the user exactly what is waiting for their press.',
+  parameters: { type: 'object', properties: {} },
+  riskLevel: 'low', reversible: true, category: 'web',
+}, async () => {
+  const open = broker().openIntents()
+  if (!open.length) return { success: true, data: 'No order intent is waiting. Nothing is prepared and nothing will be sent.' }
+  return { success: true, data: open.map(o => `${o.intent.id}${o.approved ? ' [approved]' : ' [not yet approved]'} expires ${o.intent.expiresAt}\n  ${o.intent.confirmation}`).join('\n') }
 })
 
 reg.register({

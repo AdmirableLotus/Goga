@@ -19,6 +19,7 @@ export function registerBrokerHandlers(ipcMain: IpcMain) {
   ipcMain.handle('broker:clearKill', async () => broker().clearKillSwitch())
   ipcMain.handle('broker:setLive', async (_e, enabled: boolean, phrase: string) => broker().setLiveEnabled(!!enabled, String(phrase ?? '')))
   ipcMain.handle('broker:audit', async (_e, limit: number) => broker().audit(Number(limit) || 100))
+  ipcMain.handle('broker:intents', async () => broker().openIntents().map(o => ({ ...o.intent, approved: o.approved })))
   ipcMain.handle('broker:limits', async () => broker().snapshot('paper').then(s => s.limits))
 
   ipcMain.handle('broker:savePaperKeys', async (_e, keyId: string, secret: string) => {

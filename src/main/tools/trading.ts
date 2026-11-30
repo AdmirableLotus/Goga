@@ -1,10 +1,10 @@
 import { ToolRegistry } from './registry'
 import { marketData, paperTrading } from '../services/trading/desk'
 import { STRATEGIES, backtest, backtestReport, chartSummary, type Strategy } from '../services/trading/indicators'
-import { TIMEFRAMES, timeframe } from '../services/trading/marketData'
+import { TIMEFRAMES, timeframe, instrument } from '../services/trading/marketData'
 import { tradePlan } from '../services/trading/tradePlan'
 import { tradingLimits } from '../services/trading/desk'
-import type { OrderRequest } from '../services/trading/paperTrading'
+import { broker } from '../services/broker/service'
 
 const reg = ToolRegistry.getInstance()
 const failure = (err: unknown) => ({ success: false, error: err instanceof Error ? err.message : String(err) })
@@ -37,12 +37,13 @@ reg.register({
 
 reg.register({
   name: 'trading.plan',
-  description: 'Build a trade PLAN for a practice trade — no order is placed. Returns entry (current price), an ATR-based stop, 1R/2R/3R targets, a position size for the chosen risk, and reward-to-risk. Show it to the user to approve before calling trading.order. Use this whenever considering a buy or sell.',
+  description: 'Build a trade PLAN for a practice trade — no order is placed and nothing is prepared. Returns entry (current price), an ATR-based stop, 1R/2R/3R targets, a position size for the chosen risk, and reward-to-risk. If the user named a share quantity, pass it as qty and the plan uses that size instead of the risk-sized one. To act on the plan, prepare it with trading.order (which only creates an intent held for approval).',
   parameters: {
     type: 'object',
     properties: {
       symbol: symbolParam,
       side: { type: 'string', enum: ['buy', 'sell'], description: 'buy (long) or sell (short).' },
+      qty: { type: 'number', description: 'The share quantity the user asked for. Omit to use risk-based sizing.' },
       riskPct: { type: 'number', description: 'Percent of account to risk if the stop is hit (default 1, max 5).' },
       timeframe: timeframeParam,
     },
@@ -55,7 +56,10 @@ reg.register({
     let equity = 100000
     try { const accts = await paperTrading().accounts(); if (accts[0]?.equity) equity = accts[0].equity } catch { /* keys may be missing; use the default practice equity */ }
     const limits = tradingLimits()
-    const plan = tradePlan(inst.symbol, bars, p.side === 'sell' ? 'sell' : 'buy', { equity, riskPct: Number(p.riskPct) || undefined, maxPositionPct: limits.maxPositionPct })
+    const plan = tradePlan(inst.symbol, bars, p.side === 'sell' ? 'sell' : 'buy', {
+      equity, riskPct: Number(p.riskPct) || undefined, maxPositionPct: limits.maxPositionPct,
+      qty: p.qty === undefined || p.qty === null ? null : Number(p.qty),
+    })
     return { success: true, data: plan }
   } catch (err) { return failure(err) }
 })
@@ -152,7 +156,7 @@ reg.register({
 
 reg.register({
   name: 'trading.order',
-  description: 'Place a PRACTICE trade (fake money). Buying to open needs a stop price and stays within the user\'s risk limits; sell only what is held. Always give the reason, for the journal.',
+  description: 'PREPARE a practice order for the Alpaca paper account and hold it for the user\'s approval. This never sends anything: it creates an intent with an id and returns the exact order (pair, side, size, prices). The user must then approve that exact intent with broker.approveIntent, and only then does broker.sendOrder send it once. Buying to open needs a stop price and stays within the risk limits. Always give the reason, for the journal.',
   parameters: {
     type: 'object',
     properties: {
@@ -168,16 +172,34 @@ reg.register({
     },
     required: ['symbol', 'side', 'reason'],
   },
-  riskLevel: 'medium', reversible: false, category: 'web',
+  riskLevel: 'medium', reversible: true, category: 'web',
 }, async p => {
   try {
     const num = (v: unknown) => v === undefined || v === null || v === '' ? undefined : Number(v)
-    const req: OrderRequest = {
-      symbol: String(p.symbol), side: p.side === 'sell' ? 'sell' : 'buy', reason: String(p.reason ?? ''),
-      qty: num(p.qty), notional: num(p.notional), type: p.type === 'limit' ? 'limit' : 'market',
-      limitPrice: num(p.limitPrice), stopPrice: num(p.stopPrice), takeProfit: num(p.takeProfit),
+    const inst = instrument(String(p.symbol))
+    if (inst.market === 'forex') {
+      // The forex practice ledger has no approval path from chat, and an order that fills with
+      // no press is exactly what this route must not do. Say so instead of filling it.
+      return { success: false, error: `${inst.symbol} is a practice forex pair, which fills from the local ledger with no approval step. I will not place it from chat — say "close ${inst.symbol}" to exit one you already hold.` }
     }
-    return { success: true, data: await paperTrading().order(req) }
+    const intent = await broker().prepareOrder({
+      mode: 'paper',
+      symbol: inst.symbol,
+      side: p.side === 'sell' ? 'sell' : 'buy',
+      qty: num(p.qty) ?? null,
+      notional: num(p.notional) ?? null,
+      orderType: p.type === 'limit' ? 'limit' : 'market',
+      limitPrice: num(p.limitPrice) ?? null,
+      stopPrice: num(p.stopPrice) ?? null,
+      takeProfit: num(p.takeProfit) ?? null,
+      reason: String(p.reason ?? ''),
+    })
+    return {
+      success: true,
+      data: `Order prepared for you to approve — NOTHING has been sent (intent ${intent.id}, expires ${intent.expiresAt}).\n`
+        + `${intent.confirmation}\n`
+        + `To place it: approve intent ${intent.id} (Trading page, or broker.approveIntent with intentId "${intent.id}"), then send it once with broker.sendOrder. If you do not approve it, nothing happens and it expires.`,
+    }
   } catch (err) { return failure(err) }
 })
 
@@ -192,7 +214,7 @@ reg.register({
 
 reg.register({
   name: 'trading.close',
-  description: 'Close a PRACTICE position completely — sell everything held of one symbol. Cancels that symbol\'s open stop/target orders first so it can\'t sell twice. Use when the user says to sell all of something, close it out, exit, or dump a position.',
+  description: 'PREPARE closing a PRACTICE position completely — sell everything held of one symbol — and hold it for the user\'s approval. This never sends anything: it creates a sell intent for the held quantity and returns its id and confirmation. The user approves that exact intent, then broker.sendOrder sends it once.',
   parameters: {
     type: 'object',
     properties: {
@@ -201,11 +223,27 @@ reg.register({
     },
     required: ['symbol'],
   },
-  riskLevel: 'medium', reversible: false, category: 'web',
+  riskLevel: 'medium', reversible: true, category: 'web',
 }, async p => {
   try {
-    const reason = String(p.reason ?? '').trim() || 'Closed the whole position at your request.'
-    return { success: true, data: await paperTrading().closePosition(String(p.symbol), reason) }
+    const inst = instrument(String(p.symbol))
+    if (inst.market === 'forex') {
+      return { success: false, error: `${inst.symbol} is a practice forex pair in the local ledger, which has no approval step. I will not close it from chat — clear it in Goga → Practice.` }
+    }
+    const snap = await broker().snapshot('paper')
+    if (snap.error && !snap.account) return { success: false, error: snap.error }
+    const held = snap.positions.find(x => x.symbol.replace('/', '') === inst.symbol.replace('/', ''))
+    if (!held) return { success: false, error: `no ${inst.symbol} position is held in the paper account` }
+    const reason = String(p.reason ?? '').trim() || `Closing the whole ${inst.symbol} position at the user's request.`
+    const intent = await broker().prepareOrder({
+      mode: 'paper', symbol: inst.symbol, side: 'sell', qty: Math.abs(held.qty), orderType: 'market', reason,
+    })
+    return {
+      success: true,
+      data: `Closing ${inst.symbol} prepared for you to approve — NOTHING has been sent (intent ${intent.id}, expires ${intent.expiresAt}).\n`
+        + `${intent.confirmation}\n`
+        + `Its stop and target orders stay in place until you approve and send, so approving this is the moment to check them on the Trading page.`,
+    }
   } catch (err) { return failure(err) }
 })
 

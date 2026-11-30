@@ -7,6 +7,7 @@ import { AlpacaClient, AlpacaError, toOrder, toPosition } from './client'
 import { keysFor, credentialStatus } from './credentials'
 import { readAudit, recordAudit } from './audit'
 import { limits, lossLimitReached, readState, riskPasses, riskRefusals, tradingDay, writeState, type RiskState } from './risk'
+import { IntentBook, intentFingerprint } from './intents'
 import { LogService } from '../logs'
 
 /**
@@ -22,12 +23,12 @@ import { LogService } from '../logs'
 const INTENT_TTL_MS = 120_000
 const MIN_REASON_CHARS = 10
 
-interface LiveIntent {
-  intent: OrderIntent
-  approvedAt: string | null
-}
-
-const pending = new Map<string, LiveIntent>()
+/**
+ * The one book of intents. Every order — from the Trading page, from chat, from the strategy
+ * loop — is offered here, and `take()` is the only way an intent leaves as a send. The gate
+ * behind it binds the approval to the exact order and lets it be spent once.
+ */
+const book = new IntentBook()
 
 const log = () => LogService.getInstance()
 
@@ -118,6 +119,8 @@ export class BrokerService {
     notional?: number | null
     orderType?: 'market' | 'limit'
     limitPrice?: number | null
+    stopPrice?: number | null
+    takeProfit?: number | null
     reason: string
   }): Promise<OrderIntent> {
     const state = readState()
@@ -139,6 +142,15 @@ export class BrokerService {
 
     const orderType: 'market' | 'limit' = input.orderType === 'limit' ? 'limit' : 'market'
     if (orderType === 'limit' && !(Number(input.limitPrice) > 0)) throw new Error('a limit order needs a limit price above zero')
+    const roundCents = (v: number) => Math.round(v * 100) / 100
+    const rawStop = input.stopPrice === undefined || input.stopPrice === null ? null : Number(input.stopPrice)
+    const rawTake = input.takeProfit === undefined || input.takeProfit === null ? null : Number(input.takeProfit)
+    if (rawStop !== null && !(rawStop > 0)) throw new Error('a stop price must be above zero, or leave it out')
+    if (rawTake !== null && !(rawTake > 0)) throw new Error('a take-profit price must be above zero, or leave it out')
+    // Alpaca rejects sub-penny prices on stocks, so the intent carries cent-rounded levels and
+    // the plan shows the same numbers the broker will actually receive.
+    const stopPrice = rawStop === null ? null : roundCents(rawStop)
+    const takeProfit = rawTake === null ? null : roundCents(rawTake)
 
     const [account, positions, openOrders] = await Promise.all([
       this.client(mode).account(mode), this.client(mode).positions(mode), this.client(mode).orders(mode, 'open', 50),
@@ -180,6 +192,9 @@ export class BrokerService {
 
     const expiresAt = new Date(Date.now() + INTENT_TTL_MS).toISOString()
     const id = crypto.randomUUID()
+    const protection = stopPrice !== null
+      ? `, stop ${stopPrice.toFixed(2)}${takeProfit !== null ? `, target ${takeProfit.toFixed(2)}` : ''}`
+      : ''
     const intent: OrderIntent = {
       id,
       createdAt: new Date().toISOString(),
@@ -191,69 +206,90 @@ export class BrokerService {
       notional: requestedNotional ?? estimatedNotional,
       orderType,
       limitPrice: orderType === 'limit' ? Number(input.limitPrice) : null,
+      stopPrice,
+      takeProfit,
       estimatedPrice,
       estimatedNotional,
       confirmation: `${side.toUpperCase()} ${qty !== null ? `${qty} ${symbol}` : `$${requestedNotional?.toFixed(2)} of ${symbol}`}`
         + ` — ${orderType.toUpperCase()}${orderType === 'limit' ? ` at ${input.limitPrice}` : ` (about $${estimatedPrice.toFixed(2)} now)`}`
+        + protection
         + ` ≈ $${estimatedNotional.toFixed(2)} in your ${mode === 'live' ? 'REAL-MONEY' : 'paper'} Alpaca account`,
       checks: riskPasses(underReview, l, state),
       reason,
     }
-    pending.set(id, { intent, approvedAt: null })
-    // Expire old intents so the map cannot grow without bound.
-    for (const [key, value] of pending) if (Date.parse(value.intent.expiresAt) < Date.now()) pending.delete(key)
+    book.offer(intent)
     recordAudit({ stage: 'intent', mode, symbol, side, qty, notional: estimatedNotional, orderType, price: estimatedPrice, detail: intent.confirmation })
     log().info(`Broker: order intent ${id} prepared (${intent.confirmation}) — NOT sent, waiting for approval`)
     return intent
   }
 
-  /** Record the user's decision about one exact intent. */
+  /**
+   * Record the user's decision about one exact intent. This is the press.
+   *
+   * It changes nothing about the order: approving only records that this exact intent may be
+   * sent, once. A different size, side, price or level is a different intent and needs its own
+   * approval — `sendOrder` re-derives the fingerprint and refuses if anything differs.
+   */
   approveIntent(intentId: string, approved: boolean): OrderIntent {
-    const entry = pending.get(intentId)
-    if (!entry) throw new Error('that order intent is unknown or has expired — prepare it again')
-    if (Date.parse(entry.intent.expiresAt) < Date.now()) { pending.delete(intentId); throw new Error('that order intent expired — prepare it again') }
-    if (approved) entry.approvedAt = new Date().toISOString()
-    else pending.delete(intentId)
-    recordAudit({
-      stage: approved ? 'approved' : 'denied', mode: entry.intent.mode, symbol: entry.intent.symbol, side: entry.intent.side,
-      qty: entry.intent.qty, notional: entry.intent.estimatedNotional, orderType: entry.intent.orderType,
-      price: entry.intent.estimatedPrice, detail: approved ? 'user approved this exact order' : 'user denied this order',
-    })
+    const r = book.decide(intentId, approved)
+    if (!r.ok) throw new Error(r.message)
+    const held = r.intent
+    if (held) {
+      recordAudit({
+        stage: approved ? 'approved' : 'denied', mode: held.mode, symbol: held.symbol, side: held.side,
+        qty: held.qty, notional: held.estimatedNotional, orderType: held.orderType,
+        price: held.estimatedPrice, detail: approved ? 'user approved this exact order' : 'user denied this order',
+      })
+    }
     log().info(`Broker: intent ${intentId} ${approved ? 'APPROVED' : 'DENIED'} by the user`)
-    return entry.intent
+    if (!held) throw new Error(`intent ${intentId} is no longer on the book`)
+    return held
   }
+
+  /** What the book currently holds: unspent, unexpired intents, newest first. Read-only. */
+  openIntents() { return book.list() }
 
   /**
    * Send an approved intent. This is the only method that reaches the order endpoint.
-   * It re-checks everything: the intent must be one Goga issued, unexpired, and approved.
+   *
+   * The book refuses unless the intent is one Goga issued, unexpired, approved by the user,
+   * unchanged since that approval, and unspent — and it marks it spent before this returns, so
+   * a second call cannot send twice. Only then are the kill switch and live-trading state
+   * re-checked and the order placed.
    */
   async sendOrder(intentId: string): Promise<BrokerOrderResult> {
-    const entry = pending.get(intentId)
+    const claimed = book.take(intentId)
     const refuse = (detail: string): BrokerOrderResult => {
-      const audit = recordAudit({ stage: 'error', mode: entry?.intent.mode ?? 'paper', symbol: entry?.intent.symbol, detail })
+      const audit = recordAudit({ stage: 'error', mode: claimed.intent?.mode ?? 'paper', symbol: claimed.intent?.symbol, detail })
       log().warn(`Broker: refused to send ${intentId}: ${detail}`)
       return { ok: false, orderId: null, status: null, message: detail, audit }
     }
-    if (!entry) return refuse('that order intent is unknown or has expired')
-    if (!entry.approvedAt) return refuse('this order has not been approved by the user')
-    if (Date.parse(entry.intent.expiresAt) < Date.now()) { pending.delete(intentId); return refuse('this order intent expired before it was sent') }
+    if (!claimed.ok || !claimed.intent) return refuse(claimed.message)
 
-    const i = entry.intent
+    const i = claimed.intent
     const state = readState()
-    if (state.halted) { pending.delete(intentId); return refuse(`the kill switch is on${state.haltReason ? ` (${state.haltReason})` : ''}`) }
-    if (i.mode === 'live' && !state.liveEnabled) { pending.delete(intentId); return refuse('live trading was switched off after this intent was prepared') }
+    if (state.halted) return refuse(`the kill switch is on${state.haltReason ? ` (${state.haltReason})` : ''}`)
+    if (i.mode === 'live' && !state.liveEnabled) return refuse('live trading was switched off after this intent was prepared')
 
     const body = {
       symbol: i.symbol,
       side: i.side,
       type: i.orderType,
-      time_in_force: 'day' as const,
+      time_in_force: (i.stopPrice !== null || i.takeProfit !== null) ? 'gtc' as const : 'day' as const,
       ...(i.qty !== null ? { qty: String(i.qty) } : { notional: String(i.notional) }),
       ...(i.orderType === 'limit' && i.limitPrice !== null ? { limit_price: String(i.limitPrice) } : {}),
+      // Stocks carry the stop and target with the order. Alpaca rejects a bracket on a
+      // notional order, so protection is only attached when a share quantity was given.
+      ...(i.qty !== null && i.side === 'buy' && i.stopPrice !== null
+        ? {
+            order_class: i.takeProfit !== null ? 'bracket' : 'oto',
+            stop_loss: { stop_price: String(i.stopPrice) },
+            ...(i.takeProfit !== null ? { take_profit: { limit_price: String(i.takeProfit) } } : {}),
+          }
+        : {}),
     }
     try {
       const placed = await this.client(i.mode).placeOrder(i.mode, body)
-      pending.delete(intentId)
       const audit = recordAudit({
         stage: 'sent', mode: i.mode, symbol: i.symbol, side: i.side, qty: i.qty, notional: i.estimatedNotional,
         orderType: i.orderType, price: i.estimatedPrice,

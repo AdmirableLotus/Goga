@@ -26,6 +26,7 @@ export default function TradingPage() {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [audit, setAudit] = useState<OrderAuditEntry[]>([])
+  const [pending, setPending] = useState<(OrderIntent & { approved: boolean })[]>([])
 
   // Order builder
   const [symbol, setSymbol] = useState('AAPL')
@@ -49,6 +50,7 @@ export default function TradingPage() {
     catch (e) { setError(e instanceof Error ? e.message : String(e)) }
     finally { setBusy(false) }
     try { setAudit(await window.goga.invoke('broker:audit', 40)) } catch { /* audit is optional */ }
+    try { setPending(await window.goga.invoke('broker:intents')) } catch { setPending([]) }
   }, [])
 
   useEffect(() => { void refresh(mode) }, [mode, refresh])
@@ -71,10 +73,24 @@ export default function TradingPage() {
     if (!intent) return
     setBusy(true); setError('')
     try {
+      // Approve THAT exact intent, then send it. The broker refuses the send unless this
+      // approval was recorded for this intent and nothing about the order has changed since.
+      await window.goga.invoke('broker:approve', intent.id, true)
       const r = await window.goga.invoke('broker:send', intent.id)
       setNotice(r.message)
       if (r.ok) setIntent(null)
       else setError(r.message)
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)) }
+    finally { setBusy(false); void refresh(mode) }
+  }
+
+  async function sendIntent(i: OrderIntent) {
+    setBusy(true); setError(''); setNotice('')
+    try {
+      await window.goga.invoke('broker:approve', i.id, true)
+      const r = await window.goga.invoke('broker:send', i.id)
+      setNotice(r.message)
+      if (!r.ok) setError(r.message)
     } catch (e) { setError(e instanceof Error ? e.message : String(e)) }
     finally { setBusy(false); void refresh(mode) }
   }
@@ -342,6 +358,30 @@ export default function TradingPage() {
         </Card>
 
         {/* ── Audit ──────────────────────────────────────────────────────── */}
+        <Card title="Waiting for your approval" sub="Prepared orders, from this page or from chat. Nothing here has been sent.">
+          {pending.length === 0
+            ? <EmptyState icon="⏳" title="Nothing waiting" body="When you prepare an order here, or ask Goga in chat to prepare one, it appears here to approve." />
+            : <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {pending.map(i => (
+                <div key={i.id} className="g-inset" style={{ borderColor: 'var(--accent-line)', background: 'var(--surface-3)' }}>
+                  <p style={{ fontSize: 15, fontWeight: 600, marginBottom: 4 }}>{i.confirmation}</p>
+                  <p className="g-caption g-faint" style={{ marginBottom: 8 }}>
+                    Intent <span className="g-mono">{i.id}</span> — expires {new Date(i.expiresAt).toLocaleTimeString()}
+                  </p>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button className="g-btn g-btn--danger" disabled={busy} onClick={() => void sendIntent(i)}>
+                      {i.mode === 'live' ? 'Approve and send REAL-MONEY order' : 'Approve and send paper order'}
+                    </button>
+                    <button className="g-btn" disabled={busy} onClick={async () => {
+                      try { await window.goga.invoke('broker:approve', i.id, false) } catch { /* recorded in main */ }
+                      setNotice('Order discarded. Nothing was sent.'); void refresh(mode)
+                    }}>Cancel</button>
+                  </div>
+                </div>
+              ))}
+            </div>}
+        </Card>
+
         <Card title="Order audit log" sub="Intent → approval → send, plus every refusal and error, newest last">
           {audit.length === 0
             ? <EmptyState icon="🧾" title="Nothing logged yet" body="Every prepared, approved, refused or failed order is written here. Prepare an order above to start the record." />

@@ -13,6 +13,10 @@ export interface TradePlan {
   atr: number
   targets: { r: number; price: number }[]   // 1R, 2R, 3R
   suggestedQty: number
+  /** The size the risk rules alone would choose, so a stated size can be compared. */
+  riskSizedQty: number
+  /** True when the user named a size and the plan used it instead of the risk-sized one. */
+  userSized: boolean
   orderValue: number
   riskAmount: number           // dollars risked if the stop is hit
   riskPct: number              // percent of equity risked
@@ -23,9 +27,17 @@ export interface TradePlan {
 }
 
 const round = (n: number, dp = 4) => Number.isFinite(n) ? Number(n.toFixed(dp)) : NaN
+/** A price as the broker will receive it: cents only, because Alpaca rejects sub-penny levels. */
+const cents = (n: number) => Number.isFinite(n) ? Math.round(n * 100) / 100 : NaN
 
-/** Build a plan from real bars. `side` buy or sell; risk is a percent of equity (default 1%). */
-export function tradePlan(symbol: string, bars: Bar[], side: 'buy' | 'sell', opts: { equity: number; riskPct?: number; atrMult?: number; maxPositionPct?: number }): TradePlan {
+/**
+ * Build a plan from real bars. `side` buy or sell; risk is a percent of equity (default 1%).
+ *
+ * `opts.qty` is the size the USER asked for. When it is given the plan uses it as the size and
+ * says why it differs from the risk-sized one, rather than quietly substituting its own
+ * number — the earlier behaviour ignored "buy 1 share" and proposed 27 units.
+ */
+export function tradePlan(symbol: string, bars: Bar[], side: 'buy' | 'sell', opts: { equity: number; riskPct?: number; atrMult?: number; maxPositionPct?: number; qty?: number | null }): TradePlan {
   if (bars.length < 20) throw new Error(`Only ${bars.length} bars for ${symbol} — not enough history to plan a trade.`)
   const closes = bars.map(b => b.c)
   const entry = closes[closes.length - 1]
@@ -54,6 +66,22 @@ export function tradePlan(symbol: string, bars: Bar[], side: 'buy' | 'sell', opt
   // Floor the quantity to 4 decimals so rounding never nudges the order value back over a limit.
   suggestedQty = Math.floor(suggestedQty * 1e4) / 1e4
   orderValue = suggestedQty * entry
+  const riskSizedQty = suggestedQty
+
+  // The size the user asked for wins. A stated size is not a suggestion to be replaced by the
+  // risk-sized one; the plan uses it and says what it means for the risk.
+  const userQty = opts.qty === null || opts.qty === undefined ? null : Number(opts.qty)
+  const userSized = userQty !== null && Number.isFinite(userQty) && userQty > 0
+  if (userSized) {
+    suggestedQty = Math.floor(userQty * 1e4) / 1e4
+    orderValue = suggestedQty * entry
+    const userRisk = suggestedQty * riskPerUnit
+    if (orderValue > maxValue) {
+      warnings.push(`You asked for ${suggestedQty} units ($${orderValue.toFixed(0)}), over the ${maxPositionPct}% max position ($${maxValue.toFixed(0)}). The risk guard will refuse it at this size.`)
+    } else if (Math.abs(suggestedQty - riskSizedQty) > 1e-4) {
+      warnings.push(`Sized to the ${suggestedQty} units you asked for (risk $${userRisk.toFixed(0)} if the stop is hit), not the ${riskSizedQty} units full ${riskPct}% sizing would choose.`)
+    }
+  }
 
   const s50 = sma(closes, 50), s200 = sma(closes, 200)
   const t50 = s50[s50.length - 1], t200 = s200[s200.length - 1]
@@ -66,19 +94,22 @@ export function tradePlan(symbol: string, bars: Bar[], side: 'buy' | 'sell', opt
   const readable = [
     `Trade plan — ${side.toUpperCase()} ${symbol}`,
     `Entry (now):   ${round(entry, 6)}`,
-    `Stop (${atrMult}×ATR): ${round(stop, 6)}   (risk ${round(riskPerUnit, 6)} per unit)`,
-    `Targets:       1R ${targets[0].price}, 2R ${targets[1].price}, 3R ${targets[2].price}`,
-    `Size:          ${round(suggestedQty, 4)} units  ≈ $${orderValue.toFixed(0)}`,
-    `Risk:          $${riskAmount.toFixed(0)} (${riskPct}% of $${opts.equity.toFixed(0)}) if the stop is hit`,
-    `Reward:risk:   ${round((targets[1].price - entry) * dir / riskPerUnit, 2)} : 1 at the 2R target`,
+    `Stop (${atrMult}×ATR): ${round(cents(stop), 2)}   (risk ${round(riskPerUnit, 6)} per unit)`,
+    `Targets:       1R ${cents(targets[0].price)}, 2R ${cents(targets[1].price)}, 3R ${cents(targets[2].price)}`,
+    `Size:          ${round(suggestedQty, 4)} units${userSized ? ' (the size you asked for)' : ''}  ≈ $${orderValue.toFixed(0)}`,
+    `Risk:          $${(suggestedQty * riskPerUnit).toFixed(0)} if the stop is hit (${((suggestedQty * riskPerUnit) / opts.equity * 100).toFixed(2)}% of $${opts.equity.toFixed(0)})`,
+    `Reward:risk:   ${round((cents(targets[1].price) - entry) * dir / riskPerUnit, 2)} : 1 at the 2R target`,
     `Context:       ${trendNote}`,
     ...(warnings.length ? [`Warnings:      ${warnings.join(' ')}`] : []),
-    `This is a PLAN only — no order placed. Approve it to place a practice trade with a stop at ${round(stop, 6)} and target ${targets[1].price}.`,
+    `This is a PLAN only — nothing has been prepared and no order can be sent yet. To act on it, say "place it": that prepares THIS exact order as an intent and shows you its id, pair, side, size and prices. Nothing reaches Alpaca until you approve that intent — on the Trading page or by naming that intent id in chat.`,
   ].join('\n')
 
   return {
-    symbol, side, entry: round(entry, 6), stop: round(stop, 6), riskPerUnit: round(riskPerUnit, 6), atr: round(a, 6),
-    targets, suggestedQty, orderValue: round(orderValue, 2), riskAmount: round(riskAmount, 2),
-    riskPct, rewardToRisk: round((targets[1].price - entry) * dir / riskPerUnit, 2), trendNote, warnings, readable,
+    symbol, side, entry: round(entry, 6), stop: cents(stop), riskPerUnit: round(riskPerUnit, 6), atr: round(a, 6),
+    targets: targets.map(t => ({ r: t.r, price: cents(t.price) })),
+    suggestedQty, riskSizedQty, userSized, orderValue: round(orderValue, 2),
+    riskAmount: round(suggestedQty * riskPerUnit, 2),
+    riskPct: Number((suggestedQty * riskPerUnit / opts.equity * 100).toFixed(4)),
+    rewardToRisk: round((cents(targets[1].price) - entry) * dir / riskPerUnit, 2), trendNote, warnings, readable,
   }
 }

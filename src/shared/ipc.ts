@@ -123,6 +123,7 @@ export interface MainHandlers {
   'broker:clearKill': () => Promise<import('./broker').KillSwitchResult>
   'broker:setLive': (enabled: boolean, phrase: string) => Promise<{ liveEnabled: boolean; message: string }>
   'broker:audit': (limit?: number) => Promise<import('./broker').OrderAuditEntry[]>
+  'broker:intents': () => Promise<(import('./broker').OrderIntent & { approved: boolean })[]>
   'broker:limits': () => Promise<import('./broker').RiskLimitsView>
   'broker:savePaperKeys': (keyId: string, secret: string) => Promise<{ ok: boolean; error: string | null }>
   'broker:saveLiveKeys': (keyId: string, secret: string) => Promise<{ ok: boolean; error: string | null }>

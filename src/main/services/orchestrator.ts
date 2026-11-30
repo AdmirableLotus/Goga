@@ -1,5 +1,6 @@
 import { MarketsService } from './markets'
 import { isTradingScheduleRequest, parseTradingCommand, proposalSymbol, tradingScheduleReply } from './trading/command'
+import { PLACE_IT, parseIntentApproval } from './trading/intentCommands'
 import { alpacaKeys } from './trading/desk'
 import { parseFolderReview } from './fileCommand'
 import { parseOpenObserve, gatherOpenWindow, findDocument, findRecentDocument, focusWindowExact, type OpenObserveCommand } from './openWindowObserve'
@@ -75,7 +76,8 @@ export class OrchestratorService {
   private desktop  = new DesktopAdapter()
   private agent    = AgentLoop.getInstance()
   private registry = ToolRegistry.getInstance()
-  // The last trade plan shown, so "place it" submits exactly that (never a hallucinated order).
+  // The last trade plan shown, so "place it" PREPARES exactly that order as an intent — it
+  // never sends. Nothing reaches Alpaca until the user approves that exact intent.
   private pendingPlan: { symbol: string; side: 'buy' | 'sell'; stop: number; target: number; qty: number } | null = null
   // The practice question just served, so the next message is graded as its answer (see quiz.ts).
   private pendingExercise: Exercise | null = null
@@ -417,11 +419,42 @@ export class OrchestratorService {
     // Trader mode: a clear trading request runs the exact trading tool directly, so it always
     // works regardless of whether the local model emits perfect JSON.
     if (this.agent.getState().status !== 'running') {
-      // "place it" after a trade plan actually submits the order — the chat brain used to
-      // pretend it placed trades (with a made-up ID) while nothing reached the broker.
-      if (this.pendingPlan && /^\s*(place|submit|execute|take|confirm|approve|do|make)\s*(it|the (trade|order|plan))?\s*[.!]?$/i.test(content)) {
-        const plan = this.pendingPlan; this.pendingPlan = null
-        const reply = await this.runTradingCommand({ tool: 'trading.order', params: { symbol: plan.symbol, side: plan.side, qty: plan.qty, stopPrice: plan.stop, takeProfit: plan.target, reason: 'Practice trade placed from the approved plan (2:1 reward-to-risk, ATR stop).' } }, signal)
+      // "place it" after a trade plan PREPARES that exact order as an intent and asks for the
+      // approval. It used to call trading.order, which sent the order to Alpaca with no gate at
+      // all; it was only ever stopped by Alpaca's own price validation. Nothing is sent here.
+      const placement = this.pendingPlan && PLACE_IT.test(content) ? this.pendingPlan : null
+      if (placement) {
+        this.pendingPlan = null
+        const prepared = await this.runTradingCommand({
+          tool: 'trading.order',
+          params: {
+            symbol: placement.symbol, side: placement.side, qty: placement.qty,
+            stopPrice: placement.stop, takeProfit: placement.target,
+            reason: 'Practice trade from the plan just shown (2:1 reward-to-risk, ATR stop).',
+          },
+        }, signal)
+        // Only ever call it "prepared, waiting for approval" when it really was.
+        if (!prepared.content.startsWith("Couldn't do that:")) {
+          prepared.content += '\n\nNothing has been sent and nothing will be until you approve that exact order. '
+            + 'Approve it on the Trading page (the "Approve and send paper order" button on that intent), '
+            + 'or say "approve <the intent id above>" — that id, and only that id, is what the approval binds to.'
+        }
+        this.brain.addMessage(prepared); onToken?.(prepared.content)
+        return prepared
+      }
+      // The press, by intent id. A short "place it" is not enough: the message must NAME the
+      // intent id that was shown, so an approval can only ever bind to an order the user saw
+      // with its pair, side, size, prices and id. "yes" / "ok" / "do it" match nothing here.
+      const approval = parseIntentApproval(content)
+      if (approval) {
+        const reply = await this.runTradingCommand(
+          { tool: 'broker.approveIntent', params: { intentId: approval.intentId, approved: approval.approved } },
+          signal,
+        )
+        if (approval.approved && !reply.content.startsWith("Couldn't do that:")) {
+          const sent = await this.runTradingCommand({ tool: 'broker.sendOrder', params: { intentId: approval.intentId } }, signal)
+          reply.content += `\n\n${sent.content}`
+        }
         this.brain.addMessage(reply); onToken?.(reply.content)
         return reply
       }
@@ -1161,13 +1194,13 @@ export class OrchestratorService {
     else if (typeof result.data === 'string') content = result.data
     else if (result.data && typeof result.data === 'object' && 'readable' in result.data) content = String((result.data as { readable: string }).readable)
     else content = '```json\n' + JSON.stringify(result.data, null, 2) + '\n```'
-    // Remember a plan so "place it" can submit exactly it; clear it once an order is placed.
+    // Remember a plan so "place it" can PREPARE exactly it. Preparing is all chat can do: the
+    // order still waits for the user's approval of that exact intent.
     if (cmd.tool === 'trading.plan' && result.success && result.data && typeof result.data === 'object') {
       const p = result.data as { symbol: string; side: 'buy' | 'sell'; stop: number; suggestedQty: number; targets?: { r: number; price: number }[] }
       const target = p.targets?.find(t => t.r === 2)?.price
       this.pendingPlan = target ? { symbol: p.symbol, side: p.side, stop: p.stop, target, qty: p.suggestedQty } : null
-      if (this.pendingPlan) content += '\n\nSay "place it" to submit this exact practice trade.'
-    } else if (cmd.tool === 'trading.order') { this.pendingPlan = null }
+    } else if (cmd.tool === 'trading.order' || cmd.tool === 'broker.sendOrder') { this.pendingPlan = null }
     this.log.info(`Trader mode: ${cmd.tool} ${result.success ? 'ok' : 'failed'}`)
     return { id: nanoid(), role: 'assistant', content, timestamp: Date.now(), fromTools: true }
   }

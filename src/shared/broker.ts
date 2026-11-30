@@ -103,6 +103,10 @@ export interface OrderIntent {
   notional: number
   orderType: 'market' | 'limit'
   limitPrice: number | null
+  /** Protective stop carried with the order (stocks: attached as a bracket/OTO leg). */
+  stopPrice: number | null
+  /** Take-profit carried with the order (stocks: the bracket's other leg). */
+  takeProfit: number | null
   estimatedPrice: number
   estimatedNotional: number
   /** Plain-words line shown with the approval request. */
