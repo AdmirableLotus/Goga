@@ -891,11 +891,12 @@ export class OrchestratorService {
     }
   }
 
-  /** Opt-in web research: search, read a few public pages, summarise locally, remember the notes. */
+  /** Opt-in web research: search, read a few public pages, extract claims, save verified notes. */
   private async studyWeb(topic: string): Promise<void> {
     const wl = webLearn(); if (!wl) return
     try {
-      const { saved, skipped } = await wl.learn(topic, msg => this.post(`🔎 ${msg}`))
+      const { saved, skipped, blocked } = await wl.learn(topic, msg => this.post(`🔎 ${msg}`))
+      if (blocked) { this.post(`I didn't save anything from the web: ${blocked}. Ask me to turn the web-note kill switch back on in Settings when you want saves to resume.`); return }
       this.post(formatFindings(topic, saved, skipped))
     } catch (err) {
       this.post(`I couldn't finish researching "${topic}": ${err instanceof Error ? err.message : String(err)}. The web search may be rate-limited — try again in a bit.`)

@@ -7,6 +7,7 @@ import { onWindowClose, startSleepMode, startedAsleep, stopSleepMode, wakeGoga }
 import { registerChatHandlers } from './handlers/chat'
 import { registerActionHandlers } from './handlers/actions'
 import { registerMemoryHandlers } from './handlers/memory'
+import { registerWebNotesHandlers } from './handlers/webNotes'
 import { registerLogHandlers } from './handlers/logs'
 import { registerSettingsHandlers } from './handlers/settings'
 import { registerDesktopHandlers } from './handlers/desktop'
@@ -169,9 +170,17 @@ function startBookStudy(): void {
     chat: (messages, numPredict) => foregroundJson(messages, numPredict),
     studied: () => bookStudy()?.all() ?? [],
   })
-  // Opt-in web research with honest, source-grounded memory (see webLearning.ts).
+  // Opt-in web research with honest, source-grounded memory (see webLearning.ts). The kill switch
+  // and the hourly cap are read live from settings, so turning them on/off takes effect without a restart.
   initWebLearn(path.join(app.getPath('userData'), 'web-learning.json'), {
     chat: (messages, numPredict) => foregroundText(messages, numPredict),
+  }, {
+    savesEnabled: () => {
+      const s = SettingsService.getInstance().get()
+      return (s.webLearnEnabled ?? true) && (s.webLearnSavesEnabled ?? true)
+    },
+    maxSavesPerHour: SettingsService.getInstance().get().webLearnMaxSavesPerHour ?? 20,
+    onBlocked: reason => { console.warn(`[web-learn] save refused: ${reason}`) },
   })
 }
 
@@ -213,6 +222,7 @@ app.whenReady().then(() => {
   registerDeveloperHandlers(ipcMain)
   registerActionHandlers(ipcMain)
   registerMemoryHandlers(ipcMain)
+  registerWebNotesHandlers(ipcMain)
   registerLogHandlers(ipcMain)
   registerSettingsHandlers(ipcMain)
   registerDesktopHandlers(ipcMain)

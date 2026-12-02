@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import type { MemoryEntry } from '@shared/types'
 import type { GogaFact } from '@shared/types'
+import type { WebNoteView, WebNotePolicy } from '@shared/webNotes'
 import { PageHeader, Card, Field, EmptyState, Chip } from '../components/ui'
 
 const CATEGORY_TONE: Record<string, 'accent' | 'ok' | 'warn' | undefined> = {
@@ -10,18 +11,43 @@ const CATEGORY_TONE: Record<string, 'accent' | 'ok' | 'warn' | undefined> = {
   event: undefined,
 }
 
+const STATUS_TONE: Record<string, 'ok' | 'warn'> = {
+  verified: 'ok',
+  unverified: 'warn',
+  conflicting: 'warn',
+}
+
 export default function MemoryPage() {
   const [entries, setEntries] = useState<MemoryEntry[]>([])
   const [facts, setFacts] = useState<GogaFact[]>([])
-  const [tab, setTab] = useState<'facts' | 'store'>('facts')
+  const [webNotes, setWebNotes] = useState<WebNoteView[]>([])
+  const [policy, setPolicy] = useState<WebNotePolicy | null>(null)
+  const [forgetTopic, setForgetTopic] = useState('')
+  const [tab, setTab] = useState<'facts' | 'web' | 'store'>('facts')
   const [key, setKey] = useState('')
   const [value, setValue] = useState('')
 
   const loadAll = async () => {
     setEntries(await window.goga.invoke('memory:list'))
     setFacts(await window.goga.invoke('brain:facts'))
+    setWebNotes(await window.goga.invoke('webNotes:list'))
+    setPolicy(await window.goga.invoke('webNotes:policy'))
   }
   useEffect(() => { loadAll() }, [])
+
+  const forgetNote = async (id: number) => { await window.goga.invoke('webNotes:forget', { id }); loadAll() }
+  const forgetByTopic = async () => {
+    if (!forgetTopic.trim()) return
+    const r = await window.goga.invoke('webNotes:forget', { topic: forgetTopic.trim() })
+    setForgetTopic('')
+    await loadAll()
+    if (r.removed === 0) alert(`No web notes matched "${forgetTopic.trim()}".`)
+  }
+  const recheck = async () => {
+    const r = await window.goga.invoke('webNotes:recheck')
+    await loadAll()
+    alert(`Re-checked ${r.checked} note(s); ${r.stale} marked stale (kept on record).`)
+  }
 
   const save = async () => {
     if (!key.trim()) return
@@ -44,6 +70,7 @@ export default function MemoryPage() {
           actions={<>
             <div className="g-seg" role="group" aria-label="Memory view">
               <button aria-pressed={tab === 'facts'} onClick={() => setTab('facts')}>Learned ({facts.length})</button>
+              <button aria-pressed={tab === 'web'} onClick={() => setTab('web')}>Web notes ({webNotes.length})</button>
               <button aria-pressed={tab === 'store'} onClick={() => setTab('store')}>Store ({entries.length})</button>
             </div>
             <button className="g-btn g-btn--sm" onClick={loadAll}>Refresh</button>
@@ -70,6 +97,56 @@ export default function MemoryPage() {
               ))}
             </Card>
           )
+        )}
+
+        {tab === 'web' && (
+          <>
+            {policy && (
+              <Card title="How a web note is trusted" sub={policy.killSwitch ? `Saving is on — at most ${policy.maxPerHour} notes an hour (${policy.savedLastHour} in the last hour)` : 'Saving is OFF — the kill switch is stopping all web-note saves'}>
+                <div style={{ fontSize: 'var(--fs-body)', display: 'grid', gap: 6 }}>
+                  <div><Chip tone="ok">verified</Chip> {policy.verified}</div>
+                  <div><Chip tone="warn">unverified</Chip> {policy.unverified}</div>
+                  <div><Chip tone="warn">conflicting</Chip> {policy.conflicting}</div>
+                  <div><Chip>acting</Chip> {policy.acting}</div>
+                  <div><Chip>stale</Chip> {policy.stale}</div>
+                </div>
+              </Card>
+            )}
+
+            <Card title="Review" sub="Forget one note by id, or every note whose topic contains a word">
+              <div className="g-row">
+                <Field label="Forget by topic"><input className="g-input g-input--lg" value={forgetTopic} onChange={e => setForgetTopic(e.target.value)} placeholder="e.g. atr stops" /></Field>
+                <button className="g-btn" onClick={forgetByTopic} disabled={!forgetTopic.trim()}>Forget matching</button>
+                <button className="g-btn" onClick={recheck}>Re-check sources</button>
+              </div>
+            </Card>
+
+            {webNotes.length === 0 ? (
+              <EmptyState icon="🌐" title="No web notes saved" body={'Say "research <topic> online" and Goga reads a few public pages, checks whether they agree, and saves what they say with the sources and excerpts.'} />
+            ) : (
+              <Card title={`${webNotes.length} web note${webNotes.length === 1 ? '' : 's'}`}>
+                {webNotes.map(n => (
+                  <div key={n.id} style={{ padding: '10px 0', borderTop: '1px solid var(--border)' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                      <Chip tone={STATUS_TONE[n.status]}>{n.status}</Chip>
+                      <span style={{ flex: 1, fontSize: 'var(--fs-body)' }}>{n.claim}</span>
+                      {n.stale && <Chip tone="warn">stale</Chip>}
+                      <span className="g-caption g-faint" style={{ flexShrink: 0 }}>
+                        {n.sourceCount} source{n.sourceCount === 1 ? '' : 's'} · {n.ageDays === 0 ? 'today' : `${n.ageDays}d`}
+                      </span>
+                      <button className="g-btn g-btn--ghost g-btn--sm" onClick={() => forgetNote(n.id)} aria-label="Forget note">✕</button>
+                    </div>
+                    <div className="g-caption g-faint" style={{ marginTop: 4 }}>
+                      {n.sources.map(s => s.url).filter((u, i, a) => a.indexOf(u) === i).map(u => <div key={u}>{u}</div>)}
+                    </div>
+                    {n.status === 'conflicting' && n.positions?.map((p, i) => (
+                      <div key={i} className="g-caption" style={{ marginTop: 4 }}>side {i + 1}: {p.text} — {p.sources.map(s => s.url).join(', ')}</div>
+                    ))}
+                  </div>
+                ))}
+              </Card>
+            )}
+          </>
         )}
 
         {tab === 'store' && (

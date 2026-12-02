@@ -331,6 +331,12 @@ export interface MainHandlers {
   'evolution:recordSkill': (input: { name: string; whenToUse: string; steps: string[]; tools?: string[] }) => Promise<import('./evolution').SkillRecord>
   'evolution:deleteSkill': (id: string) => Promise<void>
 
+  // Verified web-note policy: what was learned from the web, with its status and age
+  'webNotes:list': () => Promise<import('./webNotes').WebNoteView[]>
+  'webNotes:forget': (arg: { id: number } | { topic: string }) => Promise<{ removed: number }>
+  'webNotes:recheck': () => Promise<{ checked: number; stale: number }>
+  'webNotes:policy': () => Promise<import('./webNotes').WebNotePolicy>
+
   // Goga working on its own source code: read and search freely, write only on approval
   'selfwork:state': () => Promise<import('./selfwork').SelfWorkState>
   'selfwork:files': () => Promise<import('./selfwork').RepoFile[]>

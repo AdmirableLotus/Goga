@@ -243,6 +243,12 @@ export interface AppSettings {
   // public pages, summarises them locally, and remembers source-grounded notes. Off = never browse.
   // Search queries and page fetches go to the internet; summarising and storage stay local.
   webLearnEnabled: boolean
+  // Kill switch for automatic saving of web notes: when off, research can still read pages but
+  // nothing is written to memory. Separate from webLearnEnabled so an unattended save path can be
+  // stopped without turning recall off.
+  webLearnSavesEnabled: boolean
+  // Hard cap on how many web notes may be saved in one rolling hour.
+  webLearnMaxSavesPerHour: number
   // Which browser Goga drives for interactive automation. 'firefox' uses the built-in
   // WebDriver BiDi layer against installed Firefox; 'brave' uses the Playwright/Chromium
   // tools against installed Brave. This is the user's browsing preference only — it does NOT
@@ -412,6 +418,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   mediaFastModel: 'medium',
   videoReadFrames: true,
   webLearnEnabled: true,
+  webLearnSavesEnabled: true,
+  webLearnMaxSavesPerHour: 20,
   browserEngine: 'firefox',
   braveSessionMode: 'everyday',
   ttsProvider: 'sapi',

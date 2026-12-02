@@ -580,6 +580,12 @@ export default function SettingsPage() {
         <Field label="Learn from the web when asked ('research X online' — searches, reads, and summarizes pages locally; never browses on its own)">
           <input type="checkbox" checked={settings.webLearnEnabled ?? true} onChange={e => update({ webLearnEnabled: e.target.checked })} />
         </Field>
+        <Field label="Kill switch — allow web research to SAVE notes to memory (off = it can still read pages but nothing is written)">
+          <input type="checkbox" checked={settings.webLearnSavesEnabled ?? true} onChange={e => update({ webLearnSavesEnabled: e.target.checked })} />
+        </Field>
+        <Field label={`Web-note save limit per hour (${settings.webLearnMaxSavesPerHour ?? 20})`}>
+          <input type="number" min={0} max={200} value={settings.webLearnMaxSavesPerHour ?? 20} onChange={e => update({ webLearnMaxSavesPerHour: Math.max(0, parseInt(e.target.value, 10) || 0) })} style={{ width: 100 }} />
+        </Field>
         <Field label="Browser Goga drives for interactive automation">
           <select
             value={settings.browserEngine ?? 'firefox'}
