@@ -139,9 +139,24 @@ export function isWebSearch(text: string): boolean {
   return /\b(search|google|look up|find)\b/i.test(text) && WEB_CUE.test(text)
 }
 
-/** "answer from what you read online", "what did you find on the web about X" — recall only. */
+/**
+ * "what have you verified about X", "what is unverified in your notes", "have you confirmed X" —
+ * a question about the STATUS of saved notes. It names the note store rather than the web, so it
+ * needs no web cue: the user is asking what the notes say and how well backed they are. Without
+ * this, that phrasing fell through to the plain chat model, which answered from its own memory and
+ * never showed a label or a source.
+ */
+const STATUS_RECALL = /\b(what have you (verified|confirmed|checked)|what('?s| is| are) (been )?(verified|unverified|conflicting|confirmed)|have you (verified|confirmed|checked|saved) (that|this|anything|any|about|on|it|what)|which (of (your|the) )?(notes?|research|claims?) (are|is) (verified|unverified|conflicting)|is .{0,40}\b(verified|unverified|conflicting)\b|what do your notes say|from your (saved |web )?notes)\b/i
+
+/** "answer from what you read online", "what did you find about X" — recall only. */
 export function isWebRecall(text: string): boolean {
   if (/https?:\/\/\S+/i.test(text)) return false
+  if (STATUS_RECALL.test(text)) return true
+  // "what did you find about X" is what Goga's own research reply tells the user to ask, so it
+  // must reach recall with or without the word "online". A message that OPENS with a research
+  // verb ("find out about X online") is a learn request, not this one.
+  if (/^\s*(hey |ok |okay |please |can you |could you |would you )*(research|find out|look up|learn about|read up on|study)\b/i.test(text)) return false
+  if (/\bwhat did you (find|learn|read) (about|on|in)\b/i.test(text)) return true
   return WEB_CUE.test(text)
     && /\b(what did you (find|learn|read)|from (what|your).*\b(read|found|notes)|according to your research|from your (web )?research|recall)\b/i.test(text)
 }

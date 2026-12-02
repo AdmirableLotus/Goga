@@ -23,6 +23,23 @@ describe('web-learning intent detection', () => {
     expect(isWebRecall('research stops online')).toBe(false)                   // that is a learn request
   })
 
+  it('routes a question about note status to recall, without needing a web cue', () => {
+    // The phrasing the check used. It names the note store, not the web, so it must still recall.
+    expect(isWebRecall('what have you verified about HTTP 200')).toBe(true)
+    expect(isWebRecall('what have you verified about caffeine half life')).toBe(true)
+    expect(isWebRecall('what have you confirmed about HTTP 302')).toBe(true)
+    expect(isWebRecall('which of your notes are unverified')).toBe(true)
+    expect(isWebRecall('is HTTP 200 verified')).toBe(true)
+    expect(isWebRecall('what do your notes say about HTTP 302')).toBe(true)
+    // And the wording Goga's own research reply suggests, with no "online" at the end.
+    expect(isWebRecall('what did you find about HTTP 200')).toBe(true)
+    expect(isWebRecall('what did you learn about HTTP 302')).toBe(true)
+    // Ordinary chat is not hijacked into recall.
+    expect(isWebRecall('what is a 200 status code')).toBe(false)
+    expect(isWebRecall('find out about HTTP 200 online')).toBe(false)          // a learn request
+    expect(isWebRecall('research HTTP 200 online')).toBe(false)
+  })
+
   it('strips command words down to the topic', () => {
     expect(extractTopic('research deep learning online')).toBe('deep learning')
     expect(extractTopic('search the web for python asyncio')).toBe('python asyncio')
