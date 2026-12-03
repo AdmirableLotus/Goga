@@ -183,6 +183,8 @@ export function detectCantinaSignedIn(read: { text: string; elements: { role: st
 export class BraveCantinaSession {
   private context: BrowserContext | null = null
   private page: Page | null = null
+  /** Cookie flags for the attached origin, read once at attach. Flags only — never a value. */
+  private cookieFlagsCache: { name: string; sameSite: string | null; secure: boolean; httpOnly: boolean }[] = []
   /** Everyday mode: the attached browser. Held so the tab can be closed without closing it. */
   private browser: Browser | null = null
   private openedByGoga: Page | null = null
@@ -886,6 +888,69 @@ export class BraveCantinaSession {
       throw new Error(`refused: the request was redirected off ${target.origin} to ${raw.finalUrl}`)
     }
     return { status: raw.status, contentType: raw.contentType, body: raw.text, bytes: Buffer.byteLength(raw.text, 'utf8') }
+  }
+
+  /**
+   * The flags on the cookies the browser holds for the attached tab's origin — never the values.
+   *
+   * The CSRF question turns on whether the browser would attach the session cookie to a cross-site
+   * request, and that is decided by SameSite/HttpOnly/Secure, not by the secret itself. So this
+   * returns the flags and nothing else: no cookie value, no token, nothing that could be replayed.
+   */
+  async sessionCookieFlags(): Promise<{ name: string; sameSite: string | null; secure: boolean; httpOnly: boolean }[]> {
+    if (!this.cookieFlagsCache.length) await this.loadCookieFlags()
+    return this.cookieFlagsCache.slice()
+  }
+
+  /**
+   * Fill the cookie-flag cache from the browser's own cookie store for this origin.
+   *
+   * Playwright's cookie API returns name/value/flags, so the value is read by the library and then
+   * thrown away here — only the four flags are kept. The value is never logged, returned or stored.
+   */
+  private async loadCookieFlags(): Promise<void> {
+    if (!this.context || !this.page) return
+    const tab = safeUrl(this.page)
+    let origin = ''
+    try { origin = tab ? new URL(tab).origin : '' } catch { origin = '' }
+    if (!origin) return
+    const jar = await this.context.cookies(origin)
+    this.cookieFlagsCache = jar.map(c => ({
+      name: c.name,
+      sameSite: c.sameSite ? String(c.sameSite) : null,
+      secure: !!c.secure,
+      httpOnly: !!c.httpOnly,
+    }))
+  }
+
+  /**
+   * Read the app's own bundled JavaScript, from the same public files the browser already fetched.
+   *
+   * This is the client-trust input, and it is deliberately a plain public GET: the page's script
+   * tags are the addresses of the bundle, and each chunk is read from the site's own static path.
+   * No session is needed, nothing is sent that is not a static asset request, and no page text is
+   * modified. If the page cannot be read or lists no scripts, this throws so the caller reports
+   * `inconclusive` rather than treating an empty string as a clean bundle.
+   */
+  async readSiteBundle(): Promise<string> {
+    if (!this.alive() || !this.page) throw new Error('no tab is attached')
+    // A string, not a callback: the main config has no DOM lib, and the existing readers do the same.
+    const srcs = await this.page.evaluate(
+      `Array.from(document.querySelectorAll('script[src]')).map(function(s){return s.src}).filter(Boolean)`,
+    )
+    const list: string[] = Array.isArray(srcs) ? (srcs as string[]) : []
+    if (!list.length) throw new Error('the page lists no script files')
+    const origin = new URL(safeUrl(this.page) ?? 'https://invalid.local/').origin
+    const chunks: string[] = []
+    for (const src of list.slice(0, 40)) {
+      let abs: URL
+      try { abs = new URL(src) } catch { continue }
+      if (abs.origin !== origin) continue   // only the app's own scripts
+      const r = await this.fetchInTab(abs.toString())
+      if (r.status === 200) chunks.push(r.body)
+    }
+    if (!chunks.length) throw new Error('none of the page\'s scripts could be read')
+    return chunks.join('\n')
   }
 
   /**

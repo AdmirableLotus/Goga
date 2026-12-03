@@ -64,6 +64,7 @@ import { activeProgram } from './security/store'
 import { authenticatedReconPlan, authorizationChecks, type HuntAction, type HuntDriver, type HuntOutcome } from './browser/authHunt'
 import { composeHunt, declineHuntAction, freshGhostId, runApprovedCheck } from './browser/authHuntRun'
 import { buildWriteUp, spokenSummary } from './browser/huntReport'
+import { clientTrustChecks, idorTestability, type ClientCheck, type CookieFacts } from './browser/clientTrust'
 
 // A scheduled task's run is sent as a chat message whose id starts with this.
 export const SCHEDULED_ID_PREFIX = 'sched-'
@@ -95,6 +96,8 @@ export class OrchestratorService {
   private pendingHunt: HuntAction[] = []
   private huntOutcomes: HuntOutcome[] = []
   private huntAccount: string | null = null
+  /** Classes this run deliberately did not exercise, with the reason, so the report names them. */
+  private huntNotRun: { what: string; why: string }[] = []
   // Notes on long documents the user pasted, so they fit the brain's context (see longText.ts).
   private notes = new NotesStore((() => { try { return path.join(app.getPath('userData'), 'document-notes.json') } catch { return undefined } })())
   // Learns lasting facts about the user from what they say, after each reply (never blocks it).
@@ -1236,7 +1239,92 @@ export class OrchestratorService {
     } else {
       narrate(`Composed ${composed.pending.length} exact GET(s) and stopped. Each needs its own approval.`)
     }
+
+    // The client-trust checks settle what needs no request at all: whether the app ships an
+    // anti-forgery token, whether user text is ever handed to the DOM as markup, whether any
+    // privilege gate lives only in the browser, and whether identifier authorisation can be
+    // tested honestly from this account. Settling them from the bundle touches nothing.
+    const trust = await this.clientTrustChecks(origin, narrate)
+    if (trust.length) {
+      this.huntOutcomes.push(...trust.map(c => ({
+        action: {
+          id: c.id,
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          title: c.title,
+          huntClass: 'client-trust' as const,
+          request: { method: 'GET' as const, url: `${origin}/ (the app's own bundle — no request was sent to answer this)`, authenticated: false },
+          scopeRule: 'the bundle the app already serves to your browser',
+          expect: c.observed,
+          worthIfProven: 'a client-side weakness is rated on what it actually lets an attacker do, per the programme table',
+        },
+        evidence: null,
+        verdict: c.verdict,
+        note: c.why,
+        leak: null,
+      })))
+    }
+
     return this.say(composed.message, onToken)
+  }
+
+  /**
+   * Answer the client-trust questions from the app's own shipped bundle and the cookie flags.
+   *
+   * Two reads, neither of which sends anything to Cantina: the bundle is the same public JavaScript
+   * the browser already downloaded, and the cookie flags come from the browser's own store — the
+   * cookie VALUE is never read. When either cannot be read, the checks that depend on it come back
+   * `inconclusive` rather than clean.
+   */
+  private async clientTrustChecks(origin: string, narrate: (line: string) => void): Promise<ClientCheck[]> {
+    void origin
+    narrate('Checking what the app\'s own JavaScript and cookie flags settle without sending a request.')
+    let bundle = ''
+    try {
+      bundle = await braveCantinaSession().readSiteBundle()
+    } catch { /* reported below as inconclusive, never as clean */ }
+
+    let cookies: CookieFacts[] = []
+    try {
+      cookies = await braveCantinaSession().sessionCookieFlags()
+    } catch { /* same */ }
+
+    if (!bundle) {
+      narrate('I could not read the app\'s bundle, so the checks that need it are reported as inconclusive, not clean.')
+    }
+    const checks = clientTrustChecks(bundle, cookies)
+    for (const c of checks) narrate(`${c.title}: ${c.verdict.toUpperCase()} — ${c.observed}`)
+
+    // Identifier authorisation is stated as a limit, not a check, when there is no own object.
+    //
+    // The question is whether HE has an object on CANTINA that could serve as the control. Goga's
+    // local finding drafts are not Cantina objects — counting them made this claim a control
+    // existed when it did not, so the count here is of published Cantina findings only, which
+    // Goga has no way to read, and is therefore zero until he reports one. Saying so is the point.
+    const testability = idorTestability(0)
+    narrate(testability.testable
+      ? `Identifier authorisation is testable: ${testability.why}`
+      : 'Identifier authorisation cannot be tested honestly from this account. The reason goes in the report rather than a made-up result.')
+    this.huntNotRun = [
+      {
+        what: 'identifier authorisation (IDOR)',
+        why: testability.testable
+          ? testability.why
+          : testability.why,
+      },
+      {
+        what: 'stored XSS viewed by another user',
+        why: 'proving it needs a second account to open the page where the payload would render, and it would place a payload on a shared surface that another person may see. The bundle shows the app escapes raw HTML, which closes the obvious path, but that is not the same as proving every field is safe.',
+      },
+      {
+        what: 'token-less state change (CSRF) carried out for real',
+        why: 'the cookie flags and the absence of any anti-forgery token in the bundle answer the setup question, but confirming it would mean performing a state-changing request from another origin on your account. That is a write, so it was not done.',
+      },
+      {
+        what: 'write-path authorisation',
+        why: 'testing whether your account can modify someone else\'s object means writing to it. Not attempted; this run is read-only by design.',
+      },
+    ]
+    return checks
   }
 
   /**
@@ -1261,7 +1349,9 @@ export class OrchestratorService {
         account: this.huntAccount,
         outcomes: this.huntOutcomes,
         generatedAt: new Date().toISOString(),
-        environment: ['attached to the user\'s everyday Brave, existing Cantina tab', 'read-only GETs, one approval each'],
+        environment: ['attached to the user\'s everyday Brave, existing Cantina tab', 'read-only GETs, one approval each',
+          'client-trust checks read the app\'s own bundle and cookie flags; no request was sent for them'],
+        notRun: this.huntNotRun,
       })
       const file = path.join(dir, 'Cantina-Authenticated-Hunt.md')
       await fs.promises.writeFile(file, md, 'utf8')

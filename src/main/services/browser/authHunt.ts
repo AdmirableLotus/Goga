@@ -67,7 +67,7 @@ export type HuntRefusal =
   | 'state-changing'    // the shape is a write; this module never sends one
 
 /** Class of bug a check is aimed at, so the write-up can group them the way a triager reads them. */
-export type HuntClass = 'authorization' | 'idor' | 'stored-xss' | 'csrf' | 'recon'
+export type HuntClass = 'authorization' | 'idor' | 'stored-xss' | 'csrf' | 'client-trust' | 'recon'
 
 export interface HuntAction {
   id: string

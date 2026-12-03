@@ -22,6 +22,8 @@ export interface WriteUpInput {
   screenshots?: { name: string; path: string }[]
   /** Environment facts worth stating: browser, build, date. */
   environment?: string[]
+  /** Bug classes a run deliberately did not exercise, each with the reason. */
+  notRun?: { what: string; why: string }[]
 }
 
 const TABLE = [
@@ -90,7 +92,7 @@ export function buildWriteUp(input: WriteUpInput): string {
     L.push('## Outcome: no finding proven')
     L.push('')
     L.push(`I ran ${outcomes.length} authenticated check${outcomes.length === 1 ? '' : 's'} inside the signed-in application. `
-      + `${negatives.length} came back negative, and ${inconclusive.length} were inconclusive. `
+      + `${negatives.length} came back negative, and ${inconclusive.length} ${inconclusive.length === 1 ? 'was' : 'were'} inconclusive. `
       + '**No check produced evidence of a vulnerability, so this report proves no finding.** '
       + 'That is the honest result and it is what should be said in an interview: the authenticated surface held on every check that could be run from one account.')
     L.push('')
@@ -187,18 +189,29 @@ export function buildWriteUp(input: WriteUpInput): string {
     })
   }
 
+  // ── The classes this run did not exercise, named rather than glossed ──
+  if (input.notRun?.length) {
+    L.push('## Classes that were not exercised, and why')
+    L.push('')
+    for (const n of input.notRun) L.push(`- **${n.what}** — ${n.why}`)
+    L.push('')
+  }
+
   // ── What could not be tested and why ──
-  L.push('## What this run could not test')
-  L.push('')
-  L.push('- **Reading another researcher\'s object.** Proving this needs a second account or a real foreign '
-    + 'identifier. Naming another real person\'s finding would touch data that is not yours, which the programme\'s '
-    + 'own testing guidelines forbid, so it was not done. A ghost identifier (a well-formed id that belongs to '
-    + 'nobody) was used instead, and its result is recorded above.')
-  L.push('- **Stored XSS seen by another user.** Proving it needs a second account to view the payload, and would '
-    + 'place a payload on a shared surface. Not attempted without that.')
-  L.push('- **Write-path authorisation.** Testing whether your account can modify someone else\'s object would '
-    + 'mean writing to it. Not attempted; this run is read-only by design.')
-  L.push('')
+  // When the caller supplied a per-class list above, this section would repeat it. So it is only
+  // written when there is no such list, and then it carries the full explanation.
+  if (!input.notRun?.length) {
+    L.push('## What this run could not test')
+    L.push('')
+    L.push('- **Reading another researcher\'s object.** Proving this needs a second account or a real foreign '
+      + 'identifier. Naming another real person\'s finding would touch data that is not yours, which the programme\'s '
+      + 'own testing guidelines forbid, so it was not done.')
+    L.push('- **Stored XSS seen by another user.** Proving it needs a second account to view the payload, and would '
+      + 'place a payload on a shared surface. Not attempted without that.')
+    L.push('- **Write-path authorisation.** Testing whether your account can modify someone else\'s object would '
+      + 'mean writing to it. Not attempted; this run is read-only by design.')
+    L.push('')
+  }
 
   // ── Cantina's severity table, quoted ──
   L.push('## Cantina\'s own severity table')
