@@ -1,7 +1,7 @@
 import { ToolRegistry } from './registry'
 import { webLearn } from '../services/webLearning'
 import { aiTrader, journalReport, readAndRecord } from '../services/aitrader/service'
-import { SignalJournalStore, outcomeFromPrices } from '../services/aitrader/platform'
+import { SignalJournalStore, journalSignals, outcomeFromPrices } from '../services/aitrader/platform'
 import { summarise, describeEntry } from '../services/aitrader/signalLedger'
 import { marketData } from '../services/trading/desk'
 
@@ -65,7 +65,7 @@ reg.register({
   const deps = aiTrader()
   if (!deps) return { success: false, error: 'the AI-Trader journal is not running' }
   const text = journalReport(deps, Number(p.limit) || 12)
-  const sum = summarise(new SignalJournalStore(deps.journalFile).list())
+  const sum = summarise(journalSignals(new SignalJournalStore(deps.journalFile)))
   const tally = sum.agents.length
     ? '\n\nPer agent: ' + sum.agents.map(a => `${a.agentName} — ${a.signals} read, ${a.resolved} settled, ${a.heldUp} for, ${a.failed} against (${a.verdict})`).join('; ')
     : ''
@@ -100,24 +100,23 @@ reg.register({
       } catch (err) {
         priceNote = `no price could be read for ${sig.symbol} (${err instanceof Error ? err.message : String(err)})`
       }
-      const priceAtSignal = sig.entryPrice ?? sig.outcome?.priceAtSignal ?? null
-      if (sig.outcome) { lines.push(`${sig.agentName} ${sig.side} ${sig.symbol}: already recorded — ${sig.outcome.why}`); continue }
-      let outcome
-      if (priceAtSignal === null || priceAtCheck === null) {
-        outcome = {
-          kind: 'unmeasurable' as const, checkedAt: new Date().toISOString(), priceAtSignal, priceAtCheck,
-          changePct: null, heldUp: null,
-          why: priceAtSignal === null
-            ? `the platform's post stated no entry price, so the move since cannot be measured; ${priceNote}`
-            : `no later price was read; ${priceNote}`,
-        }
-      } else {
-        outcome = outcomeFromPrices(sig, priceAtSignal, priceAtCheck)
-      }
+      const priceAtSignal = sig.entryPrice
+      const outcome = priceAtSignal === null || priceAtCheck === null
+        ? {
+            kind: 'unmeasurable' as const, checkedAt: new Date().toISOString(), priceAtSignal, priceAtCheck,
+            changePct: null, heldUp: null,
+            why: priceAtSignal === null
+              ? `the platform's post stated no entry price, so the move since cannot be measured; ${priceNote}`
+              : `no later price was read; ${priceNote}`,
+          }
+        : outcomeFromPrices(sig, priceAtSignal, priceAtCheck)
+      // Recorded as a REVISION beside the original, never written over it. Re-running with the
+      // same price at the same moment leaves one revision; a later run adds a second, and both
+      // stay on record.
       store.recordOutcome(sig.id, outcome)
       lines.push(`${sig.agentName} ${sig.side} ${sig.symbol}: ${priceNote}. ${outcome.why}`)
     }
-    lines.push('', 'Measurement only. None of this can cause an order, and a call that was right is not evidence of a method.')
+    lines.push('', 'Measurement only. None of this can cause an order, and a call that was right is not evidence of a method. The original records are unchanged; each measurement is kept as a revision beside them.')
     return { success: true, data: lines.join('\n') }
   } catch (err) { return failure(err) }
 })

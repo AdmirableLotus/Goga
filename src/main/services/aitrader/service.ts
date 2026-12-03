@@ -1,5 +1,5 @@
 import type { VerifiedNote } from '../webLearning'
-import { SignalJournalStore, noteForSignal, postToJournalSignal, readFeed, type FeedRead, type PlatformPost } from './platform'
+import { SignalJournalStore, journalSignals, noteForSignal, postToJournalSignal, readFeed, type FeedRead, type PlatformPost, type JournalEntryRead } from './platform'
 import { summarise, describeEntry, type JournalSignal } from './signalLedger'
 
 /**
@@ -74,12 +74,29 @@ export async function readAndRecord(deps: AiTraderDeps, limit = 20): Promise<Rec
 /** The journal, newest first, as plain text. Says "not enough records to tell" when it must. */
 export function journalReport(deps: AiTraderDeps, limit = 12): string {
   const store = new SignalJournalStore(deps.journalFile)
-  const all = store.list()
+  const all = journalSignals(store)
   const sum = summarise(all)
   if (!all.length) return 'The AI-Trader journal is empty. Say "read the ai-trader feed" and I will read the public signals and start a record.'
-  const newest = all.slice().sort((a, b) => Date.parse(b.readAt) - Date.parse(a.readAt)).slice(0, limit)
+  const newest = store.entries()
+    .sort((a, b) => Date.parse(b.original.readAt) - Date.parse(a.original.readAt))
+    .slice(0, limit)
   const head = `${sum.signals} platform signal(s) on record, ${sum.resolved} settled, ${sum.pending} still waiting on a later price.`
-  return `${head}\n\n${sum.conclusion}\n\n${newest.map((e, i) => describeEntry(e, i + 1)).join('\n\n')}`
+  return `${head}\n\n${sum.conclusion}\n\n${newest.map((e, i) => describeEntryWithHistory(e, i + 1)).join('\n\n')}`
+}
+
+/** One entry with its revisions laid out, so a reader sees the original and what came after. */
+export function describeEntryWithHistory(e: JournalEntryRead, index: number): string {
+  const lines = [describeEntry(e.original, index)]
+  const measurements = e.revisions.filter(r => r.kind === 'measurement')
+  const others = e.revisions.filter(r => r.kind !== 'measurement')
+  for (const r of others) {
+    lines.push(`   revision (${r.kind}, ${r.recordedAt.slice(0, 16).replace('T', ' ')}) — ${r.note}`)
+  }
+  if (measurements.length > 1) {
+    lines.push(`   ${measurements.length} measurements on record; the newest is shown above and all are kept:`)
+    for (const m of measurements) lines.push(`     ${m.recordedAt.slice(0, 16).replace('T', ' ')} — ${m.note}`)
+  }
+  return lines.join('\n')
 }
 
 /**
