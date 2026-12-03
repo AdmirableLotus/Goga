@@ -16,6 +16,12 @@ import { BRAIN_LOAD_WAIT_MS, LocalLlamaService } from './localLlama'
 import { DesktopAdapter } from '../adapters/desktop'
 import { TaskMemoryService } from './taskMemory'
 import { FailureCycleTracker, isTaskTimedOut, TaskTimeoutController, TurnDeduplicator, canonicalizeParams, describeDone, isRepeatableLookup, REPEAT_LIMIT, stepOutput, MAX_RECOVERY, MAX_EQUIVALENT_FAILURES, OVERALL_TASK_TIMEOUT_MS, isPreconditionFailure, preconditionNextStep, refusalText, failureReply } from './agentResilience'
+import {
+  ApprovalBinder, MAX_EMPTY_STEP_RETRIES, MAX_TOOL_NAME_RETRIES, MAX_DESCRIBED_INSTEAD_OF_ACTED,
+  ONE_SHOT_TOOLS, actOnOriginalInstruction, actionKey, checkRepeat, describedNotActedFailure,
+  emptyStepFeedback, isEmptyPlan, isAcknowledgementOnly, isPlanWithoutAction, repeatReply,
+  unknownToolFailure, unknownToolFeedback,
+} from './agentStepGuards'
 import { nanoid } from '../utils/nanoid'
 import { plannerDiagnostic, redactDiagnosticText } from './plannerDiagnostics'
 import { VerificationEngine } from './verificationEngine'
@@ -64,6 +70,11 @@ interface LLMToolCall {
   approvalReason?: string
   /** True when the model failed to emit valid JSON after all retries — NOT a genuine task completion. */
   _planningFailed?: boolean
+  /**
+   * Valid JSON with no tool and no substantial answer: a step that would do nothing. It has
+   * its own bounded retry in the loop, separate from the malformed-JSON reprompt.
+   */
+  _emptyStep?: boolean
 }
 
 export class AgentLoop {
@@ -202,6 +213,15 @@ export class AgentLoop {
     const taskStart = Date.now()
     const cycleTracker = new FailureCycleTracker(MAX_EQUIVALENT_FAILURES)
     const dedup = new TurnDeduplicator()
+    // One approval for one action: a second prompt for the same action is suppressed, and a
+    // changed action supersedes the earlier prompt rather than stacking beside it.
+    const approvals = new ApprovalBinder()
+    // How many corrective replans this turn has spent on an invented tool name, an empty step,
+    // and a plan written instead of an action. Each is bounded, and each is reset by progress.
+    let toolNameRetries = 0
+    let emptyStepRetries = 0
+    let describedRetries = 0
+    let pendingNudge: string | undefined
 
     // Overall deadlines are disabled by default; Stop still aborts the shared
     // signal. The controller supports finite budgets for callers that need one.
@@ -252,8 +272,9 @@ export class AgentLoop {
           : AgentLoop.getHardcodedFollowUp(task, completedSteps)
         if (i <= 1) plannerDiagnostic('planner.hardcodedFirstStep', { step: i, result: hardcoded })
         const toolCall = hardcoded ?? await this.planNextStep(
-          task, completedSteps, screenshotB64, activeWindow, patternHint, signal
+          task, completedSteps, screenshotB64, activeWindow, patternHint, signal, pendingNudge
         )
+        pendingNudge = undefined
 
         if (signal.aborted) break
 
@@ -273,14 +294,55 @@ export class AgentLoop {
               ? [fromPage]
               : [toolCall.reply || 'Model failed to produce a valid tool call.', stepReason]
             finalReply = (parts.filter(Boolean).join('\n\n') || 'Model failed to produce a valid tool call.')
+              + `\n\nThe request was: "${task.slice(0, 240)}". Nothing ran for it. `
+              + (completedSteps.length
+                ? 'The steps listed above are everything that did happen. Tell me the single next step you want and I will run that one.'
+                : 'Tell me the single first step you want and I will run that one — for example "search your own code for replyHonesty".')
               + honestyNote(completedSteps)
             this.setState({ status: fromPage ? 'done' : 'error',
               error: fromPage ? undefined : 'planning_failed: invalid planner response' })
             this.log.error(`Agent planning failed: model did not emit valid JSON after retry`)
           } else {
-            finalReply = (toolCall.reply || 'Task complete.') + honestyNote(completedSteps)
-            this.setState({ status: 'done' })
-            this.log.info(`Agent done after ${i + 1} steps`)
+            const fromPage = AgentLoop.answerAfterRead(task, completedSteps)
+            // ── EMPTY STEP GUARD ─────────────────────────────────────────────
+            // "On it, My Lady." with no tool call and no result ended a live turn with nothing
+            // done. A step that neither acts nor answers is not a completion, so the model is
+            // asked once more for one concrete action, with the request still in front of it.
+            if (isEmptyPlan(toolCall, { pageAnswerAvailable: !!fromPage }) && emptyStepRetries < MAX_EMPTY_STEP_RETRIES) {
+              emptyStepRetries++
+              this.log.warn(`Agent empty step (${emptyStepRetries}/${MAX_EMPTY_STEP_RETRIES}): the plan had no tool and no substantive answer — asking for an action`)
+              pendingNudge = emptyStepFeedback({ said: toolCall.reply, task, stepsRan: completedSteps.length })
+              continue
+            }
+            // ── DESCRIBED INSTEAD OF ACTED ───────────────────────────────────
+            // A numbered plan with no tool call ("Navigate to the Site / Identify the Page /
+            // Perform XSS Testing") was what the model produced twice for a real request. Re-issue
+            // the SAME request — the model's plan is discarded, not turned into the reply.
+            if (fromPage) {
+              finalReply = fromPage + honestyNote(completedSteps)
+              this.setState({ status: 'done' })
+              this.log.info(`Agent answered from the page it read`)
+            } else if (isPlanWithoutAction(toolCall.reply)) {
+              if (describedRetries < MAX_DESCRIBED_INSTEAD_OF_ACTED) {
+                describedRetries++
+                this.log.warn(`Agent described a plan with no tool call (${describedRetries}/${MAX_DESCRIBED_INSTEAD_OF_ACTED}) — re-issuing the request with an instruction to act`)
+                pendingNudge = actOnOriginalInstruction(task, { attempt: describedRetries })
+                continue
+              }
+              // The bound is spent. Name the task and the address in it; never ask the user to
+              // describe the task they already described.
+              finalReply = describedNotActedFailure({ userText: task, attempts: describedRetries, lastReply: toolCall.reply })
+              this.setState({ status: 'error', error: 'described_not_acted' })
+              this.log.error(`Agent could not act on the request after ${describedRetries} replans — reported it instead`)
+            } else if (emptyStepRetries > 0 && isAcknowledgementOnly(toolCall.reply)) {
+              finalReply = `I asked twice for a concrete step and got "${String(toolCall.reply ?? '').trim()}" again, so nothing ran. `
+                + `The request was: "${task.slice(0, 300)}". Tell me the single first step you want taken and I will run it.`
+              this.setState({ status: 'error', error: 'empty_step_exhausted' })
+            } else {
+              finalReply = (toolCall.reply || 'Task complete.') + honestyNote(completedSteps)
+              this.setState({ status: 'done' })
+              this.log.info(`Agent done after ${i + 1} steps`)
+            }
           }
           break
         }
@@ -296,11 +358,11 @@ export class AgentLoop {
         }
 
         // ── CHOOSE TOOL ───────────────────────────────────────────────────────
-        // Unknown tool: inject a structured error into the step history and allow
-        // ONE replanning attempt. The error lists valid tool names so the LLM can
-        // self-correct. A second consecutive unknown-tool response hard-stops.
-        // Invented names for abilities Goga has ("terminal" → shell.execute). Mapped before the
-        // risk check below, so the real tool's approval rules still apply.
+        // An unknown tool name is a guess to correct, not a dead turn. The error and the
+        // nearest real names go back to the model and it retries within the same turn, a
+        // bounded number of times. A retry that succeeds never surfaces the failure.
+        // Invented names for abilities Goga has ("terminal" → shell.execute) are mapped first,
+        // so the real tool's approval rules still apply.
         if (!this.registry.get(toolCall.tool)) {
           const alias = resolveToolAlias(toolCall.tool, toolCall.params)
           if (alias && 'ask' in alias) {
@@ -319,27 +381,70 @@ export class AgentLoop {
         if (!toolDef) {
           plannerDiagnostic('validation.rejected', { reason: 'Tool is not registered', tool: toolCall.tool })
           this.log.warn(`Agent requested unregistered tool: ${toolCall.tool}`)
-          const validTools = this.registry.list().map(t => t.name).join(', ')
+          const validTools = this.registry.list().map(t => t.name)
           const errorStep: AgentStep = {
             index: i,
             thought: toolCall.thought,
             tool: toolCall.tool,
             params: toolCall.params,
-            result: { success: false, error: `Unknown tool "${toolCall.tool}". Valid tools: ${validTools}` },
+            result: { success: false, error: `Unknown tool "${toolCall.tool}".` },
             verified: false,
             timestamp: Date.now()
           }
           completedSteps.push(errorStep)
           this.state.steps.push(errorStep)
           this.pushState()
-          // Hard-stop on second consecutive unknown-tool — prevents infinite loop
-          const prevStep = completedSteps[completedSteps.length - 2]
-          if (prevStep && !this.registry.get(prevStep.tool)) {
-            finalReply = `I requested an unknown tool ("${toolCall.tool}") twice in a row and stopped to avoid looping.`
+          if (toolNameRetries >= MAX_TOOL_NAME_RETRIES) {
+            finalReply = unknownToolFailure(toolCall.tool, validTools, toolNameRetries + 1)
+              + honestyNote(completedSteps)
             this.setState({ status: 'error', error: `unknown_tool: ${toolCall.tool}` })
+            this.log.error(`Agent could not name a real tool after ${toolNameRetries + 1} attempts`)
             break
           }
-          continue  // one replanning attempt — LLM sees the error step
+          toolNameRetries++
+          this.log.info(`Agent unknown tool "${toolCall.tool}" (${toolNameRetries}/${MAX_TOOL_NAME_RETRIES}) — feeding the real names back and retrying`)
+          pendingNudge = unknownToolFeedback(toolCall.tool, validTools)
+          continue
+        }
+        // A real tool name means the naming problem is solved; the counter starts again.
+        toolNameRetries = 0
+
+        if (signal.aborted) break
+
+        // ── REPEAT GUARD ──────────────────────────────────────────────────────
+        // Checked BEFORE any approval is asked for: a repeat must not put a prompt in front of
+        // the user for work that already ran. Two ways to trip — the same call that already
+        // succeeded, and one tool run over and over with nothing in between.
+        const trip = checkRepeat(
+          completedSteps.map(s => ({
+            tool: s.tool, params: s.params,
+            result: { success: s.result.success },
+            checkFailed: s.check?.outcome === 'failed',
+          })),
+          toolCall.tool,
+          toolCall.params,
+          { isLookup: isRepeatableLookup(toolCall.tool) },
+        )
+        if (trip) {
+          this.log.warn(`Agent repeat guard tripped (${trip.kind}): ${toolCall.tool} ran ${trip.ran} time(s) — stopping turn`)
+          const earlier = [...completedSteps].reverse().find(s => s.tool === trip.tool && s.result.success)
+          const oneShot = trip.kind === 'identical' && ONE_SHOT_TOOLS.has(trip.tool)
+            && earlier?.result.success && earlier.check?.outcome !== 'failed'
+          if (oneShot && earlier) {
+            // The action really did happen. Running it again would do it twice, so the honest
+            // answer is that it is done — not a claim about a repeat this turn refused.
+            finalReply = `Done — ${describeDone(earlier)}. (I stopped instead of doing it a second time.)`
+              + honestyNote(completedSteps)
+          } else {
+            finalReply = repeatReply({
+              trip,
+              goal: task,
+              // What the tool returned, labelled as its output — never as the answer.
+              whatItFound: earlier?.result.success ? stepOutput(earlier.result.data) : undefined,
+            }) + honestyNote(completedSteps)
+          }
+          this.setState({ status: 'done' })
+          break
         }
 
         // ── RISK CHECK ────────────────────────────────────────────────────────
@@ -354,23 +459,38 @@ export class AgentLoop {
 
         // ── APPROVAL GATE ─────────────────────────────────────────────────────
         if (decision.requiresApproval) {
-          // The prompt the user reads is the model's own sentence, so a precondition it
-          // asserts there is checked against the steps that have actually succeeded. A live
-          // run showed "Now that the target has been successfully declared" as an approval
-          // reason with no declaration in existence.
-          const claimFree = dropUnbackedPreconditionClaims(
-            toolCall.thought || toolCall.tool,
-            completedSteps.map(st => ({ tool: st.tool, result: st.result })),
-          )
-          if (claimFree.dropped.length) {
-            this.log.warn(`Approval prompt: dropped an unmet precondition claim before asking: ${claimFree.dropped.join(' ')}`)
-          }
-          const promptThought = claimFree.content || `${toolCall.tool} - approving runs it against the target it names.`
-          const approved = await this.requestApproval({ ...toolCall, thought: promptThought }, decision.reason, signal)
-          if (!approved) {
-            finalReply = `Action rejected: ${toolCall.tool}. I'll stop here.`
-            this.setState({ status: 'done' })
-            break
+          // One intended action, one prompt. Asking again for the SAME action is suppressed:
+          // it was already put to the user. When the action changed, the earlier prompt is
+          // superseded so the user is never looking at two live asks for one request.
+          const key = actionKey(toolCall.tool, toolCall.params)
+          const ask = approvals.before(key)
+          if (!ask.ask) {
+            this.log.warn(`Agent approval suppressed: ${toolCall.tool} with those arguments was already approved this turn`)
+          } else {
+            if (ask.supersededId) {
+              this.log.info(`Agent approval superseded: ${ask.supersededId} was for a different action and is withdrawn`)
+              try { ActionStore.getInstance().reject(ask.supersededId) } catch { /* not in the store */ }
+              getMainWindow()?.webContents.send('action:update', { id: ask.supersededId, status: 'rejected' })
+            }
+            // The prompt the user reads is the model's own sentence, so a precondition it
+            // asserts there is checked against the steps that have actually succeeded. A live
+            // run showed "Now that the target has been successfully declared" as an approval
+            // reason with no declaration in existence.
+            const claimFree = dropUnbackedPreconditionClaims(
+              toolCall.thought || toolCall.tool,
+              completedSteps.map(st => ({ tool: st.tool, result: st.result })),
+            )
+            if (claimFree.dropped.length) {
+              this.log.warn(`Approval prompt: dropped an unmet precondition claim before asking: ${claimFree.dropped.join(' ')}`)
+            }
+            const promptThought = claimFree.content || `${toolCall.tool} - approving runs it against the target it names.`
+            const approved = await this.requestApproval({ ...toolCall, thought: promptThought }, decision.reason, signal, ask => approvals.opened(key, ask))
+            approvals.settled(key, approved)
+            if (!approved) {
+              finalReply = `Action rejected: ${toolCall.tool}. I'll stop here.`
+              this.setState({ status: 'done' })
+              break
+            }
           }
         }
 
@@ -390,17 +510,6 @@ export class AgentLoop {
             finalReply = `I already performed ${toolCall.tool} with those arguments this turn and it did not work, so I stopped instead of repeating it.`
             this.setState({ status: 'error', error: `duplicate_action: ${toolCall.tool}` })
           }
-          break
-        }
-
-        // ── REPEAT GUARD ──────────────────────────────────────────────────────
-        // The same lookup with slightly different inputs, again and again (trading.analyze
-        // 12 times in one turn): stop and report what it found instead of spending every step.
-        const lookups = completedSteps.filter(s => s.tool === toolCall.tool && s.result.success)
-        if (isRepeatableLookup(toolCall.tool) && lookups.length >= REPEAT_LIMIT) {
-          this.log.warn(`Agent repeat guard: ${toolCall.tool} already ran ${lookups.length} times — stopping turn`)
-          finalReply = `I kept running ${toolCall.tool} (${lookups.length} times) without moving on, so I stopped. Here's what it found:\n\n${stepOutput(lookups[lookups.length - 1].result.data)}` + honestyNote(completedSteps)
-          this.setState({ status: 'done' })
           break
         }
 
@@ -629,7 +738,13 @@ export class AgentLoop {
     screenshotB64: string | undefined,
     activeWindow: string,
     patternHint: string,
-    signal: AbortSignal
+    signal: AbortSignal,
+    /**
+     * A corrective instruction to put to the model before it plans — the unknown-tool feedback
+     * or the empty-step instruction. It is appended as one more user turn, after the task and
+     * the step history, so the original request stays in view and is never replaced.
+     */
+    nudge?: string,
   ): Promise<LLMToolCall> {
     const settings = SettingsService.getInstance().get()
     const facts = await this.brain.findRelevantFacts(task, 6)
@@ -695,6 +810,7 @@ What is the next single action to take?`
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userContent }
     ]
+    if (nudge) messages.push({ role: 'user', content: nudge })
 
     try {
       let raw: string
@@ -799,10 +915,10 @@ What is the next single action to take?`
   }
 
   private parseToolCall(raw: string): LLMToolCall {
-    const reject = (reason: string): LLMToolCall => {
+    const reject = (reason: string, extra?: Partial<LLMToolCall>): LLMToolCall => {
       plannerDiagnostic('parser.rejected', { reason })
       return { thought: reason, tool: '', params: {}, done: true,
-        reply: `Unable to plan an executable action: ${reason}`, _planningFailed: true }
+        reply: `Unable to plan an executable action: ${reason}`, _planningFailed: true, ...extra }
     }
     // Accept a complete JSON object, optionally in a single markdown fence.
     // Never turn prose, JSON syntax errors or invalid schema into completion.
@@ -814,6 +930,24 @@ What is the next single action to take?`
       if (parsed.thought !== undefined && typeof parsed.thought !== 'string') return reject('thought must be a string')
       if (parsed.reply !== undefined && typeof parsed.reply !== 'string') return reject('reply must be a string')
       const thought = typeof parsed.thought === 'string' && parsed.thought ? parsed.thought : 'No thought provided'
+      // Valid JSON, "done": false, but no tool: the model produced a step that does nothing.
+      // This is an EMPTY STEP, not a malformed plan — it has its own bounded retry that asks
+      // for one concrete action, and it is exactly what the 14B emitted when asked to call a
+      // tool it does not have. Treating it as a dead turn is what lost the reply live.
+      if (parsed.done !== true && (typeof parsed.tool !== 'string' || !parsed.tool.trim())) {
+        // A tool that is present but not a string is malformed; a missing or empty one is an
+        // empty step. The difference matters: one needs the JSON reprompt, the other needs the
+        // "take one concrete action" nudge.
+        if (parsed.tool !== undefined && parsed.tool !== null && typeof parsed.tool !== 'string') {
+          return reject('Non-terminal JSON response has no valid tool field')
+        }
+        plannerDiagnostic('parser.emptyStep', { raw: typeof parsed.thought === 'string' ? parsed.thought.slice(0, 200) : '' })
+        return {
+          thought, tool: '', params: {}, done: true,
+          reply: typeof parsed.reply === 'string' ? parsed.reply : '',
+          _emptyStep: true,
+        }
+      }
       if (parsed.done === true) {
         if (parsed.tool !== undefined && parsed.tool !== '') return reject('Completion cannot also request a tool action')
         if (typeof parsed.reply !== 'string' || !parsed.reply.trim()) return reject('Completion must include a nonempty reply')
@@ -1217,7 +1351,7 @@ Respond with ONLY: {"success": true/false, "reason": "brief explanation"}`
 
   // ── APPROVAL ───────────────────────────────────────────────────────────────
 
-  private requestApproval(call: LLMToolCall, reason: string, signal: AbortSignal): Promise<boolean> {
+  private requestApproval(call: LLMToolCall, reason: string, signal: AbortSignal, onOpen?: (id: string) => void): Promise<boolean> {
     return new Promise((resolve) => {
       const actionId = nanoid()
       const win = getMainWindow()
@@ -1237,6 +1371,7 @@ Respond with ONLY: {"success": true/false, "reason": "brief explanation"}`
       }
 
       ActionStore.getInstance().add(action)
+      onOpen?.(actionId)
       win?.webContents.send('action:approval-required', action)
 
       this.pendingApprovals.set(actionId, { resolve: (approved) => {
