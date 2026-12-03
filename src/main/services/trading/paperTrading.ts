@@ -1,6 +1,7 @@
 import fs from 'fs'
 import type { AlpacaKeys, MarketData } from './marketData'
 import { instrument } from './marketData'
+import { carriesPlatformSignal, platformSignalRefusal } from '../aitrader/provenance'
 
 /**
  * Practice trading with fake money. Stocks and crypto go to the user's Alpaca *paper*
@@ -120,6 +121,10 @@ export class PaperTrading {
   }
 
   async order(req: OrderRequest): Promise<string> {
+    // Same rule as the broker door: a signal read from AI-Trader can never be the reason for an
+    // order. The auto-trader's own reasons never carry it; this refuses it if anything ever does.
+    const fromPlatform = carriesPlatformSignal(req.reason)
+    if (fromPlatform) throw new Error(`Order not placed — ${platformSignalRefusal(fromPlatform, 'paperTrading.order')}`)
     const inst = instrument(req.symbol)
     return inst.market === 'forex' ? this.fxOrder(inst.symbol, req) : this.alpacaOrder(inst.symbol, inst.market === 'crypto', req)
   }

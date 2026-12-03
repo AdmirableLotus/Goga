@@ -9,6 +9,7 @@ import { readAudit, recordAudit } from './audit'
 import { limits, lossLimitReached, readState, riskPasses, riskRefusals, tradingDay, writeState, type RiskState } from './risk'
 import { IntentBook, intentFingerprint } from './intents'
 import { LogService } from '../logs'
+import { carriesPlatformSignal, platformSignalRefusal } from '../aitrader/provenance'
 
 /**
  * The broker: read-only account data, order INTENTS, and the single place an order is
@@ -132,6 +133,14 @@ export class BrokerService {
 
     if (!/^[A-Z][A-Z.]{0,9}$/.test(symbol)) throw new Error(`"${input.symbol}" does not look like a stock symbol (e.g. AAPL)`)
     if (reason.length < MIN_REASON_CHARS) throw new Error(`say why in at least ${MIN_REASON_CHARS} characters — the audit log keeps it`)
+    // A signal read from AI-Trader can never be the reason for an order. Checked here, before
+    // anything is priced, so no tool, chat route, scheduled task or strategy can route one through.
+    const fromPlatform = carriesPlatformSignal(reason)
+    if (fromPlatform) {
+      const why = platformSignalRefusal(fromPlatform, 'broker.prepareOrder')
+      recordAudit({ stage: 'refused', mode, symbol, side, orderType: 'market', price: 0, detail: why })
+      throw new Error(`Order not prepared — ${why}`)
+    }
     if (mode === 'live' && !state.liveEnabled) throw new Error('live trading is switched off in Goga → Trading. Switch it on there first; paper orders work now.')
     const keys = modeKeys(mode)
     if (!keys) {
