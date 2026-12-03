@@ -1,8 +1,9 @@
-import fs from 'fs'
 import path from 'path'
 import { app } from 'electron'
 import type { BrokerMode, RiskLimitsView } from '../../../shared/broker'
 import { SettingsService } from '../settings'
+import { effectiveLimits, mergeLimits, type LimitSources } from '../risk/limits'
+import { RiskStateStore, type ReadResult, type RiskSnapshot } from '../risk/state'
 
 /**
  * Risk state and the rules every order must pass before it can be sent.
@@ -11,6 +12,11 @@ import { SettingsService } from '../settings'
  * model, tool or stray renderer call can switch them on:
  *   - `liveEnabled`, which must be true before a real-money order is sent at all;
  *   - `halted`, the kill switch, which blocks new intents until the user clears it.
+ *
+ * The state itself is persisted atomically and read fail-closed (see services/risk/state.ts).
+ * `readState()` keeps its old shape for every existing caller, but a state that cannot be read
+ * comes back as a HALTED state with the problem as its reason — so anything that trusts
+ * "halted means stop" stops, instead of quietly getting permissive defaults.
  */
 
 export interface RiskState {
@@ -23,22 +29,87 @@ export interface RiskState {
   updatedAt: string
 }
 
-const defaults = (): RiskState => ({ liveEnabled: false, halted: false, haltReason: null, haltedOn: null, lossHaltDay: null, updatedAt: new Date().toISOString() })
+const FALLBACK_HALTED: (problem: string) => RiskState = problem => ({
+  liveEnabled: false,
+  halted: true,
+  haltReason: `Goga's risk state could not be read (${problem})`,
+  haltedOn: null,
+  lossHaltDay: null,
+  updatedAt: new Date().toISOString(),
+})
 
-export function stateFile(): string {
-  return path.join(app.getPath('userData'), 'broker-risk-state.json')
+let store: RiskStateStore | null = null
+
+/** The one store. The path is the same file the previous release used. */
+export function riskStateStore(): RiskStateStore {
+  return store ??= new RiskStateStore({ file: path.join(app.getPath('userData'), 'broker-risk-state.json') })
 }
 
+/** For a test or a throwaway instance: point the store at another file. */
+export function useRiskStateFile(file: string): void {
+  store = new RiskStateStore({ file })
+}
+
+export function toRiskState(s: RiskSnapshot): RiskState {
+  return {
+    liveEnabled: s.liveEnabled, halted: s.halted, haltReason: s.haltReason,
+    haltedOn: s.haltedOn, lossHaltDay: s.lossHaltDay, updatedAt: s.updatedAt,
+  }
+}
+
+/** The full read, including whether it failed and why. Callers that must decide use this. */
+export function readStateResult(): ReadResult { return riskStateStore().read() }
+
+/** Today's stored realised result, for the submission-time check. */
+export function storedDayLoss(): { day: string; realizedPnl: number } | null {
+  const r = riskStateStore().read()
+  return r.ok ? r.state.dayLoss : null
+}
+
+/**
+ * The state as every caller has always read it. On an unreadable or corrupt file this is a
+ * halted state whose reason is the problem, never the permissive default.
+ */
 export function readState(): RiskState {
-  try { return { ...defaults(), ...(JSON.parse(fs.readFileSync(stateFile(), 'utf8')) as Partial<RiskState>) } } catch { return defaults() }
+  const r = riskStateStore().read()
+  return r.ok ? toRiskState(r.state) : FALLBACK_HALTED(r.problem)
 }
 
-export function writeState(patch: Partial<RiskState>): RiskState {
-  const next: RiskState = { ...readState(), ...patch, updatedAt: new Date().toISOString() }
-  const file = stateFile()
-  fs.mkdirSync(path.dirname(file), { recursive: true })
-  fs.writeFileSync(file, JSON.stringify(next, null, 2), { mode: 0o600 })
-  return next
+/** One sentence when the state could not be read, else null. */
+export function stateProblem(): string | null {
+  const r = riskStateStore().read()
+  return r.ok ? null : r.problem
+}
+
+/**
+ * Apply a change to the state and persist it atomically. Refuses (throws) when the current state
+ * cannot be read, so a change can never silently reset a state that was only corrupt.
+ * The one exception is an explicit user repair (`{ repair: true }`), which is how the kill-switch
+ * screen lets the user clear a state file that was damaged: it writes a complete, non-live state.
+ */
+export function writeState(patch: Partial<RiskState>, opts: { repair?: boolean } = {}): RiskState {
+  const current = riskStateStore().read()
+  if (!current.ok && !opts.repair) {
+    throw new Error(`The risk state could not be read, so nothing was changed: ${current.problem}`)
+  }
+  const base: RiskSnapshot = current.ok
+    ? current.state
+    : {
+        schemaVersion: 2, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+        liveEnabled: false, halted: true, haltReason: null, haltedOn: null, lossHaltDay: null,
+        dayLoss: null, exposure: null, openIntents: [], lastBootAt: null, bootCount: 0,
+      }
+  const next = riskStateStore().commit({ ...base, ...patch })
+  return toRiskState(next)
+}
+
+/** Persist today as a loss-halt day, once. Used the moment a loss limit is observed breached. */
+export function noteLossBreach(now = new Date()): void {
+  const day = tradingDay(now)
+  const r = riskStateStore().read()
+  if (!r.ok) return // nothing can be trusted; the refusal paths already fail closed
+  if (r.state.lossHaltDay === day) return
+  try { riskStateStore().commit({ ...r.state, lossHaltDay: day }) } catch { /* the order is refused anyway */ }
 }
 
 /** Today's date in the same reckoning the loss limit uses (local calendar day). */
@@ -47,13 +118,23 @@ export function tradingDay(now = new Date()): string {
   return `${y}-${m}-${d}`
 }
 
+/**
+ * The limits an order is checked against — the strictest of every source.
+ * Kept as a function so existing callers do not change, but it now reads the merged set.
+ */
 export function limits(): RiskLimitsView {
-  const s = SettingsService.getInstance().get()
+  return effectiveLimits()
+}
+
+/** Every raw limit source, for the submission-time check to enforce each one separately. */
+export function limitSources(): { merged: RiskLimitsView; positionCaps: number[]; orderCaps: number[] } {
+  const s = SettingsService.getInstance().get() as unknown as LimitSources
+  const merged = mergeLimits(s)
+  const asNum = (v: unknown, f: number) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : f }
   return {
-    maxPositionPct: Number(s.brokerMaxPositionPct ?? 10),
-    maxOpenPositions: Number(s.brokerMaxOpenPositions ?? 5),
-    maxOrderNotional: Number(s.brokerMaxOrderNotional ?? 2000),
-    dailyLossPct: Number(s.brokerDailyLossPct ?? 3),
+    merged,
+    positionCaps: [asNum(s.brokerMaxPositionPct, 10), asNum(s.tradingMaxPositionPct, 10)],
+    orderCaps: [asNum(s.brokerMaxOrderNotional, 2000)],
   }
 }
 
@@ -106,4 +187,16 @@ export function riskPasses(o: OrderUnderReview, l: RiskLimitsView, state: RiskSt
 /** True when today's loss should halt trading outright (not just block new buys). */
 export function lossLimitReached(dayPnlPct: number, l: RiskLimitsView, state: RiskState, now = new Date()): boolean {
   return state.lossHaltDay === tradingDay(now) || dayPnlPct <= -l.dailyLossPct
+}
+
+/** Record an equity/positions snapshot in the state so exposure survives a restart. */
+export function persistExposure(equity: number, positions: { symbol: string; side: string; value: number }[]): void {
+  const r = riskStateStore().read()
+  if (!r.ok) return
+  try {
+    riskStateStore().commit({
+      ...r.state,
+      exposure: { asOf: new Date().toISOString(), equity, positions, openPositionCount: positions.length },
+    })
+  } catch { /* exposure is a record; a failed write must not fail the read that produced it */ }
 }
