@@ -13,6 +13,9 @@ import { parseAuthenticatedHuntCommand, parseHuntWriteUpCommand, parseBountyAppr
 describe('recognising the authenticated hunt', () => {
   it('takes requests that name his own signed-in account', () => {
     expect(parseAuthenticatedHuntCommand('hunt my cantina account for idor')).not.toBeNull()
+    // The exact sentence that got answered by the paper-trading ledger instead of the hunt: it
+    // contains "my ... account", so the hunt route MUST be checked before parseTradingCommand.
+    expect(parseAuthenticatedHuntCommand('hunt in my signed-in cantina account')).not.toBeNull()
     expect(parseAuthenticatedHuntCommand('check my signed-in cantina workspace for access control bugs')).not.toBeNull()
     expect(parseAuthenticatedHuntCommand('test my cantina session for authorization problems')).not.toBeNull()
     expect(parseAuthenticatedHuntCommand('audit my cantina profile and drafts for idor')).not.toBeNull()

@@ -130,7 +130,8 @@ export function renderAsk(pending: HuntAction[], refused: { id: string; title: s
     lines.push(`Refused before sending (${refused.length}): ` + refused.map(r => `"${r.title}" — ${r.reason}`).join('; '))
     lines.push('')
   }
-  lines.push('Say `approve <id>` for one of them, or `approve all` to run every one listed. '
+  lines.push('Say `approve <id>` for one of them. One approval runs exactly one request; '
+    + 'the rest stay waiting and cost nothing until you name them. '
     + 'Any change to a request invalidates its approval and I will ask again. '
     + 'I will not sign in, will not submit a report, and will not touch another person\'s data.')
   return lines.join('\n')

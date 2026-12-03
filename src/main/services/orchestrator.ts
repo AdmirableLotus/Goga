@@ -418,6 +418,47 @@ export class OrchestratorService {
       return reply
     }
 
+    // ── The bounty routes, before the trading parsers ────────────────────────
+    //
+    // These have to come BEFORE the trader-mode block. "hunt in my signed-in cantina account"
+    // contains "my ... account", which `parseTradingCommand` reads as a trading-account question
+    // and answers with the paper ledger — so the hunt was never reached. Naming Cantina is what
+    // makes it this route, and that check is here rather than after the trading parse.
+
+    // "write up my Cantina hunt" — build the report from the checks that actually ran.
+    const writeUp = userMessage.attachments?.length ? null : parseHuntWriteUpCommand(content)
+    if (writeUp && this.huntOutcomes.length) {
+      plannerDiagnostic('routing.decision', { task: content, route: 'hunt-writeup', agentTask: false })
+      return this.writeUpHunt(onToken)
+    }
+
+    // "hunt in my signed-in Cantina account" — the AUTHENTICATED hunt. Distinguished from the
+    // co-pilot run by naming his own account/session.
+    const authHunt = userMessage.attachments?.length ? null : parseAuthenticatedHuntCommand(content)
+    if (authHunt) {
+      plannerDiagnostic('routing.decision', { task: content, route: 'authenticated-hunt', agentTask: false })
+      return this.authenticatedHunt(onToken)
+    }
+
+    // "do a bounty for me in my open Cantina tab" — the co-pilot run: attach to the tab he already
+    // has, narrate each step in chat, and stop for approval.
+    const copilot = userMessage.attachments?.length ? null : parseCoPilotBountyCommand(content)
+    if (copilot) {
+      plannerDiagnostic('routing.decision', { task: content, route: 'copilot-bounty', agentTask: false })
+      return this.coPilotBounty(onToken)
+    }
+
+    // His words about a composed action, co-pilot or authenticated hunt. Checked before the
+    // trading-intent route so a bounty approval cannot be read as a trade.
+    if (this.pendingBounty || this.pendingHunt.length) {
+      const pendingId = this.pendingBounty?.id ?? this.pendingHunt[0]?.id ?? null
+      const decision = parseBountyApproval(content, pendingId)
+      if (decision) {
+        plannerDiagnostic('routing.decision', { task: content, route: 'bounty-decision', agentTask: false })
+        return this.bountyDecision(decision, onToken)
+      }
+    }
+
     // "review this folder" runs the folder-review tool directly (reads every document and
     // looks at every image), so it doesn't depend on the planner picking the right tool.
     if (this.agent.getState().status !== 'running') {
@@ -501,41 +542,6 @@ export class OrchestratorService {
         const reply = await this.runTradingCommand(cmd, signal)
         this.brain.addMessage(reply); onToken?.(reply.content)
         return reply
-      }
-    }
-
-    // "write up my Cantina hunt" — build the report from the checks that actually ran.
-    const writeUp = userMessage.attachments?.length ? null : parseHuntWriteUpCommand(content)
-    if (writeUp && this.huntOutcomes.length) {
-      plannerDiagnostic('routing.decision', { task: content, route: 'hunt-writeup', agentTask: false })
-      return this.writeUpHunt(onToken)
-    }
-
-    // "hunt in my signed-in Cantina account" — the AUTHENTICATED hunt. Checked before the co-pilot
-    // run because the words overlap; this one is distinguished by naming his own account/session.
-    const authHunt = userMessage.attachments?.length ? null : parseAuthenticatedHuntCommand(content)
-    if (authHunt) {
-      plannerDiagnostic('routing.decision', { task: content, route: 'authenticated-hunt', agentTask: false })
-      return this.authenticatedHunt(onToken)
-    }
-
-    // "do a bounty for me in my open Cantina tab" — the co-pilot run: attach to the tab he already
-    // has, narrate each step in chat, and stop for approval. Checked before the general routes
-    // because it names the browser tab he is using, which the generic XSS route does not.
-    const copilot = userMessage.attachments?.length ? null : parseCoPilotBountyCommand(content)
-    if (copilot) {
-      plannerDiagnostic('routing.decision', { task: content, route: 'copilot-bounty', agentTask: false })
-      return this.coPilotBounty(onToken)
-    }
-
-    // His words about a composed action, co-pilot or authenticated hunt. Checked before the
-    // trading-intent route so a bounty approval cannot be read as a trade.
-    if (this.pendingBounty || this.pendingHunt.length) {
-      const pendingId = this.pendingBounty?.id ?? this.pendingHunt[0]?.id ?? null
-      const decision = parseBountyApproval(content, pendingId)
-      if (decision) {
-        plannerDiagnostic('routing.decision', { task: content, route: 'bounty-decision', agentTask: false })
-        return this.bountyDecision(decision, onToken)
       }
     }
 
