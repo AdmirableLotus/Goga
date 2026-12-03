@@ -11,7 +11,10 @@ import {
   riskPasses, riskRefusals, tradingDay, writeState, type RiskState,
 } from './risk'
 import { finalRiskPasses, finalRiskRefusals, type FinalRiskState } from '../risk/orders'
-import { persistIntent, markIntentSpent, pendingIntentNotionalExcept } from '../risk/intents'
+import { persistIntent, markIntentSpent, liveIntents } from '../risk/intents'
+import { buildSymbolExposure, committedBefore } from '../risk/exposure'
+import { noteSubmission, recentSubmissions } from '../risk/recentSubmissions'
+import { withSubmissionLock } from '../risk/submissionQueue'
 import type { RiskSnapshot } from '../risk/state'
 import { IntentBook, intentFingerprint } from './intents'
 
@@ -139,7 +142,6 @@ export class BrokerService {
     reason: string
   }): Promise<OrderIntent> {
     const state = readState()
-    const l = limits()
     const mode: BrokerMode = input.mode === 'live' ? 'live' : 'paper'
     const symbol = String(input.symbol ?? '').trim().toUpperCase()
     const side: 'buy' | 'sell' = input.side === 'sell' ? 'sell' : 'buy'
@@ -180,7 +182,9 @@ export class BrokerService {
     ])
     const equity = Number(account.equity ?? 0)
     const lastEquity = Number(account.last_equity ?? 0)
-    const dayPnlPct = lastEquity > 0 ? (equity / lastEquity - 1) * 100 : 0
+    // Unknown is not flat: a missing last_equity makes today's change NaN, and the gate then
+    // refuses by name rather than letting the daily-loss check pass on a fabricated zero.
+    const dayPnlPct = lastEquity > 0 ? (equity / lastEquity - 1) * 100 : Number.NaN
 
     // Price: the limit price when given, otherwise the position's mark or the last daily close.
     let estimatedPrice = Number(input.limitPrice ?? 0)
@@ -202,16 +206,41 @@ export class BrokerService {
     const estimatedNotional = qty !== null ? qty * estimatedPrice : Number(requestedNotional)
 
     const held = positions.find(p => p.symbol === symbol)
-    const existingPositionValue = held ? Math.abs(Number(held.market_value) || 0) : 0
     if (side === 'sell' && !held) throw new Error(`there is no ${symbol} position to sell in the ${mode} account`)
     if (side === 'sell' && qty !== null && held && qty > Math.abs(Number(held.qty))) throw new Error(`only ${held.qty} ${symbol} are held`)
 
-    const underReview = { mode, symbol, side, estimatedNotional, equity, dayPnlPct, existingPositionValue, openPositionCount: positions.length }
-    const refusals = riskRefusals(underReview, l, state)
+    // The prepare-time check is the SAME gate the submission check runs, on the same figures, so
+    // the plan the user reads and the refusal they may get later cannot disagree about what was
+    // counted. `sinceReadMs` stays 0: these reads were taken a moment ago.
+    const stateRead = readStateResult()
+    const l = limitSources()
+    const exposure = buildSymbolExposure({
+      symbol,
+      positions: positions.map(p => ({ symbol: p.symbol, value: Math.abs(Number(p.market_value) || 0) })),
+      orders: openOrders.map(o => ({
+        symbol: o.symbol, side: o.side, notional: o.notional === null ? null : Number(o.notional),
+        qty: o.qty === null ? null : Number(o.qty), limit_price: o.limit_price === null ? null : Number(o.limit_price),
+        filled_avg_price: o.filled_avg_price === null ? null : Number(o.filled_avg_price),
+      })),
+      intents: liveIntents(),
+      submitted: recentSubmissions(),
+    })
+    const check = {
+      mode, symbol, side, notional: estimatedNotional, equity, buyingPower: Number(account.buying_power ?? 0),
+      price: estimatedPrice, dayPnlPct, positions: positions.map(p => ({ symbol: p.symbol, value: Math.abs(Number(p.market_value) || 0) })),
+      openOrderNotional: exposure.workingBuys + exposure.workingSells,
+      pendingIntentNotional: exposure.pendingBuys + exposure.pendingSells,
+      limits: l.merged, positionCaps: l.positionCaps, orderCaps: l.orderCaps,
+      state: stateRead.ok ? toFinalState(stateRead.state) : null,
+      stateProblem: stateRead.ok ? null : stateRead.problem,
+      today: tradingDay(), snapshotAsOf: new Date().toISOString(), exposure,
+    }
+    const refusals = finalRiskRefusals(check)
     if (refusals.length) {
       recordAudit({ stage: 'refused', mode, symbol, side, qty, notional: estimatedNotional, orderType, price: estimatedPrice, detail: refusals.join('; ') })
       throw new Error(`Order not prepared — ${refusals.join('; ')}`)
     }
+    const checks = finalRiskPasses(check)
 
     // Keep a snapshot of the equity and holdings this order was judged against, so a later
     // re-check can say what changed rather than only that something did.
@@ -241,7 +270,7 @@ export class BrokerService {
         + ` — ${orderType.toUpperCase()}${orderType === 'limit' ? ` at ${input.limitPrice}` : ` (about $${estimatedPrice.toFixed(2)} now)`}`
         + protection
         + ` ≈ $${estimatedNotional.toFixed(2)} in your ${mode === 'live' ? 'REAL-MONEY' : 'paper'} Alpaca account`,
-      checks: riskPasses(underReview, l, state),
+      checks,
       reason,
     }
     book.offer(intent)
@@ -291,6 +320,14 @@ export class BrokerService {
    * this by preparing differently.
    */
   async sendOrder(intentId: string): Promise<BrokerOrderResult> {
+    // Everything from claiming the approval to the order hitting the network runs as one step.
+    // A second submission on the same symbol waits here and then reads the state AFTER the first
+    // one was sent, so it sees it and is judged against it. Without this, two orders could each
+    // read "nothing committed" and both go through.
+    return withSubmissionLock(() => this.sendOrderLocked(intentId))
+  }
+
+  private async sendOrderLocked(intentId: string): Promise<BrokerOrderResult> {
     const claimed = book.take(intentId)
     const refuse = (detail: string, stage: 'error' | 'refused' = 'error'): BrokerOrderResult => {
       const intent = claimed.intent
@@ -317,46 +354,74 @@ export class BrokerService {
     // Re-price and re-read the account. If the reads fail, nothing is sent: an order that cannot
     // be re-checked is not allowed through on the strength of a check made when it was prepared.
     let equity = 0
+    let buyingPower = 0
     let dayPnlPct = 0
     let positions: { symbol: string; value: number; side: string }[] = []
+    let openOrders: { symbol: string; side: string; notional: number | null; qty: number | null; limit_price: number | null; filled_avg_price: number | null }[] = []
     let openOrderNotional = 0
+    let priceNow = 0
+    let snapshotAsOf = new Date().toISOString()
     try {
-      const [account, held, openOrders] = await Promise.all([
+      const [account, held, working] = await Promise.all([
         this.client(i.mode).account(i.mode), this.client(i.mode).positions(i.mode), this.client(i.mode).orders(i.mode, 'open', 100),
       ])
+      snapshotAsOf = new Date().toISOString()
       equity = Number(account.equity ?? 0)
+      buyingPower = Number(account.buying_power ?? 0)
       const lastEquity = Number(account.last_equity ?? 0)
-      dayPnlPct = lastEquity > 0 ? (equity / lastEquity - 1) * 100 : 0
+      // A last_equity that is absent or zero means today's change cannot be computed. That is not
+      // "flat": it is unknown, and NaN below makes the daily-loss check refuse by name.
+      dayPnlPct = lastEquity > 0 ? (equity / lastEquity - 1) * 100 : Number.NaN
       positions = held.map(p => ({ symbol: p.symbol, value: Math.abs(Number(p.market_value) || 0), side: String(p.side ?? 'long') }))
-      openOrderNotional = openOrders.reduce((s, o) => s + Math.abs(Number(o.notional ?? (Number(o.qty) * Number(o.filled_avg_price ?? 0))) || 0), 0)
+      openOrders = working.map(o => ({
+        symbol: o.symbol, side: o.side, notional: o.notional === null ? null : Number(o.notional),
+        qty: o.qty === null ? null : Number(o.qty), limit_price: o.limit_price === null ? null : Number(o.limit_price),
+        filled_avg_price: o.filled_avg_price === null ? null : Number(o.filled_avg_price),
+      }))
+      openOrderNotional = openOrders.reduce((s, o) => {
+        const n = Number(o.notional)
+        if (Number.isFinite(n) && n > 0) return s + Math.abs(n)
+        const q = Math.abs(Number(o.qty))
+        const px = Number(o.limit_price) || Number(o.filled_avg_price) || 0
+        return q > 0 && px > 0 ? s + q * px : s
+      }, 0)
+      // Re-price the order at the live price where the broker lists one. A share order is valued at
+      // the current mark; a notional order keeps the dollar amount, which is what it will send.
+      if (i.qty !== null) {
+        try {
+          const bars = await this.client(i.mode).dailyBars(i.symbol, 5)
+          priceNow = Number(bars[bars.length - 1]?.c ?? 0)
+        } catch { /* the reads below, then the intent's own estimate */ }
+        if (!(priceNow > 0)) {
+          const raw = held.find(p => p.symbol.replace('/', '') === i.symbol.replace('/', ''))
+          priceNow = Number(raw?.current_price ?? 0)
+        }
+        if (!(priceNow > 0)) priceNow = Number(i.estimatedPrice)
+      }
     } catch (err) {
       return refuse(`the account could not be re-read at submission time, so nothing was sent (${err instanceof Error ? err.message : String(err)})`)
     }
 
-    // Re-price the order at the live price where the broker has one. A share order is valued at
-    // the current mark; a notional order keeps the dollar amount, which is what it will send.
-    const mark = positions.find(p => p.symbol.replace('/', '') === i.symbol.replace('/', ''))
-    let notionalAtSubmit = i.estimatedNotional
-    if (i.qty !== null) {
-      let priceNow = 0
-      try {
-        const bars = await this.client(i.mode).dailyBars(i.symbol, 5)
-        priceNow = Number(bars[bars.length - 1]?.c ?? 0)
-      } catch { /* fall back to the intent's own estimate below */ }
-      if (!(priceNow > 0) && mark) priceNow = 0
-      const perShare = priceNow > 0 ? priceNow : i.estimatedPrice
-      notionalAtSubmit = Math.abs(i.qty) * perShare
-    }
-    void mark
+    const notionalAtSubmit = i.qty !== null ? Math.abs(i.qty) * priceNow : Math.abs(i.estimatedNotional)
+
+    // Everything already promised to this symbol: the position, buys working at the broker,
+    // unsent Goga intents, and what this process just sent.
+    const exposure = buildSymbolExposure({
+      symbol: i.symbol,
+      positions: positions.map(p => ({ symbol: p.symbol, value: p.value })),
+      orders: openOrders,
+      intents: liveIntents().filter(x => x.id !== i.id),
+      submitted: recentSubmissions(),
+    })
 
     const check = {
       mode: i.mode, symbol: i.symbol, side: i.side, notional: notionalAtSubmit,
-      equity, dayPnlPct, positions, openOrderNotional,
-      pendingIntentNotional: pendingIntentNotionalExcept(i.id),
+      equity, buyingPower, price: i.qty !== null ? priceNow : undefined, dayPnlPct, positions,
+      openOrderNotional, pendingIntentNotional: exposure.pendingBuys,
       limits: l.merged, positionCaps: l.positionCaps, orderCaps: l.orderCaps,
       state: stateRead.ok ? toFinalState(stateRead.state) : null,
       stateProblem: stateRead.ok ? null : stateRead.problem,
-      today: tradingDay(),
+      today: tradingDay(), snapshotAsOf, exposure,
     }
     const refusals = finalRiskRefusals(check)
     if (refusals.length) {
@@ -393,6 +458,9 @@ export class BrokerService {
     }
     try {
       const placed = await this.client(i.mode).placeOrder(i.mode, body)
+      // The broker may not list this order for a moment. Record it here so the next submission on
+      // this symbol counts it instead of seeing an empty book.
+      noteSubmission(i.symbol, i.side, notionalAtSubmit)
       const audit = recordAudit({
         stage: 'sent', mode: i.mode, symbol: i.symbol, side: i.side, qty: i.qty, notional: i.estimatedNotional,
         orderType: i.orderType, price: i.estimatedPrice,
