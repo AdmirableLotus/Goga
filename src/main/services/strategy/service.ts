@@ -12,6 +12,7 @@ import { reviewStrategy, type Baseline } from './review'
 import { broker } from '../broker/service'
 import { paperKeys } from '../broker/credentials'
 import { readState } from '../broker/risk'
+import { aiTrader, recordLocalSignal } from '../aitrader/service'
 import { LogService } from '../logs'
 
 /**
@@ -291,6 +292,20 @@ export class StrategyService {
         pnl: null, pnlPct: null, reason: `${decision.reason} (bar ${barTime}, data: ${set.source})`,
         intentId: null, orderId: null,
       })
+
+      // Keep a record of his own signal in the AI-Trader journal too, marked as not publishable
+      // until the user gives an agent credential. This is a note about the signal; it neither
+      // publishes anything nor changes the trade path, and it can never fail the run.
+      try {
+        const ait = aiTrader()
+        if (ait) {
+          recordLocalSignal(ait, {
+            symbol, side: decision.action === 'enter' ? 'long' : 'short',
+            strategy: s.strategyId,
+            claim: `${s.strategyId} say ${decision.reason} on ${symbol} at the ${barTime} close`,
+          })
+        }
+      } catch { /* the journal must never stop a paper run */ }
 
       const reason = `${s.strategyId}: ${decision.reason} (bar ${barTime})`
       let intent

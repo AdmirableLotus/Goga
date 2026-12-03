@@ -315,6 +315,30 @@ export function parseLocalReview(text: string, rememberedRoot?: string | null): 
 }
 
 /**
+ * "read the ai-trader feed" / "what did the ai-trader agents call" / "ai-trader journal".
+ *
+ * A read of the platform and its comparison journal, and nothing else. The words "buy", "copy" or
+ * "trade it" are deliberately not part of a route: a message that asks to act on a platform signal
+ * goes to the ordinary planner, where the order doors refuse it by provenance.
+ */
+export function parseAiTraderCommand(text: string): RouteCall | null {
+  const t = String(text ?? '').trim()
+  if (!t || t.length > 300) return null
+  const lower = t.toLowerCase()
+  if (!/\b(ai[\s-]?trader|ai4trade)\b/.test(lower)) return null
+  if (/\b(journal|record|scorecard|track record|how (are|is) (they|the agents))\b/.test(lower)) {
+    return { tool: 'aitrader.journal', params: {}, intent: 'The AI-Trader comparison journal' }
+  }
+  if (/\b(check|update|measure|what happened)\b/.test(lower)) {
+    return { tool: 'aitrader.check', params: {}, intent: 'Check what happened to the pending AI-Trader signals' }
+  }
+  if (/\b(read|fetch|show|latest|feed|signals?|agents?|calls?|what('?s| is) on)\b/.test(lower)) {
+    return { tool: 'aitrader.read', params: {}, intent: 'Read the AI-Trader public signal feed' }
+  }
+  return null
+}
+
+/**
  * "how is my pivex account doing" / "read my alpaca paper account" / "what are my practice
  * stats" / "show my practice trades" / "stop trading on pivex".
  *

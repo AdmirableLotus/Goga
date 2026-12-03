@@ -52,7 +52,7 @@ import { securityRunRequest, securityToolQuestion, securityUnnamedRunRequest, un
 import { findTool } from './security/toolboxQuery'
 import { classifyRunRequest, refusalFor, VERDICT_LABEL } from './security/toolboxVerdicts'
 import {
-  parseScopeQuestion, parseLocalReview, looksLikeLocalReview, parseVenueCommand, parseMarketsCommand,
+  parseScopeQuestion, parseLocalReview, looksLikeLocalReview, parseVenueCommand, parseMarketsCommand, parseAiTraderCommand,
   parseBusinessPrepare, parseMonitorCommand, parseEvolutionDecision, parseDeveloperCommand,
   parseLocalRootCommand, parseStoreQuestion, parseBraveCommand,
   parseCoPilotBountyCommand, parseBountyApproval, parseAuthenticatedHuntCommand, parseHuntWriteUpCommand, parseHackerOneHuntCommand,
@@ -1787,6 +1787,10 @@ export class OrchestratorService {
     // "how is my pivex account doing" — the Practice page's reads, from chat.
     const venue = parseVenueCommand(content)
     if (venue) return { calls: [{ tool: venue.tool, params: venue.params }], intent: venue.intent }
+
+    // "read the ai-trader feed" / "ai-trader journal" — read-only, never an executor.
+    const aitrader = parseAiTraderCommand(content)
+    if (aitrader) return { calls: [{ tool: aitrader.tool, params: aitrader.params }], intent: aitrader.intent }
 
     // "backtest my watchlist" — the Markets page's operations, from chat.
     const markets = parseMarketsCommand(content)
