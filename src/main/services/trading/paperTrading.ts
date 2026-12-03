@@ -4,8 +4,12 @@ import { instrument } from './marketData'
 import { carriesPlatformSignal, platformSignalRefusal } from '../aitrader/provenance'
 import { finalRiskRefusals, type FinalRiskState } from '../risk/orders'
 import { limitSources, readStateResult, tradingDay } from '../broker/risk'
-import type { RiskSnapshot } from '../risk/state'
-import { pendingIntentNotionalFor } from '../risk/intents'
+import { buildSymbolExposure } from '../risk/exposure'
+import { noteSubmission, recentSubmissions } from '../risk/recentSubmissions'
+import { withSubmissionLock } from '../risk/submissionQueue'
+import { writeAtomic, type RiskSnapshot } from '../risk/state'
+import { pendingIntentNotionalFor, liveIntents } from '../risk/intents'
+import { TradingJournal } from './journal'
 
 /**
  * Practice trading with fake money. Stocks and crypto go to the user's Alpaca *paper*
@@ -66,7 +70,6 @@ export function rewardToRisk(price: number, stop?: number, target?: number): num
 export interface JournalEntry { time: string; symbol: string; side: string; qty: number; price: number; stop?: number; target?: number; reason: string; orderId?: string; status: string }
 export interface Position { symbol: string; qty: number; avgPrice: number; price: number; pnl: number; pnlPct: number; stop?: number }
 export interface AccountView { name: string; equity: number; cash: number; dayPnlPct: number; positions: Position[]; openOrders: string[]; warnings?: string[] }
-
 type RawOrder = Record<string, string>
 
 /** One open order in plain words, e.g. "sell 10 AAPL, stop at 140". */
@@ -124,6 +127,11 @@ export class PaperTrading {
     },
   ) {}
 
+  /** The most recent archive path, when a write had to move older originals aside. */
+  lastArchive: string | null = null
+
+  private journalStore: TradingJournal | null = null
+
   /** The stock/crypto paper account and the forex ledger, with what is held. */
   async accounts(): Promise<AccountView[]> {
     const views: AccountView[] = []
@@ -138,7 +146,11 @@ export class PaperTrading {
     const fromPlatform = carriesPlatformSignal(req.reason)
     if (fromPlatform) throw new Error(`Order not placed — ${platformSignalRefusal(fromPlatform, 'paperTrading.order')}`)
     const inst = instrument(req.symbol)
-    return inst.market === 'forex' ? this.fxOrder(inst.symbol, req) : this.alpacaOrder(inst.symbol, inst.market === 'crypto', req)
+    // One submission at a time, shared with the broker and venue paths, so two orders raised in
+    // the same tick cannot both pass an exposure check made before either was sent.
+    return withSubmissionLock(async () =>
+      inst.market === 'forex' ? this.fxOrder(inst.symbol, req) : this.alpacaOrder(inst.symbol, inst.market === 'crypto', req),
+    )
   }
 
   /**
@@ -154,19 +166,27 @@ export class PaperTrading {
     equity: number; dayPnlPct: number
     positions: { symbol: string; value: number }[]
     openOrderNotional: number
+    buyingPower?: number
+    price?: number
+    exposure?: ReturnType<typeof buildSymbolExposure>
   }): string[] {
     const read = readStateResult()
     const l = limitSources()
+    const exposure = input.exposure ?? buildSymbolExposure({
+      symbol: input.symbol, positions: input.positions, orders: undefined,
+      intents: liveIntents().filter(i => !i.spent), submitted: recentSubmissions(),
+    })
     return finalRiskRefusals({
       mode: 'paper', symbol: input.symbol, side: input.side, notional: input.notional,
       equity: input.equity, dayPnlPct: input.dayPnlPct,
       positions: input.positions.map(p => ({ symbol: p.symbol, value: p.value })),
       openOrderNotional: input.openOrderNotional,
-      pendingIntentNotional: pendingIntentNotionalFor(input.symbol),
+      pendingIntentNotional: exposure.pendingBuys + exposure.pendingSells,
+      buyingPower: input.buyingPower, price: input.price,
       limits: l.merged, positionCaps: l.positionCaps, orderCaps: l.orderCaps,
       state: read.ok ? toFinalState(read.state) : null,
       stateProblem: read.ok ? null : read.problem,
-      today: tradingDay(),
+      today: tradingDay(), snapshotAsOf: new Date().toISOString(), exposure,
     })
   }
 
@@ -209,6 +229,11 @@ export class PaperTrading {
     return this.readJournal().slice(-limit)
   }
 
+  /** The journal read as a result object, so a caller can REPORT a corrupt file rather than see []. */
+  readonly journalStatus = (): { ok: true; entries: JournalEntry[] } | { ok: false; code: string; problem: string } => {
+    return this.journalStoreFor().read()
+  }
+
   // ── Alpaca paper (stocks, ETFs, crypto) ──────────────────────────────────────
 
   private async alpacaAccount(): Promise<AccountView> {
@@ -243,13 +268,29 @@ export class PaperTrading {
     if (problems.length) throw new Error(`Order not placed — ${problems.join('; ')}`)
 
     // The same final check the broker's send path runs, against the account as it is now.
+    const accountFull = await this.alpaca('/account')
+    const buyingPower = Number(accountFull.buying_power ?? 0)
     const all = await this.alpaca('/positions') as { symbol: string; market_value: string }[]
-    const openRaw = await this.alpaca('/orders?status=open&limit=100') as { notional: string | null; qty: string | null; filled_avg_price: string | null }[]
+    const openRaw = await this.alpaca('/orders?status=open&limit=100') as { symbol?: string; side?: string; notional?: string | null; qty?: string | null; limit_price?: string | null; filled_avg_price?: string | null }[]
     const openOrderNotional = openRaw.reduce((s, o) => s + Math.abs(Number(o.notional ?? 0) || 0), 0)
+    // Every buy already working or prepared on this symbol counts against the cap, and anything
+    // this process just sent does too, because the broker may not list it for a moment.
+    const exposure = buildSymbolExposure({
+      symbol,
+      positions: all.map(p => ({ symbol: p.symbol, value: Math.abs(Number(p.market_value) || 0) })),
+      orders: openRaw.map(o => ({
+        symbol: o.symbol, side: o.side, notional: o.notional === null || o.notional === undefined ? null : Number(o.notional),
+        qty: o.qty === null || o.qty === undefined ? null : Number(o.qty),
+        limit_price: o.limit_price === null || o.limit_price === undefined ? null : Number(o.limit_price),
+        filled_avg_price: o.filled_avg_price === null || o.filled_avg_price === undefined ? null : Number(o.filled_avg_price),
+      })),
+      intents: liveIntents(),
+      submitted: recentSubmissions(),
+    })
     const finalRefusals = this.submissionRefusals({
       symbol, side: req.side, notional: orderValue, equity, dayPnlPct,
       positions: all.map(p => ({ symbol: p.symbol, value: Math.abs(Number(p.market_value) || 0) })),
-      openOrderNotional,
+      openOrderNotional, buyingPower, price, exposure,
     })
     if (finalRefusals.length) throw new Error(`Order not placed — ${finalRefusals.join('; ')}`)
 
@@ -268,6 +309,7 @@ export class PaperTrading {
       if (req.takeProfit) body.take_profit = { limit_price: String(req.takeProfit) }
     }
     const placed = await this.alpaca('/orders', 'POST', body)
+    noteSubmission(symbol, req.side, orderValue)
     let note = ''
     if (crypto && req.side === 'buy' && req.stopPrice) {
       try {
@@ -389,11 +431,21 @@ export class PaperTrading {
   }
 
   private readJournal(): JournalEntry[] {
-    try { return JSON.parse(fs.readFileSync(this.deps.journalFile, 'utf8')) } catch { return [] }
+    return this.journalStoreFor().recent(1000)
   }
 
+  private journalStoreFor(): TradingJournal {
+    return this.journalStore ??= new TradingJournal(this.deps.journalFile)
+  }
+
+  /**
+   * Append one entry. A journal that cannot be read REFUSES the write with the named cause rather
+   * than being replaced by a one-entry file — that was the defect: a corrupt journal read as empty
+   * and the next trade wrote over every earlier record.
+   */
   private writeJournal(entry: JournalEntry): void {
-    const all = [...this.readJournal(), entry].slice(-1000)
-    fs.writeFileSync(this.deps.journalFile, JSON.stringify(all, null, 2), { mode: 0o600 })
+    const r = this.journalStoreFor().append(entry)
+    if (!r.ok) throw new Error(`the trade was not recorded — ${r.problem}`)
+    if (r.archived) this.lastArchive = r.archived
   }
 }
