@@ -12,6 +12,10 @@ import {
   type CantinaTabCandidate, type TabChoice,
 } from './cantinaTab'
 import { accountFromPage } from './bountyRun'
+import {
+  chooseProgramTab, describeProgramChoice, isProgramUrl, noProgramTabMessage, openableAssetFor,
+  type ProgramTabCandidate, type ProgramTabChoice,
+} from './programTabs'
 
 /**
  * The Brave window the Cantina work happens in — in one of two modes.
@@ -195,6 +199,11 @@ export class BraveCantinaSession {
   private lastTitle = ''
   /** The existing tab Goga attached to, and the rule that picked it. Null when it opened its own. */
   private attachedChoice: TabChoice | null = null
+  /**
+   * The existing tab attached for a programme that is NOT Cantina. Held separately from
+   * `attachedChoice` so neither can ever be presented — or closed — as the other.
+   */
+  private attachedProgramChoice: ProgramTabChoice | null = null
 
   constructor(
     private readonly launcher?: () => Promise<BraveLauncher>,
@@ -483,7 +492,136 @@ export class BraveCantinaSession {
     }
   }
 
-  /** Read the page already in the attached tab, without navigating it. */
+  /**
+   * Attach to a tab the user ALREADY has open on any host the given programme's stored assets cover.
+   *
+   * This is the HackerOne counterpart of `attachExistingTab`, and it exists because that one is
+   * Cantina-only by construction. Everything else is the same rule, and the same refusals: it opens
+   * nothing, navigates nothing, reads no other tab's content, and falls back to no other browser.
+   * When there is no such tab it says so and stops.
+   */
+  async attachExistingTabFor(patterns: string[], programName: string): Promise<{
+    ok: boolean
+    status: BraveSessionStatus
+    choice: ProgramTabChoice | null
+    message: string
+  }> {
+    if (this.mode() !== 'everyday') {
+      const message = 'Finding your already-open tab means attaching to the Brave you run. Goga is set to its own Brave profile right now, '
+        + 'so it only knows the window it opens itself. Switch the browser mode to "your everyday Brave" in Settings, then ask again. Nothing was opened.'
+      this.state = 'stopped'
+      this.lastMessage = message
+      return { ok: false, status: this.status(), choice: null, message }
+    }
+    if (!patterns.length) {
+      const message = `${programName} has no eligible web host in its stored scope, so there is no tab that could be its own. Nothing was opened.`
+      this.state = 'stopped'
+      this.lastMessage = message
+      return { ok: false, status: this.status(), choice: null, message }
+    }
+    if (this.context && this.page && !this.page.isClosed?.() && this.attachedProgramChoice) {
+      return { ok: true, status: this.status(), choice: this.attachedProgramChoice, message: this.lastMessage }
+    }
+
+    this.state = 'attaching'
+    this.lastMessage = ''
+    const chromium = await this.chromium().catch(() => null)
+    if (!chromium?.connectOverCDP) {
+      const message = 'This build cannot attach to a running browser.'
+      this.state = 'stopped'
+      this.lastMessage = message
+      return { ok: false, status: this.status(), choice: null, message }
+    }
+
+    const endpoint = `http://127.0.0.1:${this.port}`
+    let browser: Browser
+    try {
+      browser = await chromium.connectOverCDP(endpoint, { timeout: 8_000 })
+    } catch {
+      const message = everydayAttachInstructions(this.braveResolver())
+      this.state = 'stopped'
+      this.lastMessage = message
+      return { ok: false, status: this.status(), choice: null, message }
+    }
+
+    try {
+      const context = browser.contexts()[0]
+      if (!context) throw new Error('the attached browser reported no context')
+      const all = context.pages()
+      const candidates: ProgramTabCandidate[] = []
+      const pages: Page[] = []
+      for (let i = 0; i < all.length; i++) {
+        const p = all[i]
+        if (p.isClosed?.()) continue
+        let url = ''
+        try { url = p.url() } catch { continue }
+        if (!isProgramUrl(url, patterns)) continue
+        pages.push(p)
+        let title = ''
+        try { title = String(await p.title() ?? '') } catch { /* a title is nice, not required */ }
+        let visible = false
+        let focused = false
+        try {
+          const flags = await p.evaluate(`(() => ({ visible: document.visibilityState === 'visible', focused: document.hasFocus() }))()`) as { visible?: boolean; focused?: boolean }
+          visible = !!flags?.visible
+          focused = !!flags?.focused
+        } catch { /* a page that will not answer is still a candidate */ }
+        candidates.push({ url, title, visible, focused, index: i })
+      }
+
+      const choice = chooseProgramTab(candidates, patterns)
+      if (!choice) {
+        this.state = 'stopped'
+        this.lastMessage = noProgramTabMessage(programName, openableAssetFor(null))
+        log().info(`Brave/${programName}: attached to the running Brave at ${endpoint} but found no tab on its hosts among ${all.length} page(s); nothing opened`)
+        try { browser.close?.() } catch { /* the CDP connection only; the user's browser is untouched */ }
+        return { ok: false, status: this.status(), choice: null, message: this.lastMessage }
+      }
+
+      const page = pages[candidates.indexOf(choice.tab)]
+      this.browser = browser
+      this.context = context
+      this.page = page
+      this.attachedProgramChoice = choice
+      this.attachedChoice = null
+      this.openedByGoga = null
+      browser.on('disconnected', () => {
+        if (this.browser !== browser) return
+        this.browser = null
+        this.context = null
+        this.page = null
+        this.attachedProgramChoice = null
+        this.attachedChoice = null
+        this.openedByGoga = null
+        if (this.state !== 'stopped') {
+          this.state = 'disconnected'
+          this.lastMessage = 'The connection to your everyday Brave dropped. Nothing was retried, and your browser was left running.'
+        }
+      })
+
+      this.lastTitle = choice.tab.title
+      // The sign-in is read off the page, never from a cookie. For a programme with no account of
+      // the user's, an anonymous page is the correct state and is not a blocker.
+      let signedNote = 'The page does not show an account, which is expected for an unauthenticated run.'
+      try {
+        const raw = await page.evaluate(READ_SCRIPT) as string
+        const parsed = JSON.parse(raw) as { text?: string; elements?: { role: string; name: string }[] }
+        const handle = accountFromPage(parsed.text ?? '')
+        if (handle) signedNote = `The page shows the account "${handle}".`
+      } catch { /* not knowing is fine here; nothing depends on it */ }
+      this.state = 'open'
+      this.lastMessage = `${describeProgramChoice(choice, programName)} ${signedNote}`
+      log().info(`Brave/${programName}: attached to an EXISTING tab "${choice.tab.title}" (${choice.tab.url}) by rule: ${choice.rule}`)
+      return { ok: true, status: this.status(), choice, message: this.lastMessage }
+    } catch (err) {
+      const failed = this.fail(err)
+      return { ok: false, status: failed, choice: null, message: failed.message }
+    }
+  }
+
+  /**
+   * Read the page already in the attached tab, without navigating it.
+   */
   async readOpenTab(): Promise<{ ok: boolean; read: BravePageRead | null; message: string }> {
     if (!this.alive() || !this.page || this.page.isClosed?.()) {
       return { ok: false, read: null, message: 'No tab is attached, so there is no open page to read.' }
@@ -962,11 +1100,12 @@ export class BraveCantinaSession {
     const mode = this.mode()
     const ctx = this.context
     const page = this.openedByGoga
-    const attached = this.attachedChoice
+    const attached = this.attachedChoice ?? this.attachedProgramChoice
     this.context = null
     this.page = null
     this.openedByGoga = null
     this.attachedChoice = null
+    this.attachedProgramChoice = null
     this.browser = null
     this.state = 'stopped'
     this.lastMessage = ''

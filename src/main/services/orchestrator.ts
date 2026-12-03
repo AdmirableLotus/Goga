@@ -54,17 +54,21 @@ import {
   parseScopeQuestion, parseLocalReview, looksLikeLocalReview, parseVenueCommand, parseMarketsCommand,
   parseBusinessPrepare, parseMonitorCommand, parseEvolutionDecision, parseDeveloperCommand,
   parseLocalRootCommand, parseStoreQuestion, parseBraveCommand,
-  parseCoPilotBountyCommand, parseBountyApproval, parseAuthenticatedHuntCommand, parseHuntWriteUpCommand,
+  parseCoPilotBountyCommand, parseBountyApproval, parseAuthenticatedHuntCommand, parseHuntWriteUpCommand, parseHackerOneHuntCommand,
 } from './chatRoutes'
 import { findWordPressCopies, rememberedRoot, rememberRoot } from './localTarget'
 import { XSS_REQUEST, decideXssRoute, excludesWordPress } from './lab/xssRoute'
 import { approveAndRun, accountFromPage, candidatesFromProgram, declineAction, originOf, programScopeResolver, startCoPilotRun, type BountyAction } from './browser/bountyRun'
 import { braveCantinaSession, detectCantinaSignedIn } from './browser/braveSession'
-import { activeProgram } from './security/store'
+import { activeProgram, listPrograms } from './security/store'
 import { authenticatedReconPlan, authorizationChecks, type HuntAction, type HuntDriver, type HuntOutcome } from './browser/authHunt'
 import { composeHunt, declineHuntAction, freshGhostId, runApprovedCheck } from './browser/authHuntRun'
 import { buildWriteUp, spokenSummary } from './browser/huntReport'
 import { clientTrustChecks, idorTestability, type ClientCheck, type CookieFacts } from './browser/clientTrust'
+import { chooseProgramTab, noProgramTabMessage, openableAssetFor, programHostPatterns } from './browser/programTabs'
+import { eligibleHosts, planProgramHunt, resolveProgramme, widestProgramme, type ProgramCheck } from './browser/programHunt'
+import { composeProgramChecks, declineProgramCheck, runApprovedProgramCheck, type ProgramOutcome } from './browser/programHuntRun'
+import type { StackObservation } from './browser/stackClasses'
 
 // A scheduled task's run is sent as a chat message whose id starts with this.
 export const SCHEDULED_ID_PREFIX = 'sched-'
@@ -98,6 +102,10 @@ export class OrchestratorService {
   private huntAccount: string | null = null
   /** Classes this run deliberately did not exercise, with the reason, so the report names them. */
   private huntNotRun: { what: string; why: string }[] = []
+  /** The HackerOne programme checks waiting for the user's words, and what has run so far. */
+  private pendingProgramChecks: ProgramCheck[] = []
+  private programOutcomes: ProgramOutcome[] = []
+  private programRunName: string | null = null
   // Notes on long documents the user pasted, so they fit the brain's context (see longText.ts).
   private notes = new NotesStore((() => { try { return path.join(app.getPath('userData'), 'document-notes.json') } catch { return undefined } })())
   // Learns lasting facts about the user from what they say, after each reply (never blocks it).
@@ -451,10 +459,19 @@ export class OrchestratorService {
       return this.coPilotBounty(onToken)
     }
 
+    // "do a bounty on hackerone" — a HackerOne programme worked from its STORED record. It is its own
+    // route because there may be no tab to attach to at all: the plan comes from the store, and the
+    // run stops at an approval ask exactly like the Cantina one.
+    const h1 = userMessage.attachments?.length ? null : parseHackerOneHuntCommand(content)
+    if (h1) {
+      plannerDiagnostic('routing.decision', { task: content, route: 'hackerone-hunt', agentTask: false })
+      return this.hackerOneHunt(h1.programme, onToken)
+    }
+
     // His words about a composed action, co-pilot or authenticated hunt. Checked before the
     // trading-intent route so a bounty approval cannot be read as a trade.
-    if (this.pendingBounty || this.pendingHunt.length) {
-      const pendingId = this.pendingBounty?.id ?? this.pendingHunt[0]?.id ?? null
+    if (this.pendingBounty || this.pendingHunt.length || this.pendingProgramChecks.length) {
+      const pendingId = this.pendingBounty?.id ?? this.pendingHunt[0]?.id ?? this.pendingProgramChecks[0]?.id ?? null
       const decision = parseBountyApproval(content, pendingId)
       if (decision) {
         plannerDiagnostic('routing.decision', { task: content, route: 'bounty-decision', agentTask: false })
@@ -1372,6 +1389,128 @@ export class OrchestratorService {
     }
   }
 
+  /**
+   * The HackerOne programme run: a plan built from the programme's STORED record, class selection
+   * driven by what the target actually sent, and a stop at one approval per request.
+   *
+   * Two reads happen before any check is composed, and both are ordinary unauthenticated page loads
+   * of the programme's own listed assets — the same reads a browser would do while a person looked
+   * at the site. They exist to answer one question honestly: what IS this target, so the classes can
+   * follow its stack instead of a fixed list. Nothing is sent to any asset beyond those reads, and
+   * no check is sent until he approves it by id.
+   */
+  private async hackerOneHunt(programmeWords: string | null, onToken?: (token: string) => void): Promise<ChatMessage> {
+    const narrate = (line: string): void => this.post(`🛰️ ${line}`)
+
+    const programs = (() => {
+      try { return listPrograms().filter(p => p.source === 'hackerone') } catch { return [] }
+    })()
+    if (!programs.length) {
+      return this.say('No HackerOne programme is imported, so there is nothing to work from the store. Import one on the Security page first. Nothing was sent.', onToken)
+    }
+
+    let chosen: { program: typeof programs[number]; eligibleWeb: number } | null = null
+    if (programmeWords) {
+      const named = resolveProgramme(programs, programmeWords)
+      if (!named) {
+        return this.say(`You named "${programmeWords}", and no HackerOne programme in the store matches it. The store holds: ${programs.map(p => p.name).join(', ')}. Nothing was sent.`, onToken)
+      }
+      chosen = { program: named, eligibleWeb: named.assets.filter(a => a.eligibleForSubmission).length }
+      narrate(`Using the programme you named: ${named.name}, from the store.`)
+    } else {
+      chosen = widestProgramme(programs)
+      if (chosen) narrate(`No programme was named, so I picked the one with the widest reachable web surface from the store: ${chosen.program.name} (${chosen.eligibleWeb} eligible web asset(s)).`)
+    }
+    if (!chosen) return this.say('No HackerOne programme in the store has an eligible web asset, so there is nothing an unauthenticated run could reach. Nothing was sent.', onToken)
+    const program = chosen.program
+
+    narrate(`Programme: ${program.name}. Source: the stored record (${program.assets.length} asset(s), ${program.assets.filter(a => a.eligibleForSubmission).length} eligible). Policy text is the programme's own.`)
+
+    // Does he already have a tab on this programme's hosts? If not, say so — and offer, rather than open.
+    const patterns = programHostPatterns(program)
+    const session = braveCantinaSession()
+    const attach = await session.attachExistingTabFor(patterns, program.name).catch(() => null)
+    if (attach?.ok && attach.choice) {
+      narrate(attach.message)
+    } else {
+      const msg = attach?.message ?? noProgramTabMessage(program.name, openableAssetFor(program))
+      narrate(msg)
+      // The plan does not need his tab: it is built from the store. So the run continues, and says why.
+      narrate('I do not need a tab to build this plan — it comes from the stored programme. Continuing without one; the checks will go out unauthenticated.')
+    }
+
+    // The stack read: the programme's own best-ranked hosts, read once each with no session. This
+    // uses the SAME ranking the plan uses, so the hosts whose stacks are read are the hosts the
+    // checks will be aimed at — reading one set and probing another was the live run's second defect.
+    const hostsForStack = eligibleHosts(program, 6)
+    const observations: StackObservation[] = []
+    narrate(`Reading ${hostsForStack.length} of the programme's own listed host(s) once each, with no session, to see what they are built with.`)
+    for (const h of hostsForStack) {
+      const url = h.url
+      try {
+        const r = await this.unauthenticatedGet(url)
+        observations.push({ url, status: r.status, headers: r.headers ?? {}, body: r.body })
+        narrate(`${url} — HTTP ${r.status}, ${r.bytes} bytes.`)
+      } catch (err) {
+        narrate(`${url} could not be read (${err instanceof Error ? err.message : String(err)}), so it contributes no stack signal.`)
+      }
+    }
+
+    const marker = `osz${Date.now().toString(36)}`
+    const plan = planProgramHunt({ program, observations, marker })
+    narrate(plan.stackSentence)
+    narrate(`Classes: ${plan.classes.chosen.map(c => `${c.cls}(${c.tier})`).join(', ') || 'none'}.`)
+    if (plan.policyDrops.length) narrate(`The programme's own policy rules out ${plan.policyDrops.map(d => d.cls).join(', ')} — quoted in the plan below.`)
+    if (plan.classes.dropped.length) narrate(`Not applicable here: ${plan.classes.dropped.map(d => `${d.cls} (${d.why})`).join('; ')}.`)
+
+    const composed = composeProgramChecks(plan, narrate)
+    this.pendingProgramChecks = composed.pending
+    this.programRunName = program.name
+    if (!composed.pending.length) narrate('Nothing could be composed in scope, so nothing will be sent.')
+    else narrate(`Composed ${composed.pending.length} exact GET(s) and stopped. Each needs its own approval.`)
+
+    const body = [plan.message, '', composed.message].join('\n')
+    return this.say(body, onToken)
+  }
+
+  /**
+   * ONE unauthenticated GET of a public page, for the HackerOne run.
+   *
+   * No cookie jar, no session, no credentials: a programme the user holds no account on is read the
+   * way any anonymous visitor reads it. `redirect: 'manual'` so a redirect is reported rather than
+   * followed off the programme's hosts, and the CORS answer is captured as headers so the judge can
+   * read it instead of guessing.
+   */
+  private async unauthenticatedGet(url: string): Promise<{
+    status: number; contentType: string; body: string; bytes: number
+    corsOrigin?: string | null; corsCredentials?: boolean; headers?: Record<string, string | null>
+  }> {
+    const started = Date.now()
+    const res = await fetch(url, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: {
+        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
+        accept: 'text/html,application/json;q=0.9,*/*;q=0.8',
+      },
+    })
+    const body = await res.text()
+    const headers: Record<string, string | null> = {}
+    res.headers.forEach((v, k) => { headers[k.toLowerCase()] = v })
+    const ms = Date.now() - started
+    this.log.info(`HackerOne run: GET ${url} -> HTTP ${res.status} in ${ms} ms`)
+    return {
+      status: res.status,
+      // The real content type, so the judge reads it as the server sent it.
+      contentType: res.headers.get('content-type') ?? '',
+      body,
+      bytes: Buffer.byteLength(body, 'utf8'),
+      corsOrigin: res.headers.get('access-control-allow-origin'),
+      corsCredentials: /true/i.test(res.headers.get('access-control-allow-credentials') ?? ''),
+      headers,
+    }
+  }
+
   /** Where a report for the user goes: their Documents folder, one folder per run. */
   private outputDir(name: string): string {
     const root = app.getPath('documents')
@@ -1415,6 +1554,36 @@ export class OrchestratorService {
     // An authenticated-hunt check takes its own path: read-only, its own gate, and it records the
     // evidence into the run so the write-up is built from what actually happened.
     const isHunt = this.pendingHunt.some(h => h.id === decision.id)
+    const isProgram = !isHunt && this.pendingProgramChecks.some(h => h.id === decision.id)
+    if (isProgram) {
+      if (!decision.approved) {
+        const dropped = declineProgramCheck(decision.id)
+        content = dropped.message
+        narrate(content)
+        this.pendingProgramChecks = this.pendingProgramChecks.filter(h => h.id !== decision.id)
+      } else {
+        const outcome = await runApprovedProgramCheck(decision.id, {
+          driver: { get: url => this.unauthenticatedGet(url) },
+          narrate,
+        })
+        this.pendingProgramChecks = this.pendingProgramChecks.filter(h => h.id !== decision.id)
+        if (outcome) {
+          this.programOutcomes.push(outcome)
+          content = `Ran it once. ${outcome.verdict.toUpperCase()}: ${outcome.note}`
+          if (this.pendingProgramChecks.length) {
+            content += `\n\n${this.pendingProgramChecks.length} check(s) still waiting: `
+              + this.pendingProgramChecks.map(h => `${h.id} (${h.title})`).join(', ')
+          } else {
+            content += '\n\nThat was the last check. Nothing was submitted — submitting is your action.'
+          }
+        } else {
+          content = 'That check did not run. Nothing was sent.'
+        }
+      }
+      const reply: ChatMessage = { id: nanoid(), role: 'assistant', fromTools: true, timestamp: Date.now(), content }
+      this.brain.addMessage(reply); onToken?.(reply.content)
+      return reply
+    }
     if (isHunt) {
       if (!decision.approved) {
         const dropped = declineHuntAction(decision.id)

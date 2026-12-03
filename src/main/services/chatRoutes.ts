@@ -99,6 +99,36 @@ export function parseHuntWriteUpCommand(text: string): { intent: string } | null
   return asks && about ? { intent: 'Writing up the authenticated hunt from what actually ran' } : null
 }
 
+/**
+ * "do a bounty on hackerone" / "work the indrive programme on hacker one" / "run one against
+ * coinbase" — a HackerOne programme run.
+ *
+ * Separate from the Cantina routes above because the platform is named, and separate from the
+ * co-pilot run because there may be no tab at all: a HackerOne programme is worked from its STORED
+ * record, so the plan can be built whether or not a tab exists. Still a read-only run that stops at
+ * an approval ask — nothing here submits or signs in.
+ */
+export function parseHackerOneHuntCommand(text: string): { programme: string | null; intent: string } | null {
+  const t = String(text ?? '').trim()
+  if (!t || t.length > 400) return null
+  const lower = t.toLowerCase()
+  if (!/\b(hacker ?one|h1)\b/.test(lower)) return null
+  if (/\b(approve|deny|decline|drop it)\b/.test(lower)) return null
+  // A question about the platform is not a run.
+  if (/^\s*(what|who|where|when|why|how)\b/.test(lower) && /\?$/.test(lower)) return null
+  const runWords = /\b(do|work|run|hunt|try|test|check|probe|attempt|audit)\b/.test(lower)
+    || /\b(bounty|bounties|programme|program|scope|assets?)\b/.test(lower)
+  if (!runWords) return null
+
+  // A named programme in the sentence, when one is there. The orchestrator resolves it against the
+  // store and refuses rather than guessing when it names nothing the store holds.
+  const named = /\b(indrive|in-?drive|doordash|door dash|coupang|coupang[ _-]?tw|coinbase)\b/i.exec(t)
+  return {
+    programme: named ? named[0] : null,
+    intent: named ? `Working ${named[0]} on HackerOne from the stored programme` : 'Working a HackerOne programme from the stored programme',
+  }
+}
+
 export function parseCoPilotBountyCommand(text: string): { intent: string } | null {
   const t = String(text ?? '').trim()
   if (!t || t.length > 400) return null
@@ -126,7 +156,7 @@ export function parseCoPilotBountyCommand(text: string): { intent: string } | nu
 export function parseBountyApproval(text: string, pendingId?: string | null): { id: string; approved: boolean } | null {
   const t = String(text ?? '').trim()
   if (!t || t.length > 200) return null
-  const idMatch = /\b((?:bounty|hunt)-[a-z0-9]{6,})\b/i.exec(t)
+  const idMatch = /\b((?:bounty|hunt|hog)-[a-z0-9]{6,})\b/i.exec(t)
   const id = idMatch ? idMatch[1] : (pendingId ?? null)
   if (!id) return null
 
