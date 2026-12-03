@@ -37,5 +37,6 @@ import './setup'
 import './venues'
 import './markets'
 import './developer'
+import './aitrader'
 
 export { ToolRegistry } from './registry'

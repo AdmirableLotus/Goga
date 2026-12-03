@@ -823,6 +823,24 @@ export class WebLearnService {
     return `${answer.trim()}\n\nSources:\n${labelled.join('\n')}`
   }
 
+  /**
+   * Save one already-built note through the same policy as research: the kill switch and the hourly
+   * cap apply, and the status is whatever the builder decided — never raised here. This is the door
+   * an outside reader (a platform feed, a pasted list) uses, so it cannot bypass the policy that
+   * `learn()` enforces. A note whose claim is already stored is refreshed in place, not doubled.
+   */
+  remember(draft: DraftNote): { note: VerifiedNote | null; blocked?: string } {
+    const reason = this.blockedReason()
+    if (reason) { this.opts.onBlocked?.(reason); return { note: null, blocked: reason } }
+    const existing = this.notes.find(n => n.topic === draft.topic && n.claim === draft.claim)
+    const note: VerifiedNote = { ...draft, id: existing?.id ?? this.nextId++ }
+    if (existing) Object.assign(existing, note, { createdAt: existing.createdAt })
+    else this.notes.push(note)
+    this.saveTimes.push(Date.now())
+    this.save()
+    return { note: existing ?? note }
+  }
+
   /** What is saved, newest first, each with its status, sources and age. */
   list(): VerifiedNote[] { return this.notes.slice().sort((a, b) => b.id - a.id) }
 

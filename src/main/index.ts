@@ -50,7 +50,8 @@ import { BrainService } from './services/brain'
 import { bookStudy, initBookStudy } from './services/bookStudy'
 import { backgroundChat, foregroundJson, foregroundText } from './services/backgroundChat'
 import { initQuiz } from './services/quiz'
-import { initWebLearn } from './services/webLearning'
+import { initWebLearn, webLearn } from './services/webLearning'
+import { initAiTrader } from './services/aitrader/service'
 import type { ChatMessage } from '../shared/types'
 import { nanoid } from './utils/nanoid'
 import { registerDeveloperHandlers, stopDeveloperTask } from './handlers/developer'
@@ -181,6 +182,14 @@ function startBookStudy(): void {
     },
     maxSavesPerHour: SettingsService.getInstance().get().webLearnMaxSavesPerHour ?? 20,
     onBlocked: reason => { console.warn(`[web-learn] save refused: ${reason}`) },
+  })
+  // AI-Trader (ai4trade.ai): read-only. The feed is public, so nothing here needs a credential; the
+  // journal keeps a comparison record and every signal is filed as an unverified note. There is no
+  // publish, follow or order path in it (see services/aitrader/*).
+  initAiTrader({
+    http: fetch,
+    journalFile: path.join(app.getPath('userData'), 'aitrader-journal.json'),
+    notes: () => webLearn(),
   })
 }
 
