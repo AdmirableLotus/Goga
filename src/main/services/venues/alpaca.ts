@@ -1,12 +1,41 @@
-import type { VenueAccount, VenuePosition, VenueQuote, VenueTicket } from '../../../shared/venues'
+import type { VenueAccount, VenuePosition, VenueQuote, VenueTicket, VenueBudget } from '../../../shared/venues'
 import { VENUES } from '../../../shared/venues'
 import { AlpacaClient, AlpacaError } from '../broker/client'
 import { paperKeys } from '../broker/credentials'
 import { approvalGate, riskPasses, riskRefusals, TICKET_TTL_MS, type RiskInput } from './guard'
 import { openTrade } from './journal'
 import { readHalt, recordVenueEvent } from './state'
+import { effectiveLimits } from '../risk/limits'
+import { readStateResult, tradingDay } from '../broker/risk'
+import { finalRiskRefusals, type FinalRiskState } from '../risk/orders'
+import type { RiskSnapshot } from '../risk/state'
 import { LogService } from '../logs'
 import crypto from 'crypto'
+
+/** The persisted state as the final check needs it. */
+function toFinalState(s: RiskSnapshot): FinalRiskState {
+  return { halted: s.halted, haltReason: s.haltReason, liveEnabled: s.liveEnabled, lossHaltDay: s.lossHaltDay, dayLoss: s.dayLoss }
+}
+
+/**
+ * This venue's budget, rebuilt from the ONE merged limit set.
+ *
+ * Before this it was the hard-coded object in shared/venues.ts, so a user who tightened the
+ * broker limit and not this one had a paper path with a $2,000 order cap and a 5% per-trade cap
+ * that ignored every change. The stricter of (this venue's own figure, the merged figure) wins on
+ * every field, so this can only make the venue tighter.
+ */
+function venueBudget(): VenueBudget {
+  const l = effectiveLimits()
+  const hard = VENUES['alpaca-paper'].budget
+  return {
+    dailyLossPct: Math.min(hard.dailyLossPct, l.dailyLossPct),
+    overallLossPct: hard.overallLossPct,
+    perTradeCapPct: hard.perTradeCapPct,
+    maxOrderNotional: Math.min(hard.maxOrderNotional, l.maxOrderNotional),
+    maxOpenPositions: Math.min(hard.maxOpenPositions, l.maxOpenPositions),
+  }
+}
 
 /**
  * Alpaca paper, as the second consumer.
@@ -172,7 +201,7 @@ export async function prepareAlpacaOrder(input: AlpacaPrepareInput): Promise<Ven
   if (input.side === 'sell' && !held) throw new Error(`there is no ${symbol} position to sell in the paper account`)
 
   const risk: RiskInput = {
-    venue: 'alpaca-paper', budget: VENUES['alpaca-paper'].budget,
+    venue: 'alpaca-paper', budget: venueBudget(),
     equity: read.account.equity,
     dayPnlPct: read.account.dayPnlPct,
     overallPnlPct: read.account.overallPnlPct,
@@ -233,6 +262,40 @@ export async function sendAlpacaOrder(ticketId: string): Promise<{ ok: boolean; 
 
   if (!paperKeys()) {
     return { ok: false, message: 'No Alpaca paper key is stored, so nothing was sent.', venueOrderId: null, refusedByGate: false }
+  }
+
+  // Final revalidation at submission, on the same rules the broker path uses. The account is
+  // re-read now, so an order prepared before a halt, a loss limit or a filled position is refused.
+  try {
+    const [account, positions, openOrders] = await Promise.all([
+      client().account(PAPER), client().positions(PAPER), client().orders(PAPER, 'open', 100),
+    ])
+    const equity = Number(account.equity ?? 0)
+    const lastEquity = Number(account.last_equity ?? 0)
+    const dayPnlPct = lastEquity > 0 ? (equity / lastEquity - 1) * 100 : 0
+    const read = readStateResult()
+    const l = effectiveLimits()
+    const refusals = finalRiskRefusals({
+      mode: 'paper', symbol: ticket.symbol, side: ticket.side, notional: ticket.estimatedNotional,
+      equity, dayPnlPct,
+      positions: positions.map(p => ({ symbol: p.symbol, value: Math.abs(Number(p.market_value) || 0) })),
+      openOrderNotional: openOrders.reduce((s, o) => s + Math.abs(Number(o.notional ?? 0) || 0), 0),
+      pendingIntentNotional: 0,
+      limits: l, positionCaps: [l.maxPositionPct], orderCaps: [l.maxOrderNotional],
+      state: read.ok ? toFinalState(read.state) : null,
+      stateProblem: read.ok ? null : read.problem,
+      today: tradingDay(),
+    })
+    if (refusals.length) {
+      const message = `Refused at final revalidation — ${refusals.join('; ')}`
+      recordVenueEvent('alpaca-paper', 'refused', message)
+      log().warn(`Alpaca paper: ${message}`)
+      return { ok: false, message, venueOrderId: null, refusedByGate: false }
+    }
+  } catch (err) {
+    const message = `the paper account could not be re-read at submission, so nothing was sent (${err instanceof Error ? err.message : String(err)})`
+    recordVenueEvent('alpaca-paper', 'refused', message)
+    return { ok: false, message, venueOrderId: null, refusedByGate: false }
   }
 
   try {

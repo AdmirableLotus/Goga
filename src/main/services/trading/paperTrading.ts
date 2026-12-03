@@ -2,6 +2,10 @@ import fs from 'fs'
 import type { AlpacaKeys, MarketData } from './marketData'
 import { instrument } from './marketData'
 import { carriesPlatformSignal, platformSignalRefusal } from '../aitrader/provenance'
+import { finalRiskRefusals, type FinalRiskState } from '../risk/orders'
+import { limitSources, readStateResult, tradingDay } from '../broker/risk'
+import type { RiskSnapshot } from '../risk/state'
+import { pendingIntentNotionalFor } from '../risk/intents'
 
 /**
  * Practice trading with fake money. Stocks and crypto go to the user's Alpaca *paper*
@@ -100,6 +104,14 @@ interface FxLedger { cash: number; startOfDay: { date: string; equity: number };
 
 const today = () => new Date().toISOString().slice(0, 10)
 
+/** The persisted state as the final check needs it. */
+function toFinalState(s: RiskSnapshot): FinalRiskState {
+  return {
+    halted: s.halted, haltReason: s.haltReason, liveEnabled: s.liveEnabled,
+    lossHaltDay: s.lossHaltDay, dayLoss: s.dayLoss,
+  }
+}
+
 export class PaperTrading {
   constructor(
     private deps: {
@@ -127,6 +139,35 @@ export class PaperTrading {
     if (fromPlatform) throw new Error(`Order not placed — ${platformSignalRefusal(fromPlatform, 'paperTrading.order')}`)
     const inst = instrument(req.symbol)
     return inst.market === 'forex' ? this.fxOrder(inst.symbol, req) : this.alpacaOrder(inst.symbol, inst.market === 'crypto', req)
+  }
+
+  /**
+   * The last check before this path sends anything, sharing `finalRiskRefusals` with the broker.
+   *
+   * `riskProblems` above checks the trade's own shape (stop present, size sane). This checks the
+   * account as it is NOW against the same limits every other path uses: the kill switch, both
+   * per-position caps, the per-order cap, position slots, open orders and the daily loss limit.
+   * It also refuses when the risk state could not be read, rather than trading on a default.
+   */
+  private submissionRefusals(input: {
+    symbol: string; side: 'buy' | 'sell'; notional: number
+    equity: number; dayPnlPct: number
+    positions: { symbol: string; value: number }[]
+    openOrderNotional: number
+  }): string[] {
+    const read = readStateResult()
+    const l = limitSources()
+    return finalRiskRefusals({
+      mode: 'paper', symbol: input.symbol, side: input.side, notional: input.notional,
+      equity: input.equity, dayPnlPct: input.dayPnlPct,
+      positions: input.positions.map(p => ({ symbol: p.symbol, value: p.value })),
+      openOrderNotional: input.openOrderNotional,
+      pendingIntentNotional: pendingIntentNotionalFor(input.symbol),
+      limits: l.merged, positionCaps: l.positionCaps, orderCaps: l.orderCaps,
+      state: read.ok ? toFinalState(read.state) : null,
+      stateProblem: read.ok ? null : read.problem,
+      today: tradingDay(),
+    })
   }
 
   async cancel(orderId: string): Promise<string> {
@@ -200,6 +241,17 @@ export class PaperTrading {
     const problems = riskProblems({ equity, dayPnlPct, orderValue, opening, price, side: req.side, stopPrice: req.stopPrice, takeProfit: req.takeProfit, reason: req.reason }, this.deps.limits())
     if (req.side === 'sell' && held && (req.qty ?? 0) > Number(held.qty)) problems.push(`only ${held.qty} ${symbol} are held`)
     if (problems.length) throw new Error(`Order not placed — ${problems.join('; ')}`)
+
+    // The same final check the broker's send path runs, against the account as it is now.
+    const all = await this.alpaca('/positions') as { symbol: string; market_value: string }[]
+    const openRaw = await this.alpaca('/orders?status=open&limit=100') as { notional: string | null; qty: string | null; filled_avg_price: string | null }[]
+    const openOrderNotional = openRaw.reduce((s, o) => s + Math.abs(Number(o.notional ?? 0) || 0), 0)
+    const finalRefusals = this.submissionRefusals({
+      symbol, side: req.side, notional: orderValue, equity, dayPnlPct,
+      positions: all.map(p => ({ symbol: p.symbol, value: Math.abs(Number(p.market_value) || 0) })),
+      openOrderNotional,
+    })
+    if (finalRefusals.length) throw new Error(`Order not placed — ${finalRefusals.join('; ')}`)
 
     const type = req.type === 'limit' ? 'limit' : 'market'
     const body: Record<string, unknown> = {

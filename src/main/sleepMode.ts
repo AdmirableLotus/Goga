@@ -95,13 +95,14 @@ export function startSleepMode(getWindow: () => BrowserWindow | null, createWind
   autoTrader = new AutoTrader({
     dir: userData,
     enabled: () => settings().autoTradeEnabled ?? false,
-    rules: () => ({
+    rules: () => (l => ({
       ...DEFAULT_AUTO_RULES,
-      maxPositionPct: tradingLimits().maxPositionPct,
-      dailyLossPct: tradingLimits().dailyLossPct,
-      // The same per-order cap the broker path applies, read from the same setting.
-      maxOrderNotional: brokerLimits().maxOrderNotional,
-    }),
+      maxPositionPct: l.maxPositionPct,
+      dailyLossPct: l.dailyLossPct,
+      // The same per-order and position-count caps the broker path applies, from the same source.
+      maxOrderNotional: l.maxOrderNotional,
+      maxOpen: Math.min(DEFAULT_AUTO_RULES.maxOpen, l.maxOpenPositions),
+    }))(brokerLimits()),
     // The kill switch and the daily-loss halt both stop this loop, not just the manual path.
     halted: () => {
       const s = brokerRiskState()

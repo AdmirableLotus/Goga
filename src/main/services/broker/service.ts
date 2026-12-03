@@ -6,8 +6,22 @@ import type {
 import { AlpacaClient, AlpacaError, toOrder, toPosition } from './client'
 import { keysFor, credentialStatus } from './credentials'
 import { readAudit, recordAudit } from './audit'
-import { limits, lossLimitReached, readState, riskPasses, riskRefusals, tradingDay, writeState, type RiskState } from './risk'
+import {
+  limits, limitSources, lossLimitReached, noteLossBreach, persistExposure, readState, readStateResult,
+  riskPasses, riskRefusals, tradingDay, writeState, type RiskState,
+} from './risk'
+import { finalRiskPasses, finalRiskRefusals, type FinalRiskState } from '../risk/orders'
+import { persistIntent, markIntentSpent, pendingIntentNotionalExcept } from '../risk/intents'
+import type { RiskSnapshot } from '../risk/state'
 import { IntentBook, intentFingerprint } from './intents'
+
+/** The persisted state as the final check needs it. */
+function toFinalState(s: RiskSnapshot): FinalRiskState {
+  return {
+    halted: s.halted, haltReason: s.haltReason, liveEnabled: s.liveEnabled,
+    lossHaltDay: s.lossHaltDay, dayLoss: s.dayLoss,
+  }
+}
 import { LogService } from '../logs'
 import { carriesPlatformSignal, platformSignalRefusal } from '../aitrader/provenance'
 
@@ -199,6 +213,10 @@ export class BrokerService {
       throw new Error(`Order not prepared — ${refusals.join('; ')}`)
     }
 
+    // Keep a snapshot of the equity and holdings this order was judged against, so a later
+    // re-check can say what changed rather than only that something did.
+    persistExposure(equity, positions.map(p => ({ symbol: p.symbol, side: p.side, value: Math.abs(Number(p.market_value) || 0) })))
+
     const expiresAt = new Date(Date.now() + INTENT_TTL_MS).toISOString()
     const id = crypto.randomUUID()
     const protection = stopPrice !== null
@@ -227,6 +245,7 @@ export class BrokerService {
       reason,
     }
     book.offer(intent)
+    persistIntent(intent)
     recordAudit({ stage: 'intent', mode, symbol, side, qty, notional: estimatedNotional, orderType, price: estimatedPrice, detail: intent.confirmation })
     log().info(`Broker: order intent ${id} prepared (${intent.confirmation}) — NOT sent, waiting for approval`)
     return intent
@@ -263,22 +282,97 @@ export class BrokerService {
    *
    * The book refuses unless the intent is one Goga issued, unexpired, approved by the user,
    * unchanged since that approval, and unspent — and it marks it spent before this returns, so
-   * a second call cannot send twice. Only then are the kill switch and live-trading state
-   * re-checked and the order placed.
+   * a second call cannot send twice. Then, at the last moment, every risk condition is re-derived
+   * from the account as it is NOW (`finalRiskRefusals`): equity, positions, open orders, pending
+   * unsent intents, the kill switch, the daily loss limit and both caps. Only then is the call
+   * made. A refusal here is named and audited, and nothing is sent.
+   *
+   * This is the single choke point: `placeOrder` is called nowhere else, so a caller cannot skip
+   * this by preparing differently.
    */
   async sendOrder(intentId: string): Promise<BrokerOrderResult> {
     const claimed = book.take(intentId)
-    const refuse = (detail: string): BrokerOrderResult => {
-      const audit = recordAudit({ stage: 'error', mode: claimed.intent?.mode ?? 'paper', symbol: claimed.intent?.symbol, detail })
+    const refuse = (detail: string, stage: 'error' | 'refused' = 'error'): BrokerOrderResult => {
+      const intent = claimed.intent
+      const audit = recordAudit({
+        stage, mode: intent?.mode ?? 'paper', symbol: intent?.symbol, side: intent?.side,
+        qty: intent?.qty, notional: intent?.estimatedNotional, orderType: intent?.orderType,
+        price: intent?.estimatedPrice, detail,
+      })
       log().warn(`Broker: refused to send ${intentId}: ${detail}`)
       return { ok: false, orderId: null, status: null, message: detail, audit }
     }
     if (!claimed.ok || !claimed.intent) return refuse(claimed.message)
 
     const i = claimed.intent
-    const state = readState()
-    if (state.halted) return refuse(`the kill switch is on${state.haltReason ? ` (${state.haltReason})` : ''}`)
-    if (i.mode === 'live' && !state.liveEnabled) return refuse('live trading was switched off after this intent was prepared')
+    // The gate has already spent the approval. That is the desired order: nothing below can send
+    // the same intent twice even if this method throws part way through.
+    markIntentSpent(i.id)
+
+    // ── FINAL REVALIDATION ────────────────────────────────────────────────────────────────
+    // Read the risk state. An unreadable state is a refusal with its own named cause.
+    const stateRead = readStateResult()
+    const l = limitSources()
+
+    // Re-price and re-read the account. If the reads fail, nothing is sent: an order that cannot
+    // be re-checked is not allowed through on the strength of a check made when it was prepared.
+    let equity = 0
+    let dayPnlPct = 0
+    let positions: { symbol: string; value: number; side: string }[] = []
+    let openOrderNotional = 0
+    try {
+      const [account, held, openOrders] = await Promise.all([
+        this.client(i.mode).account(i.mode), this.client(i.mode).positions(i.mode), this.client(i.mode).orders(i.mode, 'open', 100),
+      ])
+      equity = Number(account.equity ?? 0)
+      const lastEquity = Number(account.last_equity ?? 0)
+      dayPnlPct = lastEquity > 0 ? (equity / lastEquity - 1) * 100 : 0
+      positions = held.map(p => ({ symbol: p.symbol, value: Math.abs(Number(p.market_value) || 0), side: String(p.side ?? 'long') }))
+      openOrderNotional = openOrders.reduce((s, o) => s + Math.abs(Number(o.notional ?? (Number(o.qty) * Number(o.filled_avg_price ?? 0))) || 0), 0)
+    } catch (err) {
+      return refuse(`the account could not be re-read at submission time, so nothing was sent (${err instanceof Error ? err.message : String(err)})`)
+    }
+
+    // Re-price the order at the live price where the broker has one. A share order is valued at
+    // the current mark; a notional order keeps the dollar amount, which is what it will send.
+    const mark = positions.find(p => p.symbol.replace('/', '') === i.symbol.replace('/', ''))
+    let notionalAtSubmit = i.estimatedNotional
+    if (i.qty !== null) {
+      let priceNow = 0
+      try {
+        const bars = await this.client(i.mode).dailyBars(i.symbol, 5)
+        priceNow = Number(bars[bars.length - 1]?.c ?? 0)
+      } catch { /* fall back to the intent's own estimate below */ }
+      if (!(priceNow > 0) && mark) priceNow = 0
+      const perShare = priceNow > 0 ? priceNow : i.estimatedPrice
+      notionalAtSubmit = Math.abs(i.qty) * perShare
+    }
+    void mark
+
+    const check = {
+      mode: i.mode, symbol: i.symbol, side: i.side, notional: notionalAtSubmit,
+      equity, dayPnlPct, positions, openOrderNotional,
+      pendingIntentNotional: pendingIntentNotionalExcept(i.id),
+      limits: l.merged, positionCaps: l.positionCaps, orderCaps: l.orderCaps,
+      state: stateRead.ok ? toFinalState(stateRead.state) : null,
+      stateProblem: stateRead.ok ? null : stateRead.problem,
+      today: tradingDay(),
+    }
+    const refusals = finalRiskRefusals(check)
+    if (refusals.length) {
+      // Record the breach if this was a daily loss refusal, so the halt survives a restart.
+      if (stateRead.ok && refusals.some(r => /daily loss limit/.test(r))) noteLossBreach()
+      return refuse(`Refused at final revalidation — ${refusals.join('; ')}`, 'refused')
+    }
+
+    // Everything still holds. Record what was checked at submission, then send.
+    persistExposure(equity, positions)
+    recordAudit({
+      stage: 'intent', mode: i.mode, symbol: i.symbol, side: i.side, qty: i.qty, notional: notionalAtSubmit,
+      orderType: i.orderType, price: i.estimatedPrice,
+      detail: `final revalidation passed: ${finalRiskPasses(check).join('; ')}`,
+    })
+    // ──────────────────────────────────────────────────────────────────────────────────────
 
     const body = {
       symbol: i.symbol,
@@ -321,7 +415,9 @@ export class BrokerService {
   /** Cancel every open order in the mode, then stop the strategy loop. */
   async killSwitch(mode: BrokerMode, reason: string): Promise<KillSwitchResult> {
     const why = String(reason ?? '').trim() || 'kill switch engaged by the user'
-    writeState({ halted: true, haltReason: why, haltedOn: new Date().toISOString() })
+    // A repair write, because the kill switch must engage even when the state file is damaged:
+    // "could not read the state" is exactly when the user most needs trading stopped.
+    writeState({ halted: true, haltReason: why, haltedOn: new Date().toISOString() }, { repair: true })
     let cancelled = 0
     let message = `Kill switch ON: ${why}. No new order can be prepared or sent until you clear it.`
     if (modeKeys(mode)) {
@@ -343,7 +439,9 @@ export class BrokerService {
   }
 
   clearKillSwitch(): KillSwitchResult {
-    writeState({ halted: false, haltReason: null, haltedOn: null, lossHaltDay: null })
+    // An explicit repair: the user pressing "clear" is the one action allowed to rebuild a state
+    // file that could not be read. Everything else refuses until the file is fixed.
+    writeState({ halted: false, haltReason: null, haltedOn: null, lossHaltDay: null }, { repair: true })
     log().info('Broker: kill switch cleared by the user')
     return { ok: true, cancelled: 0, halted: false, message: 'Kill switch off and the daily loss halt cleared. New orders may be prepared again.' }
   }

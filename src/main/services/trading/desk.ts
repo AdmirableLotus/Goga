@@ -2,6 +2,7 @@ import fs from 'fs'
 import path from 'path'
 import { app, safeStorage } from 'electron'
 import { SettingsService } from '../settings'
+import { effectiveLimits } from '../risk/limits'
 import { MarketData, type AlpacaKeys } from './marketData'
 import { PaperTrading } from './paperTrading'
 
@@ -31,19 +32,20 @@ export function marketData(): MarketData {
   return data ??= new MarketData(alpacaKeys)
 }
 
-/** The user's practice-trade risk limits from settings. */
+/** The user's practice-trade risk limits, from the one merged set every path shares. */
 export function tradingLimits() {
-  const s = SettingsService.getInstance().get()
-  return { maxPositionPct: s.tradingMaxPositionPct ?? 10, requireStop: s.tradingRequireStop ?? true, dailyLossPct: s.tradingDailyLossPct ?? 3 }
+  const l = effectiveLimits()
+  return { maxPositionPct: l.maxPositionPct, requireStop: SettingsService.getInstance().get().tradingRequireStop ?? true, dailyLossPct: l.dailyLossPct }
 }
 
 export function paperTrading(): PaperTrading {
   return paper ??= new PaperTrading({
     keys: alpacaKeys,
     data: marketData(),
+    // Same merged set as the broker path, so the practice desk and the broker cannot disagree.
     limits: () => {
-      const s = SettingsService.getInstance().get()
-      return { maxPositionPct: s.tradingMaxPositionPct ?? 10, requireStop: s.tradingRequireStop ?? true, dailyLossPct: s.tradingDailyLossPct ?? 3 }
+      const l = effectiveLimits()
+      return { maxPositionPct: l.maxPositionPct, requireStop: SettingsService.getInstance().get().tradingRequireStop ?? true, dailyLossPct: l.dailyLossPct }
     },
     journalFile: path.join(app.getPath('userData'), 'trading-journal.json'),
     fxFile: path.join(app.getPath('userData'), 'forex-practice.json'),
