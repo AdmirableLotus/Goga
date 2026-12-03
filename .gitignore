@@ -5,8 +5,7 @@ artifacts/
 .env
 .env.*
 .env.local
-scripts/f02-screen_diag_out/
-shots/
+scripts/f02-screenshots/
 scripts/f03-screenshots/
 
 # Throwaway debugging & experiment scripts (wake word, chat stage, trading diagnostics).
@@ -33,4 +32,3 @@ shots/
 verify-alpaca-key.cjs
 # Stray 0-byte file from a shell quoting accident
 '
-_diag_out/  
