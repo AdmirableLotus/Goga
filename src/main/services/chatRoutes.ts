@@ -51,6 +51,61 @@ export function parseBraveCommand(text: string): RouteCall | null {
  * for it ("wstg-v4.2", "owasp-api-security-top-10") that the store has never held — the store
  * holds five programmes with real asset counts, and 98 audit entries.
  */
+/**
+ * "do a bounty for me in my open cantina tab" / "work the Cantina bug bounty in my Brave tab".
+ *
+ * This is the co-pilot run: attach to the tab he already has, narrate, and stop for approval. It
+ * is separate from `parseBraveCommand` because it is a whole procedure rather than one button.
+ */
+export function parseCoPilotBountyCommand(text: string): { intent: string } | null {
+  const t = String(text ?? '').trim()
+  if (!t || t.length > 400) return null
+  const lower = t.toLowerCase()
+  if (!/\bcantina\b/.test(lower)) return null
+  if (/\b(approve|deny|decline|drop it)\b/.test(lower)) return null
+  const bountyWork = /\b(do|work|run|hunt|find|get|take|try)\b[^.!?\n]{0,40}\b(bounty|bounties|bug)\b/.test(lower)
+    || /\b(bounty|bug)\b[^.!?\n]{0,30}\bfor me\b/.test(lower)
+  if (!bountyWork) return null
+  // It has to be the tab he already has open, or at least his own Brave rather than a fresh window.
+  const hisTab = /\b(open|existing|already)\b[^.!?\n]{0,20}\btab\b/.test(lower)
+    || /\bmy (brave|tab|browser)\b/.test(lower)
+    || /\bbrave tab\b/.test(lower)
+  if (!hisTab) return null
+  return { intent: 'Working a Cantina bounty in the tab you already have open' }
+}
+
+/**
+ * "approve bounty-1a2b3c4d5e6f" / "approve it" after a composed action.
+ *
+ * The id is what binds the words to one exact action. A bare "approve" only counts when the caller
+ * knows which action is waiting and passes its id in, so an approval cannot drift onto a different
+ * action than the one the user was shown.
+ */
+export function parseBountyApproval(text: string, pendingId?: string | null): { id: string; approved: boolean } | null {
+  const t = String(text ?? '').trim()
+  if (!t || t.length > 200) return null
+  const idMatch = /\b(bounty-[a-z0-9]{6,})\b/i.exec(t)
+  const id = idMatch ? idMatch[1] : (pendingId ?? null)
+  if (!id) return null
+
+  // What is left once the id is taken out has to BE the answer, not merely contain it. That is
+  // what stops "yes that reminds me, do it tomorrow" from approving anything.
+  const rest = (idMatch ? t.replace(idMatch[0], ' ') : t)
+    .toLowerCase()
+    .replace(/[.!,\s]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!rest) return null
+
+  const YES = /^(?:yes|yep|ok|okay|approve|approved|approve it|go ahead|do it|run it|send it|yes,? (?:approve|go ahead|do it|run it))$/
+  const NO = /^(?:no|deny|deny it|denied|decline|decline it|declined|drop it|discard|discard it|cancel|cancel it|stop)$/
+  // A mixed "yes but no" is not a decision: it is left for him to say plainly.
+  if (/\byes\b/.test(rest) && /\bno\b/.test(rest)) return null
+  if (NO.test(rest)) return { id, approved: false }
+  if (YES.test(rest)) return { id, approved: true }
+  return null
+}
+
 export function parseStoreQuestion(text: string): RouteCall | null {
   const t = String(text ?? '').trim()
   if (!t || t.length > 300) return null

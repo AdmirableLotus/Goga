@@ -54,9 +54,13 @@ import {
   parseScopeQuestion, parseLocalReview, looksLikeLocalReview, parseVenueCommand, parseMarketsCommand,
   parseBusinessPrepare, parseMonitorCommand, parseEvolutionDecision, parseDeveloperCommand,
   parseLocalRootCommand, parseStoreQuestion, parseBraveCommand,
+  parseCoPilotBountyCommand, parseBountyApproval,
 } from './chatRoutes'
 import { findWordPressCopies, rememberedRoot, rememberRoot } from './localTarget'
 import { XSS_REQUEST, decideXssRoute, excludesWordPress } from './lab/xssRoute'
+import { approveAndRun, candidatesFromProgram, declineAction, programScopeResolver, startCoPilotRun, type BountyAction } from './browser/bountyRun'
+import { braveCantinaSession } from './browser/braveSession'
+import { activeProgram } from './security/store'
 
 // A scheduled task's run is sent as a chat message whose id starts with this.
 export const SCHEDULED_ID_PREFIX = 'sched-'
@@ -82,6 +86,8 @@ export class OrchestratorService {
   // The practice question just served, so the next message is graded as its answer (see quiz.ts).
   private pendingExercise: Exercise | null = null
   private workshopInstance: Workshop | null = null
+  // The co-pilot bounty action waiting for the user's words, so "approve" names this exact one.
+  private pendingBounty: BountyAction | null = null
   // Notes on long documents the user pasted, so they fit the brain's context (see longText.ts).
   private notes = new NotesStore((() => { try { return path.join(app.getPath('userData'), 'document-notes.json') } catch { return undefined } })())
   // Learns lasting facts about the user from what they say, after each reply (never blocks it).
@@ -488,6 +494,25 @@ export class OrchestratorService {
         const reply = await this.runTradingCommand(cmd, signal)
         this.brain.addMessage(reply); onToken?.(reply.content)
         return reply
+      }
+    }
+
+    // "do a bounty for me in my open Cantina tab" — the co-pilot run: attach to the tab he already
+    // has, narrate each step in chat, and stop for approval. Checked before the general routes
+    // because it names the browser tab he is using, which the generic XSS route does not.
+    const copilot = userMessage.attachments?.length ? null : parseCoPilotBountyCommand(content)
+    if (copilot) {
+      plannerDiagnostic('routing.decision', { task: content, route: 'copilot-bounty', agentTask: false })
+      return this.coPilotBounty(onToken)
+    }
+
+    // His words about the composed action. Checked before the trading-intent route so a bounty
+    // approval cannot be read as a trade.
+    if (this.pendingBounty) {
+      const decision = parseBountyApproval(content, this.pendingBounty.id)
+      if (decision) {
+        plannerDiagnostic('routing.decision', { task: content, route: 'copilot-bounty-decision', agentTask: false })
+        return this.bountyDecision(decision, onToken)
       }
     }
 
@@ -1075,6 +1100,78 @@ export class OrchestratorService {
       const found = findWordPressCopies()
       return found.length === 1 ? found[0] : null
     } catch { return null }
+  }
+
+  /**
+   * The co-pilot bounty run: attach to the Cantina tab the user already has open, narrate each step
+   * in chat as it happens, and stop at an approval ask.
+   *
+   * Every narration line goes through `this.post`, which is the same channel every other progress
+   * line in this app uses — so the user watches it in the chat as it happens, and the live log
+   * records the same facts. Nothing is sent here: the run composes one exact action and stops.
+   */
+  private async coPilotBounty(onToken?: (token: string) => void): Promise<ChatMessage> {
+    const narrate = (line: string): void => this.post(`🛰️ ${line}`)
+    const session = braveCantinaSession()
+
+    const result = await startCoPilotRun({
+      driver: {
+        attachExistingTab: () => session.attachExistingTab(),
+        readOpenTab: () => session.readOpenTab(),
+        visitInTab: url => session.visitInTab(url),
+        currentTab: () => session.currentTab(),
+      },
+      narrate,
+      resolveScope: programScopeResolver,
+      candidates: () => candidatesFromProgram(activeProgram()),
+    })
+
+    this.pendingBounty = result.action
+    if (!result.ok || !result.action) {
+      narrate('Stopped there. Nothing was loaded, nothing was sent, and no report was written.')
+    }
+    const reply: ChatMessage = {
+      id: nanoid(), role: 'assistant', fromTools: true, timestamp: Date.now(),
+      content: result.message,
+    }
+    this.brain.addMessage(reply); onToken?.(reply.content)
+    this.log.info(`Co-pilot bounty: ${result.ok ? 'action composed, waiting for approval' : 'stopped'}`)
+    return reply
+  }
+
+  /**
+   * His words about the composed action.
+   *
+   * Approval runs it — once, in that tab, at that one address. A denial drops it. Either way the
+   * action is gone from the gate afterwards, so a second "approve" cannot run it again.
+   */
+  private async bountyDecision(decision: { id: string; approved: boolean }, onToken?: (token: string) => void): Promise<ChatMessage> {
+    const narrate = (line: string): void => this.post(`🛰️ ${line}`)
+    let content: string
+    if (!decision.approved) {
+      const dropped = declineAction(decision.id)
+      content = dropped.message
+      narrate(content)
+    } else {
+      const run = await approveAndRun(decision.id, {
+        driver: {
+          attachExistingTab: () => braveCantinaSession().attachExistingTab(),
+          readOpenTab: () => braveCantinaSession().readOpenTab(),
+          visitInTab: url => braveCantinaSession().visitInTab(url),
+          currentTab: () => braveCantinaSession().currentTab(),
+        },
+        narrate,
+        resolveScope: programScopeResolver,
+        candidates: () => candidatesFromProgram(activeProgram()),
+      })
+      content = run.message
+    }
+    this.pendingBounty = null
+    const reply: ChatMessage = {
+      id: nanoid(), role: 'assistant', fromTools: true, timestamp: Date.now(), content,
+    }
+    this.brain.addMessage(reply); onToken?.(reply.content)
+    return reply
   }
 
   /**

@@ -7,6 +7,10 @@ import {
   DEFAULT_BRAVE_SESSION_MODE, EVERYDAY_DEBUG_PORT, asBraveSessionMode, braveSessionModeSentence,
   cantinaCardText, cantinaSignInHint, everydayAttachInstructions, type BraveSessionMode,
 } from '../../../shared/braveMode'
+import {
+  chooseCantinaTab, describeChoice, isCantinaUrl, NO_CANTINA_TAB,
+  type CantinaTabCandidate, type TabChoice,
+} from './cantinaTab'
 
 /**
  * The Brave window the Cantina work happens in — in one of two modes.
@@ -180,6 +184,8 @@ export class BraveCantinaSession {
   private lastVerdict: SignedInVerdict | null = null
   /** The last page title Goga actually read. Playwright's title() is async, and status() is not. */
   private lastTitle = ''
+  /** The existing tab Goga attached to, and the rule that picked it. Null when it opened its own. */
+  private attachedChoice: TabChoice | null = null
 
   constructor(
     private readonly launcher?: () => Promise<BraveLauncher>,
@@ -216,7 +222,12 @@ export class BraveCantinaSession {
       browserLabel: braveSessionModeSentence(mode),
       url: page ? safeUrl(page) : null,
       tab: page
-        ? { url: safeUrl(page) ?? '', title: this.lastTitle, openedByGoga: true }
+        ? {
+            url: safeUrl(page) ?? '',
+            title: this.lastTitle,
+            // An attached tab is the user's own: it must never be presented as Goga's.
+            openedByGoga: this.attachedChoice === null,
+          }
         : null,
       braveExecutable: this.braveResolver(),
       profileDir: this.profileDir(),
@@ -260,6 +271,13 @@ export class BraveCantinaSession {
 
     // Already held: put a Cantina page in front of the one Goga owns. Never the user's tab.
     if (this.alive()) {
+      // An ATTACHED tab is the user's own. Navigating it from here would move a page they are
+      // using, so this path refuses rather than doing that quietly.
+      if (this.attachedChoice) {
+        this.lastMessage = `Goga is attached to your own tab "${this.attachedChoice.tab.title}" and will not navigate it from here. `
+          + 'Close the session first if you want Goga to open its own tab.'
+        return this.status()
+      }
       try {
         if (!this.page || this.page.isClosed()) this.page = await this.ownTab()
         await this.page.goto(CANTINA_BOUNTY_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 })
@@ -324,6 +342,177 @@ export class BraveCantinaSession {
       return this.fail(err)
     }
   }
+
+  /**
+   * Attach to a Cantina tab the user ALREADY has open, and use that tab.
+   *
+   * This is the opposite of `attach()`: nothing is opened, nothing is navigated, and the user's
+   * other tabs are neither selected nor read. It lists the browser's pages only to decide which
+   * one is a Cantina tab, and it keeps a reference to exactly one of them.
+   *
+   * The rule that picks the tab is in `cantinaTab.chooseCantinaTab`, and it can only ever return a
+   * Cantina tab: a page on any other host is filtered out before anything looks at it. When there
+   * is no Cantina tab it says so and stops — it does not open one, and it does not fall back to a
+   * different browser.
+   */
+  async attachExistingTab(): Promise<{
+    ok: boolean
+    status: BraveSessionStatus
+    choice: TabChoice | null
+    message: string
+  }> {
+    const mode = this.mode()
+    if (mode !== 'everyday') {
+      const message = 'Finding your already-open Cantina tab means attaching to the Brave you run. '
+        + 'Goga is set to its own Brave profile right now, so it only knows the window it opens itself. '
+        + 'Switch the browser mode to "your everyday Brave" in Settings, then ask again. Nothing was opened.'
+      this.state = 'stopped'
+      this.lastMessage = message
+      return { ok: false, status: this.status(), choice: null, message }
+    }
+
+    // Already attached to an existing Cantina tab: reuse it rather than attaching twice.
+    if (this.context && this.page && !this.page.isClosed?.() && this.attachedChoice) {
+      return { ok: true, status: this.status(), choice: this.attachedChoice, message: this.lastMessage }
+    }
+
+    this.state = 'attaching'
+    this.lastMessage = ''
+    const chromium = await this.chromium().catch(() => null)
+    if (!chromium?.connectOverCDP) {
+      const message = 'This build cannot attach to a running browser.'
+      this.state = 'stopped'
+      this.lastMessage = message
+      return { ok: false, status: this.status(), choice: null, message }
+    }
+
+    const endpoint = `http://127.0.0.1:${this.port}`
+    let browser: Browser
+    try {
+      browser = await chromium.connectOverCDP(endpoint, { timeout: 8_000 })
+    } catch (err) {
+      const message = everydayAttachInstructions(this.braveResolver())
+      this.state = 'stopped'
+      this.lastMessage = message
+      log().warn(`Brave/Cantina: attach for an existing tab failed at ${endpoint}: ${err instanceof Error ? err.message : String(err)}`)
+      return { ok: false, status: this.status(), choice: null, message }
+    }
+
+    try {
+      const context = browser.contexts()[0]
+      if (!context) throw new Error('the attached browser reported no context')
+
+      // Only Cantina pages are inspected. Every other page contributes its address and title and
+      // nothing else — no evaluate, no focus, no navigation.
+      const all = context.pages()
+      const candidates: CantinaTabCandidate[] = []
+      const pages: Page[] = []
+      for (let i = 0; i < all.length; i++) {
+        const p = all[i]
+        if (p.isClosed?.()) continue
+        let url = ''
+        try { url = p.url() } catch { continue }
+        if (!isCantinaUrl(url)) continue
+        pages.push(p)
+        let title = ''
+        try { title = String(await p.title() ?? '') } catch { /* a title is nice, not required */ }
+        let visible = false
+        let focused = false
+        try {
+          const flags = await p.evaluate(`(() => ({ visible: document.visibilityState === 'visible', focused: document.hasFocus() }))()`) as { visible?: boolean; focused?: boolean }
+          visible = !!flags?.visible
+          focused = !!flags?.focused
+        } catch { /* a page that will not answer is still a candidate, just not a preferred one */ }
+        candidates.push({ url, title, visible, focused, index: i })
+      }
+
+      const choice = chooseCantinaTab(candidates)
+      if (!choice) {
+        this.state = 'stopped'
+        this.lastMessage = NO_CANTINA_TAB
+        log().info(`Brave/Cantina: attached to the running Brave at ${endpoint} but found no Cantina tab among ${all.length} page(s); nothing opened`)
+        try { browser.close?.() } catch { /* the CDP connection only; the user's browser is untouched */ }
+        return { ok: false, status: this.status(), choice: null, message: NO_CANTINA_TAB }
+      }
+
+      const page = pages[candidates.indexOf(choice.tab)]
+      this.browser = browser
+      this.context = context
+      this.page = page
+      this.attachedChoice = choice
+      // Attached to the user's tab: closing the session must NOT close it.
+      this.openedByGoga = null
+      browser.on('disconnected', () => {
+        if (this.browser !== browser) return
+        this.browser = null
+        this.context = null
+        this.page = null
+        this.attachedChoice = null
+        this.openedByGoga = null
+        if (this.state !== 'stopped') {
+          this.state = 'disconnected'
+          this.lastMessage = 'The connection to your everyday Brave dropped. Nothing was retried, and your browser was left running.'
+        }
+      })
+
+      this.lastTitle = choice.tab.title
+      const verdict = await this.readSignedIn()
+      this.lastVerdict = verdict
+      this.state = verdict?.signedIn === true ? 'open' : 'login-required'
+      const signIn = verdict?.signedIn === true
+        ? `That page shows you as signed in — ${verdict.evidence}.`
+        : verdict?.signedIn === false
+          ? `That page does not show you as signed in — ${verdict.evidence}. Signing in is yours to do; I will not type a credential.`
+          : `As for the sign-in, ${verdict?.evidence ?? 'the page could not be read'}, so I cannot tell from the page whether you are signed in.`
+      const message = `${describeChoice(choice)} ${signIn}`
+      this.lastMessage = message
+      log().info(`Brave/Cantina: attached to an EXISTING tab "${choice.tab.title}" (${choice.tab.url}) by rule: ${choice.rule}`)
+      return { ok: true, status: this.status(), choice, message }
+    } catch (err) {
+      const failed = this.fail(err)
+      return { ok: false, status: failed, choice: null, message: failed.message }
+    }
+  }
+
+  /** Read the page already in the attached tab, without navigating it. */
+  async readOpenTab(): Promise<{ ok: boolean; read: BravePageRead | null; message: string }> {
+    if (!this.alive() || !this.page || this.page.isClosed?.()) {
+      return { ok: false, read: null, message: 'No tab is attached, so there is no open page to read.' }
+    }
+    try {
+      const waited = await this.waitForRender().catch(() => ({ rendered: false, ms: 0 }))
+      const raw = await this.page.evaluate(READ_SCRIPT) as string
+      let parsed: { url?: string; title?: string; text?: string; elements?: { role: string; name: string }[] }
+      try { parsed = JSON.parse(raw) } catch {
+        return { ok: false, read: null, message: 'The page did not return readable content. It may still be loading.' }
+      }
+      const fullText = parsed.text ?? ''
+      const textClipped = fullText.length > 20_000
+      const read: BravePageRead = {
+        url: parsed.url ?? safeUrl(this.page) ?? '',
+        title: parsed.title ?? '',
+        text: textClipped ? fullText.slice(0, 20_000) : fullText,
+        textClipped,
+        elements: (parsed.elements ?? []).slice(0, 120),
+      }
+      this.lastTitle = read.title
+      const renderNote = waited.rendered ? '' : ` It was still showing its loading shell after ${waited.ms} ms, so this may be the shell rather than the program.`
+      const message = `Read "${read.title || read.url}" in your tab — ${read.text.length} characters of visible text, ${read.elements.length} interactive element(s).${renderNote}`
+      this.lastMessage = message
+      return { ok: true, read, message }
+    } catch (err) {
+      return { ok: false, read: null, message: `The page could not be read: ${err instanceof Error ? err.message : String(err)}` }
+    }
+  }
+
+  /** The tab the session is working in, for the approval text. */
+  currentTab(): { url: string; title: string } | null {
+    if (!this.page || this.page.isClosed?.()) return null
+    return { url: safeUrl(this.page) ?? '', title: this.lastTitle }
+  }
+
+  /** The existing tab this session attached to, when it attached to one. */
+  existingTab(): TabChoice | null { return this.attachedChoice }
 
   /**
    * Attach to the Brave the user already has running, and open Goga's own tab in it.
@@ -500,6 +689,17 @@ export class BraveCantinaSession {
       const opened = await this.open()
       if (!this.alive()) return { ok: false, read: null, message: opened.message }
     }
+    // The attached tab is the user's. A plain page read may not move it to another address.
+    if (this.attachedChoice && this.page) {
+      const current = safeUrl(this.page) ?? ''
+      if (current !== parsed.toString()) {
+        return {
+          ok: false, read: null,
+          message: `Goga is attached to your own tab "${this.attachedChoice.tab.title}", so it will not navigate it to a different address. `
+            + 'Ask for a co-pilot bounty run if you want one exact action offered for your approval.',
+        }
+      }
+    }
 
     try {
       const page = this.page ?? await this.ownTab()
@@ -595,6 +795,9 @@ export class BraveCantinaSession {
    */
   async visitForJoin(url: string): Promise<{ status: number | null; title: string; bodyText: string }> {
     if (!this.alive() || !this.page) throw new Error('the Brave session Goga drives is not open')
+    if (this.attachedChoice) {
+      throw new Error(`Goga is attached to your own tab "${this.attachedChoice.tab.title}" and this path would navigate it. Nothing was sent.`)
+    }
     const page = this.page
     if (page.isClosed?.()) throw new Error('the Brave tab closed')
     const response = await page.goto(String(url), { waitUntil: 'domcontentloaded', timeout: 30_000 })
@@ -602,6 +805,29 @@ export class BraveCantinaSession {
     const raw = await page.evaluate(READ_SCRIPT) as string
     let parsed: { title?: string; text?: string } = {}
     try { parsed = JSON.parse(raw) } catch { /* the fields stay empty, which is the honest answer */ }
+    return {
+      status: response?.status() ?? null,
+      title: String(parsed.title ?? ''),
+      bodyText: String(parsed.text ?? ''),
+    }
+  }
+
+  /**
+   * Load one address in the tab Goga attached to, and report what the page did.
+   *
+   * This is the only method that navigates the user's own tab, and it exists solely for an action
+   * the user approved by its exact URL. It loads one address, reads the title and the visible text,
+   * and types nothing. It cannot send a POST, click a control or enter a credential.
+   */
+  async visitInTab(url: string): Promise<{ status: number | null; title: string; bodyText: string }> {
+    if (!this.alive() || !this.page) throw new Error('no tab is attached')
+    if (this.page.isClosed?.()) throw new Error('the tab closed before the request could run')
+    const response = await this.page.goto(String(url), { waitUntil: 'domcontentloaded', timeout: 30_000 })
+    await this.waitForRender().catch(() => ({ rendered: false, ms: 0 }))
+    const raw = await this.page.evaluate(READ_SCRIPT) as string
+    let parsed: { title?: string; text?: string } = {}
+    try { parsed = JSON.parse(raw) } catch { /* the fields stay empty, which is the honest answer */ }
+    this.lastTitle = String(parsed.title ?? '')
     return {
       status: response?.status() ?? null,
       title: String(parsed.title ?? ''),
@@ -618,16 +844,21 @@ export class BraveCantinaSession {
     const mode = this.mode()
     const ctx = this.context
     const page = this.openedByGoga
+    const attached = this.attachedChoice
     this.context = null
     this.page = null
     this.openedByGoga = null
+    this.attachedChoice = null
     this.browser = null
     this.state = 'stopped'
     this.lastMessage = ''
     if (mode === 'everyday') {
-      // Only Goga's own tab. Never Browser.close(), which would close the user's browser.
+      // Only Goga's own tab. Never Browser.close(), which would close the user's browser, and
+      // never an ATTACHED tab, which is the user's own page.
       if (page) { try { await page.close() } catch { /* going anyway */ } }
-      log().info('Brave/Cantina: closed Goga\'s own tab in the everyday Brave; the browser was left running.')
+      log().info(attached
+        ? `Brave/Cantina: dropped the attach to the user's own tab "${attached.tab.title}"; the tab and the browser were left open.`
+        : 'Brave/Cantina: closed Goga\'s own tab in the everyday Brave; the browser was left running.')
     } else if (ctx) {
       try { await ctx.close() } catch { /* going anyway */ }
     }
