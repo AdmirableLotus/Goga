@@ -343,6 +343,34 @@ export function declineAction(id: string): { ok: boolean; message: string } {
   return { ok: result.ok, message: result.message }
 }
 
+/**
+ * The account handle the page itself shows, or null. Read from the page, never from a cookie.
+ *
+ * Cantina's header renders the unread-count badge and then the handle, as in "Bounties Findings
+ * Balance 1 akondrat24". So the handle is the token right AFTER a bare small integer in that header
+ * run, and the nav words ("Bounties", "Findings", "Balance") are excluded by name. A handle that
+ * cannot be found returns null, which the judge treats as "ownership unknown" rather than guessing.
+ */
+export function accountFromPage(text: string): string | null {
+  const t = String(text ?? '').replace(/\s+/g, ' ').trim()
+  const NAV = new Set(['bounties', 'findings', 'balance', 'bounty', 'settings', 'notifications'])
+  // "… Balance 1 akondrat24 All bounties …" — the handle follows the badge count.
+  const afterBadge = /\b\d{1,4}\s+([a-zA-Z0-9][a-zA-Z0-9_.-]{2,30})\s+(?:All bounties|Bounties|Findings|Balance)\b/.exec(t)
+  if (afterBadge && !NAV.has(afterBadge[1].toLowerCase())) return afterBadge[1]
+  // "Signed in as X" / "Account: X" when the app phrases it.
+  const named = /(?:Signed in as|Account)\s*:?\s*([a-zA-Z0-9][a-zA-Z0-9_.-]{2,30})\b/.exec(t)
+  if (named && !NAV.has(named[1].toLowerCase())) return named[1]
+  return null
+}
+
+/** The https origin of a URL string, or null. Used to pin every request to the tab's own host. */
+export function originOf(url: string): string | null {
+  try {
+    const u = new URL(String(url ?? ''))
+    return u.protocol === 'https:' ? u.origin : null
+  } catch { return null }
+}
+
 /** What is waiting for an answer. Read-only; the page shows it. */
 export function pendingActions(): BountyAction[] {
   return bountyActionGate.list().filter(p => !p.spent && !p.expired).map(p => p.item)

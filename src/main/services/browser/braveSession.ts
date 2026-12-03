@@ -11,6 +11,7 @@ import {
   chooseCantinaTab, describeChoice, isCantinaUrl, NO_CANTINA_TAB,
   type CantinaTabCandidate, type TabChoice,
 } from './cantinaTab'
+import { accountFromPage } from './bountyRun'
 
 /**
  * The Brave window the Cantina work happens in — in one of two modes.
@@ -169,6 +170,12 @@ export function detectCantinaSignedIn(read: { text: string; elements: { role: st
   const account = /\b(sign out|log out|my submissions|your submissions|account settings|my profile)\b/i.exec(text)
   if (account) {
     return { signedIn: true, evidence: `the page shows "${account[0]}"` }
+  }
+  // A signed-in bounty page shows the researcher's own handle in the header, which an anonymous
+  // page does not have. Only the handle pattern counts — nav words are excluded by accountFromPage.
+  const handle = accountFromPage(text)
+  if (handle) {
+    return { signedIn: true, evidence: `the page shows your account handle "${handle}" in its header` }
   }
   return { signedIn: null, evidence: 'the page shows neither a Sign-in control nor an account menu' }
 }
@@ -833,6 +840,52 @@ export class BraveCantinaSession {
       title: String(parsed.title ?? ''),
       bodyText: String(parsed.text ?? ''),
     }
+  }
+
+  /**
+   * Send ONE GET from inside the attached tab and return the response verbatim.
+   *
+   * This is the authenticated hunt's only request path, and it is a fetch — not a navigation — so
+   * the user's tab stays on the page he was reading; nothing moves, nothing is typed, and focus is
+   * never taken. It rides the tab's own session because it runs on the tab's own origin with
+   * `credentials: 'include'`, which is what makes it the user's real signed-in request.
+   *
+   * It cannot send a body. It refuses a non-GET, refuses a URL that is not on the tab's own origin
+   * (so it can never be a cross-site request), and refuses a redirect that would leave the origin.
+   * No cookie, token or storage value is read or returned — only the response the server sent.
+   */
+  async fetchInTab(url: string): Promise<{ status: number; contentType: string; body: string; bytes: number }> {
+    if (!this.alive() || !this.page) throw new Error('no tab is attached')
+    if (this.page.isClosed?.()) throw new Error('the tab closed before the request could run')
+
+    let target: URL
+    try { target = new URL(String(url)) } catch { throw new Error('that is not a URL') }
+    const tabUrl = new URL(safeUrl(this.page) ?? 'https://invalid.local/')
+    if (target.origin !== tabUrl.origin) {
+      throw new Error(`refused: ${target.origin} is not the origin of the attached tab (${tabUrl.origin}), so this would be a cross-site request`)
+    }
+
+    const raw = await this.page.evaluate(async (href: string) => {
+      const r = await fetch(href, {
+        method: 'GET',
+        credentials: 'include',
+        redirect: 'error', // a redirect out of the origin must fail here, not be followed
+        headers: { accept: 'application/json, text/plain, */*' },
+      })
+      const text = await r.text()
+      return {
+        status: r.status,
+        contentType: r.headers.get('content-type') || '',
+        finalUrl: r.url || href,
+        text,
+      }
+    }, target.toString())
+
+    // Belt and braces: if a redirect was followed anyway, refuse to present its body as the answer.
+    if (raw.finalUrl && new URL(raw.finalUrl).origin !== target.origin) {
+      throw new Error(`refused: the request was redirected off ${target.origin} to ${raw.finalUrl}`)
+    }
+    return { status: raw.status, contentType: raw.contentType, body: raw.text, bytes: Buffer.byteLength(raw.text, 'utf8') }
   }
 
   /**

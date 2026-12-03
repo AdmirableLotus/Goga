@@ -1,4 +1,5 @@
 import type { ProgramImport, ScopeDecision } from '../../../shared/security'
+import { grantCovering, programmeSubdomainGrants, type SubdomainGrant } from './subdomains'
 
 /**
  * Scope checking. Pure functions, no network, no filesystem — so the rule is testable and
@@ -159,8 +160,33 @@ export function decideScope(program: ProgramImport | null, target: string, techn
 
   // 2. Coverage.
   const matching = program.assets.filter(a => a.eligibleForSubmission && assetCovers(a.identifier, a.assetType, parsed, parsed.path).covers)
+
+  // 2b. Subdomains the programme's own words place inside the scope.
+  // Cantina lists `https://cantina.xyz` and says, in prose, "https://cantina.xyz and its subdomains
+  // are eligible for rewards." Without this, `bounties.cantina.xyz` — the whole application — was
+  // refused as out of scope. The widening is read from the programme's text and carries its quote,
+  // so it can never add a host the programme did not name. A deny rule above still wins.
+  let widenedBy: SubdomainGrant | null = null
   if (!matching.length) {
+    widenedBy = grantCovering(parsed.host, programmeSubdomainGrants(program))
+  }
+
+  if (!matching.length && !widenedBy) {
     return { inScope: false, matchedRule: null, undetermined: true, reason: `${parsed.host} is not covered by any eligible asset in "${program.name}". Default deny.` }
+  }
+
+  if (widenedBy) {
+    if (technique) {
+      const word = technique.toLowerCase().trim()
+      const hit = word ? program.exclusions.find(e => `${e.category} ${e.details}`.toLowerCase().includes(word)) : undefined
+      if (hit) return { inScope: false, matchedRule: `${widenedBy.host} and its subdomains`, undetermined: false, reason: `in scope, but the program excludes "${hit.category}": ${hit.details}` }
+    }
+    return {
+      inScope: true,
+      matchedRule: `${widenedBy.host} and its subdomains`,
+      undetermined: false,
+      reason: `${parsed.host} is a subdomain of ${widenedBy.host}, and the program's own words place it in scope: "${widenedBy.quote}"`,
+    }
   }
 
   // 3. Exclusions, before the allow.

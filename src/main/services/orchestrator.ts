@@ -54,13 +54,16 @@ import {
   parseScopeQuestion, parseLocalReview, looksLikeLocalReview, parseVenueCommand, parseMarketsCommand,
   parseBusinessPrepare, parseMonitorCommand, parseEvolutionDecision, parseDeveloperCommand,
   parseLocalRootCommand, parseStoreQuestion, parseBraveCommand,
-  parseCoPilotBountyCommand, parseBountyApproval,
+  parseCoPilotBountyCommand, parseBountyApproval, parseAuthenticatedHuntCommand, parseHuntWriteUpCommand,
 } from './chatRoutes'
 import { findWordPressCopies, rememberedRoot, rememberRoot } from './localTarget'
 import { XSS_REQUEST, decideXssRoute, excludesWordPress } from './lab/xssRoute'
-import { approveAndRun, candidatesFromProgram, declineAction, programScopeResolver, startCoPilotRun, type BountyAction } from './browser/bountyRun'
-import { braveCantinaSession } from './browser/braveSession'
+import { approveAndRun, accountFromPage, candidatesFromProgram, declineAction, originOf, programScopeResolver, startCoPilotRun, type BountyAction } from './browser/bountyRun'
+import { braveCantinaSession, detectCantinaSignedIn } from './browser/braveSession'
 import { activeProgram } from './security/store'
+import { authenticatedReconPlan, authorizationChecks, type HuntAction, type HuntDriver, type HuntOutcome } from './browser/authHunt'
+import { composeHunt, declineHuntAction, freshGhostId, runApprovedCheck } from './browser/authHuntRun'
+import { buildWriteUp, spokenSummary } from './browser/huntReport'
 
 // A scheduled task's run is sent as a chat message whose id starts with this.
 export const SCHEDULED_ID_PREFIX = 'sched-'
@@ -88,6 +91,10 @@ export class OrchestratorService {
   private workshopInstance: Workshop | null = null
   // The co-pilot bounty action waiting for the user's words, so "approve" names this exact one.
   private pendingBounty: BountyAction | null = null
+  // The authenticated-hunt checks waiting for the user's words, and what has run so far.
+  private pendingHunt: HuntAction[] = []
+  private huntOutcomes: HuntOutcome[] = []
+  private huntAccount: string | null = null
   // Notes on long documents the user pasted, so they fit the brain's context (see longText.ts).
   private notes = new NotesStore((() => { try { return path.join(app.getPath('userData'), 'document-notes.json') } catch { return undefined } })())
   // Learns lasting facts about the user from what they say, after each reply (never blocks it).
@@ -497,6 +504,21 @@ export class OrchestratorService {
       }
     }
 
+    // "write up my Cantina hunt" — build the report from the checks that actually ran.
+    const writeUp = userMessage.attachments?.length ? null : parseHuntWriteUpCommand(content)
+    if (writeUp && this.huntOutcomes.length) {
+      plannerDiagnostic('routing.decision', { task: content, route: 'hunt-writeup', agentTask: false })
+      return this.writeUpHunt(onToken)
+    }
+
+    // "hunt in my signed-in Cantina account" — the AUTHENTICATED hunt. Checked before the co-pilot
+    // run because the words overlap; this one is distinguished by naming his own account/session.
+    const authHunt = userMessage.attachments?.length ? null : parseAuthenticatedHuntCommand(content)
+    if (authHunt) {
+      plannerDiagnostic('routing.decision', { task: content, route: 'authenticated-hunt', agentTask: false })
+      return this.authenticatedHunt(onToken)
+    }
+
     // "do a bounty for me in my open Cantina tab" — the co-pilot run: attach to the tab he already
     // has, narrate each step in chat, and stop for approval. Checked before the general routes
     // because it names the browser tab he is using, which the generic XSS route does not.
@@ -506,12 +528,13 @@ export class OrchestratorService {
       return this.coPilotBounty(onToken)
     }
 
-    // His words about the composed action. Checked before the trading-intent route so a bounty
-    // approval cannot be read as a trade.
-    if (this.pendingBounty) {
-      const decision = parseBountyApproval(content, this.pendingBounty.id)
+    // His words about a composed action, co-pilot or authenticated hunt. Checked before the
+    // trading-intent route so a bounty approval cannot be read as a trade.
+    if (this.pendingBounty || this.pendingHunt.length) {
+      const pendingId = this.pendingBounty?.id ?? this.pendingHunt[0]?.id ?? null
+      const decision = parseBountyApproval(content, pendingId)
       if (decision) {
-        plannerDiagnostic('routing.decision', { task: content, route: 'copilot-bounty-decision', agentTask: false })
+        plannerDiagnostic('routing.decision', { task: content, route: 'bounty-decision', agentTask: false })
         return this.bountyDecision(decision, onToken)
       }
     }
@@ -1140,6 +1163,150 @@ export class OrchestratorService {
   }
 
   /**
+   * The authenticated hunt: work INSIDE his signed-in session, read-only, one approval per request.
+   *
+   * The order is the safety model and it is enforced by the code, not by care:
+   *
+   *   1. Attach to the Cantina tab he already has. No tab, no hunt — never one opened for this.
+   *   2. Read the account name off the page. If the page shows him signed OUT, stop: an
+   *      authorisation check without a session proves nothing and sending one would be noise.
+   *   3. Compose the plan — every step scope-checked, every write-shaped URL refused — and offer
+   *      each to the single-use gate. NOTHING IS SENT until he approves a specific id.
+   */
+  private async authenticatedHunt(onToken?: (token: string) => void): Promise<ChatMessage> {
+    const narrate = (line: string): void => this.post(`🛰️ ${line}`)
+    const session = braveCantinaSession()
+
+    narrate('Hunting inside your signed-in Cantina session. I will attach to the tab you already have open — not open a new one.')
+    const attached = await session.attachExistingTab()
+    if (!attached.ok || !attached.choice) {
+      narrate(`Stopped: ${attached.message}`)
+      return this.say(attached.message, onToken)
+    }
+    narrate(`Attached. ${attached.message}`)
+
+    const read = await session.readOpenTab()
+    if (!read.ok || !read.read) {
+      narrate(`I could not read that page: ${read.message}`)
+      return this.say(`I attached but could not read the page: ${read.message} Nothing was sent.`, onToken)
+    }
+    this.huntAccount = accountFromPage(read.read.text)
+    narrate(this.huntAccount
+      ? `The page shows your account as "${this.huntAccount}".`
+      : 'The page does not show an account handle, so I will treat every response as inconclusive unless it states an owner.')
+
+    const origin = originOf(read.read.url || attached.choice.tab.url)
+    if (!origin) {
+      narrate('That tab is not on an https host, so I will not send anything from it.')
+      return this.say('The tab I attached to is not on an https host, so nothing was sent.', onToken)
+    }
+
+    const signed = detectCantinaSignedIn(read.read)
+    if (signed.signedIn === false) {
+      narrate(`You are signed out right now (${signed.evidence}). An authorisation check without a session proves nothing, so I will not run one. Sign in yourself, then ask again.`)
+      return this.say('Your tab is signed out, so an authenticated check would prove nothing. I sent nothing. Sign in yourself and ask again.', onToken)
+    }
+
+    const scope = programScopeResolver(origin + '/')
+    narrate(scope.allowed
+      ? `Scope: ${origin} is IN SCOPE — ${scope.rule}.`
+      : `Scope: ${origin} is refused — ${scope.reason}`)
+    if (!scope.allowed) {
+      return this.say(`I cannot work ${origin} because the programme's own rule does not cover it: ${scope.reason} Nothing was sent.`, onToken)
+    }
+
+    // Build the plan: the read-only recon, then one authorisation pair (own object = control,
+    // ghost id = probe). The ghost id belongs to nobody, so no real person is named.
+    narrate('Building the read-only plan. Every entry is a GET on your own account; nothing writes.')
+    const plan = authenticatedReconPlan(origin)
+    const ghost = freshGhostId()
+    const authz = authorizationChecks({ origin, ownFinding: null, ghost })
+    const steps = [...plan, ...authz.flatMap(c => c.control ? [c.control, c.probe] : [c.probe])]
+
+    const composed = composeHunt(steps, { resolveScope: programScopeResolver, narrate })
+    this.pendingHunt = composed.pending
+    if (!composed.pending.length) {
+      narrate('Nothing could be composed in scope, so nothing will be sent.')
+    } else {
+      narrate(`Composed ${composed.pending.length} exact GET(s) and stopped. Each needs its own approval.`)
+    }
+    return this.say(composed.message, onToken)
+  }
+
+  /**
+   * Build the write-up from the checks that actually ran, and say where it went.
+   *
+   * It refuses when nothing ran: an empty report would read as "I checked and it was clean", which
+   * is a different claim from "I did not check".
+   */
+  private async writeUpHunt(onToken?: (token: string) => void): Promise<ChatMessage> {
+    if (!this.huntOutcomes.length) {
+      return this.say('No authenticated check has run yet, so there is nothing to write up. I will not produce an empty report — that would read as a clean result when nothing was checked.', onToken)
+    }
+    const dir = this.outputDir('goga-cantina-authenticated-hunt')
+    try {
+      await fs.promises.mkdir(dir, { recursive: true })
+      const program = activeProgram()
+      const scopeRule = program?.assets?.find(a => a.eligibleForSubmission)?.identifier ?? 'cantina.xyz'
+      const md = buildWriteUp({
+        programName: program?.name ?? 'Cantina Bug Bounty',
+        programUrl: program?.url ?? 'https://bounties.cantina.xyz/cantina/bug-bounty',
+        scopeRule,
+        account: this.huntAccount,
+        outcomes: this.huntOutcomes,
+        generatedAt: new Date().toISOString(),
+        environment: ['attached to the user\'s everyday Brave, existing Cantina tab', 'read-only GETs, one approval each'],
+      })
+      const file = path.join(dir, 'Cantina-Authenticated-Hunt.md')
+      await fs.promises.writeFile(file, md, 'utf8')
+      const spoken = spokenSummary(this.huntOutcomes, program?.name ?? 'Cantina Bug Bounty')
+      const reply = [
+        `Write-up saved to \`${file}\`.`,
+        '',
+        '**Say this out loud:**',
+        '',
+        `> ${spoken}`,
+        '',
+        'Nothing was submitted. Submitting is your action.',
+      ].join('\n')
+      this.log.info(`Authenticated hunt write-up written to ${file}`)
+      return this.say(reply, onToken)
+    } catch (err) {
+      return this.say(`I could not write the report: ${err instanceof Error ? err.message : String(err)}`, onToken)
+    }
+  }
+
+  /** Where a report for the user goes: their Documents folder, one folder per run. */
+  private outputDir(name: string): string {
+    const root = app.getPath('documents')
+    return path.join(root, 'OS3', name)
+  }
+
+  /** Build the driver the authenticated hunt sends through: GET-in-tab only. */
+  private huntDriver(): HuntDriver {
+    const session = braveCantinaSession()
+    return {
+      get: async url => {
+        const r = await session.fetchInTab(url)
+        return { status: r.status, contentType: r.contentType, body: r.body, bytes: r.bytes }
+      },
+      signedIn: async () => {
+        const read = await session.readOpenTab()
+        if (!read.ok || !read.read) return { signedIn: null, evidence: read.message }
+        const v = detectCantinaSignedIn(read.read)
+        return { signedIn: v.signedIn, evidence: v.evidence }
+      },
+    }
+  }
+
+  /** Post one chat message and return it. */
+  private say(content: string, onToken?: (token: string) => void): ChatMessage {
+    const reply: ChatMessage = { id: nanoid(), role: 'assistant', fromTools: true, timestamp: Date.now(), content }
+    this.brain.addMessage(reply); onToken?.(reply.content)
+    return reply
+  }
+
+  /**
    * His words about the composed action.
    *
    * Approval runs it — once, in that tab, at that one address. A denial drops it. Either way the
@@ -1148,6 +1315,42 @@ export class OrchestratorService {
   private async bountyDecision(decision: { id: string; approved: boolean }, onToken?: (token: string) => void): Promise<ChatMessage> {
     const narrate = (line: string): void => this.post(`🛰️ ${line}`)
     let content: string
+
+    // An authenticated-hunt check takes its own path: read-only, its own gate, and it records the
+    // evidence into the run so the write-up is built from what actually happened.
+    const isHunt = this.pendingHunt.some(h => h.id === decision.id)
+    if (isHunt) {
+      if (!decision.approved) {
+        const dropped = declineHuntAction(decision.id)
+        content = dropped.message
+        narrate(content)
+        this.pendingHunt = this.pendingHunt.filter(h => h.id !== decision.id)
+      } else {
+        const outcome = await runApprovedCheck(decision.id, {
+          driver: this.huntDriver(),
+          narrate,
+          resolveScope: programScopeResolver,
+          userAccount: this.huntAccount,
+        })
+        this.pendingHunt = this.pendingHunt.filter(h => h.id !== decision.id)
+        if (outcome) {
+          this.huntOutcomes.push(outcome)
+          content = `Ran it once. ${outcome.verdict.toUpperCase()}: ${outcome.note}`
+          if (this.pendingHunt.length) {
+            content += `\n\n${this.pendingHunt.length} check(s) still waiting: `
+              + this.pendingHunt.map(h => `${h.id} (${h.title})`).join(', ')
+          } else {
+            content += '\n\nThat was the last check. Say "write up my Cantina hunt" and I will build the report from what ran.'
+          }
+        } else {
+          content = 'That check did not run. Nothing was sent.'
+        }
+      }
+      const reply: ChatMessage = { id: nanoid(), role: 'assistant', fromTools: true, timestamp: Date.now(), content }
+      this.brain.addMessage(reply); onToken?.(reply.content)
+      return reply
+    }
+
     if (!decision.approved) {
       const dropped = declineAction(decision.id)
       content = dropped.message

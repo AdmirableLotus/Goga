@@ -57,6 +57,48 @@ export function parseBraveCommand(text: string): RouteCall | null {
  * This is the co-pilot run: attach to the tab he already has, narrate, and stop for approval. It
  * is separate from `parseBraveCommand` because it is a whole procedure rather than one button.
  */
+/**
+ * "hunt in my signed-in cantina account" / "check my cantina account for IDOR".
+ *
+ * This is the AUTHENTICATED hunt — a different procedure from the co-pilot reflection run above. It
+ * is checked BEFORE `parseCoPilotBountyCommand` because the words overlap ("do a bounty…"), and the
+ * thing that separates them is that this one says what it wants read: his own account, his session,
+ * the signed-in app. A message that only says "bounty" still goes to the co-pilot run.
+ */
+export function parseAuthenticatedHuntCommand(text: string): { intent: string } | null {
+  const t = String(text ?? '').trim()
+  if (!t || t.length > 400) return null
+  const lower = t.toLowerCase()
+  if (!/\bcantina\b/.test(lower)) return null
+  if (/\b(approve|deny|decline|drop it)\b/.test(lower)) return null
+
+  // It has to name a signed-in / own-account surface. This is what makes it the authenticated hunt.
+  const ownAccount = /\b(my|mine|signed[- ]?in|logged[- ]?in|authenticated|account|session|profile|workspace|dashboard|drafts?|submissions?)\b/.test(lower)
+  const huntWords = /\b(hunt|check|test|probe|look|audit|enumerate|recon|reconnaissance|idor|auth[sz]|authori[sz]ation|access control|xss|csrf)\b/.test(lower)
+  if (!ownAccount || !huntWords) return null
+  // Keep it about the browser session, not about a report or a write.
+  const aboutReport = /\b(write|draft|send|submit)\b[^.!?\n]{0,20}\b(report|finding|submission)\b/.test(lower)
+  if (aboutReport) return null
+  return { intent: 'Hunting inside your signed-in Cantina session, read-only' }
+}
+
+/**
+ * "write up my Cantina hunt" / "make the report from what ran".
+ *
+ * Distinct from an approval: it never sends anything. It builds the write-up from the checks that
+ * actually ran, and it refuses when none did rather than producing an empty document that looks
+ * like a clean result.
+ */
+export function parseHuntWriteUpCommand(text: string): { intent: string } | null {
+  const t = String(text ?? '').trim()
+  if (!t || t.length > 300) return null
+  const lower = t.toLowerCase()
+  if (/\b(approve|deny|decline)\b/.test(lower)) return null
+  const asks = /\b(write\s*up|writeup|report|summary)\b/.test(lower)
+  const about = /\bcantina\b|\bhunt\b/.test(lower)
+  return asks && about ? { intent: 'Writing up the authenticated hunt from what actually ran' } : null
+}
+
 export function parseCoPilotBountyCommand(text: string): { intent: string } | null {
   const t = String(text ?? '').trim()
   if (!t || t.length > 400) return null
@@ -84,7 +126,7 @@ export function parseCoPilotBountyCommand(text: string): { intent: string } | nu
 export function parseBountyApproval(text: string, pendingId?: string | null): { id: string; approved: boolean } | null {
   const t = String(text ?? '').trim()
   if (!t || t.length > 200) return null
-  const idMatch = /\b(bounty-[a-z0-9]{6,})\b/i.exec(t)
+  const idMatch = /\b((?:bounty|hunt)-[a-z0-9]{6,})\b/i.exec(t)
   const id = idMatch ? idMatch[1] : (pendingId ?? null)
   if (!id) return null
 

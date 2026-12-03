@@ -1,6 +1,7 @@
 import type { ProgramImport, ScopeDecision } from '../../../shared/security'
 import { assetCovers, decideScope, forbiddenTarget, parseTarget } from '../security/scope'
 import { activeProgram, activeProgramState, getProgram } from '../security/store'
+import { grantCovering, programmeSubdomainGrants } from '../security/subdomains'
 import { checkTarget } from './targets'
 
 /**
@@ -86,13 +87,14 @@ export function programScopeFor(
     return { allowed: false, via: 'program', host, port, rule: null, refusal: 'forbidden', decision: null, reason: forbidden }
   }
 
-  // Does this program say ANYTHING about the host — as an eligible asset or as a deny rule?
-  // If it says nothing, this function has no opinion and returns null further down. Reading
-  // both lists here is what makes "the program mentions it but denies it" different from
-  // "the program has never heard of it".
+  // Does this program say ANYTHING about the host — as an eligible asset, as a deny rule, or by a
+  // subdomain grant in its own prose? If it says nothing, this function has no opinion and returns
+  // null further down. Reading all three here is what makes "the program mentions it but denies it"
+  // different from "the program has never heard of it" — and what lets a phrase like "cantina.xyz
+  // and its subdomains are eligible" reach an asset the import stored without a wildcard.
   const mentions = program.assets.some(a => {
     try { return assetCovers(a.identifier, a.assetType, parsed, parsed.path, { deny: !a.eligibleForSubmission }).covers } catch { return false }
-  })
+  }) || grantCovering(host, programmeSubdomainGrants(program)) !== null
   if (!mentions) return null
 
   const decision = decideScope(program, rawUrl, technique ?? undefined)
