@@ -19,6 +19,24 @@ import { CONTEXT_LABEL, readSinks } from './wpXss'
 /** A request that asks for an XSS to be found or proven. */
 export const XSS_REQUEST = /\b(?:do|find|prove|get|hunt|run|work (?:on|an?)|attempt)\b[^.!?\n]{0,40}\b(?:xss|cross[- ]site scripting)\b|\b(?:xss|cross[- ]site scripting)\b[^.!?\n]{0,30}\b(?:bounty|bounties|finding|bug|for me)\b/i
 
+/**
+ * The user explicitly rules out the local WordPress proof path for this request — e.g.
+ * "Cantina only. NOT WordPress. NOT a local reproduction. Don't take the local WordPress path."
+ * Without this check, `XSS_REQUEST` + `decideXssRoute` forces `wp-local` regardless of what the
+ * user said; honest routing must not run a proof the user explicitly excluded. And there is no
+ * in-scope external hunting route here — nothing verified in scope, nothing sent, no promise.
+ */
+export const NOT_WORDPRESS =
+  /\b(?:not|no|don'?t|do not|never|skip|without|avoid|ignore|instead of)\b[^.!?\n]{0,45}\b(?:wordpress|wp|wp-local|local wordpress|local copy|local reproduction|local repro|local proof|local harness)\b/i
+
+/** "X only" where X excludes WordPress, or an explicit ask for a real in-scope target. */
+export const NOT_LOCAL_WORDPRESS_ONLY =
+  /\bcantina only\b|\bnot a local\b|\breal in-scope\b/i
+
+export function excludesWordPress(text: string): boolean {
+  return NOT_WORDPRESS.test(text) || NOT_LOCAL_WORDPRESS_ONLY.test(text) || /\bnot wordpress\b/i.test(text)
+}
+
 export type XssRouteId = 'wp-local' | 'no-tree' | 'no-sink-file'
 
 export interface XssRouteDecision {

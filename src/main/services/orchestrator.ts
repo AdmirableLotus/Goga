@@ -56,7 +56,7 @@ import {
   parseLocalRootCommand, parseStoreQuestion, parseBraveCommand,
 } from './chatRoutes'
 import { findWordPressCopies, rememberedRoot, rememberRoot } from './localTarget'
-import { XSS_REQUEST, decideXssRoute } from './lab/xssRoute'
+import { XSS_REQUEST, decideXssRoute, excludesWordPress } from './lab/xssRoute'
 
 // A scheduled task's run is sent as a chat message whose id starts with this.
 export const SCHEDULED_ID_PREFIX = 'sched-'
@@ -1099,6 +1099,22 @@ export class OrchestratorService {
     // reached lab.scan three times against a target id that was never declared. This route is
     // checked first, because it is the only one that can produce evidence.
     if (XSS_REQUEST.test(content) && !parseScopeQuestion(content)) {
+      // Honest routing: honour an explicit not-WordPress / in-scope exclusion; don't force the
+      // local WordPress proof path. There is no in-scope external hunting route here; nothing
+      // verified in scope is not the same as a finding; can't conjure a verified in-scope bug;
+      // can't promise payout. Nothing is sent. Say so plainly.
+      if (excludesWordPress(content)) {
+        return {
+          calls: [],
+          intent:
+            'You ruled out the local WordPress proof path, so I did not run it. The local WordPress route can prove a '
+            + 'value reaching the DOM on a local copy; it cannot show a verified in-scope finding on cantina.xyz / '
+            + 'cantina.security. Goga can attach to Brave, read the program scope, and prepare an approval-gated in-scope '
+            + 'attempt, but can\'t conjure a verified in-scope bug or promise payout. Nothing verified in scope, and nothing '
+            + 'was sent. Tell me exactly which in-scope target/page to test, or accept the local WordPress proof as a '
+            + 'separate step.',
+        }
+      }
       const roots = [rememberedRoot(), ...findWordPressCopies()].filter((r): r is string => !!r)
       const decision = decideXssRoute(Array.from(new Set(roots)))
       if (decision.route === 'wp-local' && decision.root && decision.file) {
