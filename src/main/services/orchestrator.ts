@@ -23,6 +23,7 @@ import { getMainWindow } from '../index'
 
 import { chatHonestyNote, enforceHonestReply, parseRoute, routeQuestion } from './replyHonesty'
 import { looksLikeAgentTask, isImperativeRequest, isConversationalQuestion, APPROVE_REPLY, DENY_REPLY, isVagueOpenWebsite, CONFIRM_TRIGGERS, isReadOnlyObservationRequest, isConfirmation, isActionProposal, startsWithAgreement, planNeedsComputer, SLEEP_REQUEST, isCompoundQuestion } from './agentRouting'
+import { isPlanWithoutAction, namesATarget } from './agentStepGuards'
 import { LONG_TEXT_CHARS, NotesStore, asNotes, fitHistory, takeNotes, rewriteRequest, rewriteInParts } from './longText'
 import { app } from 'electron'
 import path from 'path'
@@ -55,12 +56,13 @@ import {
   parseBusinessPrepare, parseMonitorCommand, parseEvolutionDecision, parseDeveloperCommand,
   parseLocalRootCommand, parseStoreQuestion, parseBraveCommand,
   parseCoPilotBountyCommand, parseBountyApproval, parseAuthenticatedHuntCommand, parseHuntWriteUpCommand, parseHackerOneHuntCommand,
+  parseGrantCommand,
 } from './chatRoutes'
 import { findWordPressCopies, rememberedRoot, rememberRoot } from './localTarget'
 import { XSS_REQUEST, decideXssRoute, excludesWordPress } from './lab/xssRoute'
 import { approveAndRun, accountFromPage, candidatesFromProgram, declineAction, originOf, programScopeResolver, startCoPilotRun, type BountyAction } from './browser/bountyRun'
 import { braveCantinaSession, detectCantinaSignedIn } from './browser/braveSession'
-import { activeProgram, listPrograms } from './security/store'
+import { activeProgram, listPrograms, pendingGrants } from './security/store'
 import { authenticatedReconPlan, authorizationChecks, type HuntAction, type HuntDriver, type HuntOutcome } from './browser/authHunt'
 import { composeHunt, declineHuntAction, freshGhostId, runApprovedCheck } from './browser/authHuntRun'
 import { buildWriteUp, spokenSummary } from './browser/huntReport'
@@ -655,16 +657,16 @@ export class OrchestratorService {
     if (agentTask) {
       let task: string
       if (CONFIRM_TRIGGERS.test(content.trim()) || isConfirmation(content)) {
-        // "Proceed" is only valid when there is an identifiable pending user task:
-        // the last non-confirm user message must itself be agent-routable, AND
-        // the agent must not already be running, done, or stopped from a prior run.
-        // Completed/cancelled tasks cannot be restarted through "proceed".
+        // "ok" / "proceed" only means anything if there is an earlier request it refers to.
+        // The previous behaviour asked "What would you like me to proceed with? Please describe
+        // the task." and threw that request away — the user had to re-type a URL they had
+        // already sent. So the pending request is looked up and re-used, and a bare address
+        // ("https://cantina.xyz") counts as a request because it names where to act.
         const agentStatus = this.agent.getState().status
         const pendingUserMsg = [...history].reverse()
           .find(m => m.role === 'user' && !CONFIRM_TRIGGERS.test(m.content.trim()))
-        const hasPendingTask = pendingUserMsg &&
-          looksLikeAgentTask(pendingUserMsg.content) &&
-          agentStatus === 'idle'
+        const hasPendingTask = !!pendingUserMsg && agentStatus === 'idle' &&
+          (looksLikeAgentTask(pendingUserMsg.content) || namesATarget(pendingUserMsg.content))
         if (!hasPendingTask) {
           const clarify: ChatMessage = {
             id: nanoid(), role: 'assistant',
@@ -675,6 +677,7 @@ export class OrchestratorService {
           return clarify
         }
         task = pendingUserMsg!.content
+        plannerDiagnostic('routing.decision', { task, route: 'resume-pending-request', agentTask: true })
       } else {
         task = content
       }
@@ -688,7 +691,10 @@ export class OrchestratorService {
     if (useOllama) {
       const ollamaAvailable = await this.ollama.isAvailable()
       if (ollamaAvailable) {
-        const reply = this.grounded(await this.thinkWithOllama(content, onToken, signal), content)
+        const thinking = await this.thinkWithOllama(content, onToken, signal)
+        const acted = this.actOnDescription(content, thinking.content, onTaskComplete)
+        if (acted) return acted
+        const reply = this.grounded(thinking, content)
         this.brain.addMessage(reply)
         void this.factLearner.learnFrom(content.slice(0, 2000))
         return reply
@@ -698,7 +704,10 @@ export class OrchestratorService {
 
     // ── PRIMARY: node-llama-cpp local model ───────────────────────────────────
     if (this.llama.isReady()) {
-      const reply = this.grounded(await this.thinkWithLocalLlama(content, onToken, signal), content)
+      const thinking = await this.thinkWithLocalLlama(content, onToken, signal)
+      const acted = this.actOnDescription(content, thinking.content, onTaskComplete)
+      if (acted) return acted
+      const reply = this.grounded(thinking, content)
       this.brain.addMessage(reply)
       void this.factLearner.learnFrom(content.slice(0, 2000))
       return reply
@@ -710,7 +719,10 @@ export class OrchestratorService {
       this.log.info(`LocalLlama still loading — waiting up to ${BRAIN_LOAD_WAIT_MS / 1000}s…`)
       const ready = await this.llama.waitWhileLoading(BRAIN_LOAD_WAIT_MS, signal)
       if (ready) {
-        const reply = this.grounded(await this.thinkWithLocalLlama(content, onToken, signal), content)
+        const thinking = await this.thinkWithLocalLlama(content, onToken, signal)
+        const acted = this.actOnDescription(content, thinking.content, onTaskComplete)
+        if (acted) return acted
+        const reply = this.grounded(thinking, content)
         this.brain.addMessage(reply)
         void this.factLearner.learnFrom(content.slice(0, 2000))
         return reply
@@ -723,7 +735,10 @@ export class OrchestratorService {
 
     if (ollamaAvailable) {
       this.log.warn('LocalLlama unavailable — falling back to Ollama')
-      const reply = this.grounded(await this.thinkWithOllama(content, onToken, signal), content)
+      const thinking = await this.thinkWithOllama(content, onToken, signal)
+      const acted = this.actOnDescription(content, thinking.content, onTaskComplete)
+      if (acted) return acted
+      const reply = this.grounded(thinking, content)
       this.brain.addMessage(reply)
       void this.factLearner.learnFrom(content.slice(0, 2000))
       return reply
@@ -1650,6 +1665,24 @@ export class OrchestratorService {
    * only by pressing a button on a page.
    */
   private directRoute(content: string): { calls: { tool: string; params: Record<string, unknown> }[]; intent: string } | null {
+    // "work grant: 9dbac0d6d1ba3460" — the user is handing over an approval that already exists.
+    // It was read as a research request once and produced four web searches. A grant is a
+    // single-use approval for one exact target and method, so the work is to spend it there.
+    const grant = parseGrantCommand(content, pendingGrants())
+    if (grant) {
+      if (!grant.live) return { calls: [], intent: grant.intent }
+      if (grant.live.method.toUpperCase() !== 'GET') {
+        return {
+          calls: [],
+          intent: `Your approval ${grant.grantId} is for a ${grant.live.method} to ${grant.live.target}, and the only request I can send is a GET. Nothing was sent. Approve a GET for that target and I will use it once.`,
+        }
+      }
+      return {
+        calls: [{ tool: 'security.probe', params: { target: grant.live.target, grantId: grant.grantId } }],
+        intent: grant.intent,
+      }
+    }
+
     // "what is in your security store" — read the store, never answer from the model. A live
     // chat answer invented two program names for this question; the store has five, with real
     // asset counts, and 98 audit entries.
@@ -1834,6 +1867,31 @@ export class OrchestratorService {
     const route = parseRoute(said)
     plannerDiagnostic('routing.brain', { task: content, route })
     return route === 'act' && !signal?.aborted
+  }
+
+  /**
+   * A chat reply that is a plan instead of an action.
+   *
+   * Two live turns did exactly this: "https://cantina.xyz" and "…/bug-bounty read scope and do
+   * bounty" were answered with a numbered plan and no tool call, then caught by the honesty
+   * check as "only text, nothing ran". The catch was right and the work still did not happen.
+   * When the reply is a plan and the request names where to act, the request goes to the agent
+   * loop unchanged — with the act instruction the agent loop adds — rather than being answered
+   * with the plan.
+   *
+   * Returns the acknowledgement message when it took over, or null to let the chat answer stand.
+   */
+  private actOnDescription(
+    content: string,
+    reply: string,
+    onTaskComplete?: (result: { status: 'success' | 'cancelled' | 'error'; reply: string; state: AgentState; error?: string }) => void,
+  ): ChatMessage | null {
+    if (this.agent.getState().status === 'running' || this.agent.getState().status === 'waiting-approval') return null
+    if (!namesATarget(content)) return null
+    if (!isPlanWithoutAction(reply)) return null
+    this.log.warn('Chat reply was a plan with no action — handing the original request to the agent loop instead')
+    plannerDiagnostic('routing.decision', { task: content, route: 'described-not-acted', agentTask: true })
+    return this.startAgentTask(content, onTaskComplete)
   }
 
   private async buildSystemPrompt(userInput: string): Promise<string> {

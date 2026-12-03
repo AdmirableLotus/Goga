@@ -178,6 +178,46 @@ export function parseBountyApproval(text: string, pendingId?: string | null): { 
   return null
 }
 
+/**
+ * "work grant: 9dbac0d6d1ba3460" / "use grant 9dbac0d6d1ba3460".
+ *
+ * A grant id is a real thing in this codebase: `issueGrant` in `security/store.ts` mints a
+ * single-use, five-minute approval for ONE exact target and method, and `consumeGrant` is
+ * the only way it may be spent. So a message that names one is not a research request — it
+ * is the user handing Goga an approval that already exists, and the work is to find which
+ * target it was issued for and use it there, once.
+ *
+ * `pendingGrants` is the list of approvals that are still live, so the target comes from the
+ * grant itself rather than from anything the sentence says. A grant id that is not live is
+ * answered as such: expired, already spent, or never issued here.
+ */
+export function parseGrantCommand(text: string, live: { id: string; target: string; method: string }[] = []): {
+  grantId: string
+  /** The target and method the live grant was issued for, when it is one of them. */
+  live: { target: string; method: string } | null
+  intent: string
+} | null {
+  const t = String(text ?? '').trim()
+  if (!t || t.length > 300) return null
+  const m = t.match(/\bgrant\s*[:#]?\s*([a-z0-9][a-z0-9_-]{5,})/i) || t.match(/\b((?:grant)-[a-z0-9]{6,})\b/i)
+  if (!m) return null
+  const grantId = m[1]
+  // A question about grants is a question, not an instruction to spend one.
+  if (/^\s*(what|which|how|why|where)\b/i.test(t) && /\?\s*$/.test(t)) return null
+  const found = live.find(g => g.id === grantId)
+  if (!found) {
+    return {
+      grantId, live: null,
+      intent: `The approval id ${grantId} is not one I am holding: it was never issued here, has expired (an approval lasts five minutes), or has already been used. Nothing was sent. `
+        + 'Approve a fresh request and I will use that approval once, on the exact target it names.',
+    }
+  }
+  return {
+    grantId, live: { target: found.target, method: found.method },
+    intent: `Using your approval ${grantId} for one ${found.method} to ${found.target} — that exact request, once.`,
+  }
+}
+
 export function parseStoreQuestion(text: string): RouteCall | null {
   const t = String(text ?? '').trim()
   if (!t || t.length > 300) return null
