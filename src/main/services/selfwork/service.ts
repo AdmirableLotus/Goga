@@ -67,12 +67,24 @@ export function fingerprintOf(item: GateItem): string {
   return [item.path, item.operation, item.before, item.after].join('\u0000')
 }
 
+/** The three checks a change must pass before it may be applied, in the order they run. */
+const REQUIRED_CHECKS = ['npm run build', 'npx tsc --noEmit', 'npx vitest run']
+
 export class SelfWorkService {
   private static instance: SelfWorkService | null = null
   private gate = new SingleUseGate<GateItem>(fingerprintOf, () => this.now(), 15 * 60_000)
   private appliedProposals: SelfWorkProposal[] = []
   private auditTrail: SelfWorkAuditEntry[] = []
   private lastCheckReport: SelfWorkCheckReport | null = null
+  /**
+   * Proposal ids whose diff was actually put in front of the user in chat.
+   *
+   * This is the difference between "the user said yes" and "the user saw what they said yes
+   * to". A proposal is recorded here only when the chat path printed its diff as a message;
+   * nothing else sets it. `apply` refuses a proposal that is missing from here, so a bare
+   * "yes" — or a model deciding on its own — cannot write a change nobody was shown.
+   */
+  private shownInChat = new Set<string>()
   /** The repair round: opened by a failing check, closed by a passing one or an explicit reset. */
   private repair = { active: false, attempts: 0 }
   private seq = 0
@@ -298,6 +310,93 @@ export class SelfWorkService {
     if (peeked) this.markState(peeked.item.id, 'approved')
     this.record('approve', peeked?.item.path ?? id, 'approved by the user', '')
     return { ok: true, message: result.message, proposal: peeked ? viewOf(peeked.item, true) : null }
+  }
+
+  /**
+   * Record that this proposal's diff was printed in chat, so the user was shown it.
+   *
+   * Only the chat path calls this, and only when the diff really went into a message. It is
+   * not a substitute for the approval: both are required, and they are separate on purpose —
+   * the approval says the user decided, this says the user saw what they decided about.
+   */
+  markShownInChat(id: string): void {
+    const item = this.gate.peek(String(id ?? ''))
+    if (!item) return
+    this.shownInChat.add(item.item.id)
+    this.record('propose', item.item.path, 'diff shown in chat', `id ${item.item.id}`)
+  }
+
+  /** True when this proposal's diff was put in front of the user in chat. */
+  wasShownInChat(id: string): boolean {
+    return this.shownInChat.has(String(id ?? ''))
+  }
+
+  /**
+   * Apply an approved change from chat or the page bridge.
+   *
+   * Three things have to be true, and none of them stands for another:
+   *   1. the diff was actually shown to the user (a one-word "yes" to an unseen diff is not
+   *      informed consent);
+   *   2. the project's own checks are green — typed, built and tested;
+   *   3. the user approved THIS exact proposal, and it has not been spent.
+   *
+   * (1) and (2) are checked here, before the gate is touched, so a refusal spends no approval
+   * and writes nothing. (3) is the gate's own single-use claim inside `apply`.
+   *
+   * `apply` itself keeps its repair-round behaviour: it is the internal path that a bounded
+   * repair round uses. This is the door the model and the page go through.
+   */
+  applyGated(id: string): { ok: boolean; message: string; proposal: SelfWorkProposalView | null } {
+    const peeked = this.gate.peek(String(id ?? ''))
+    // (1) Shown first. The reason is named, not a generic error.
+    if (!this.wasShownInChat(id)) {
+      const message = `Refused: this change${peeked ? ` to ${peeked.item.path}` : ''} has not been shown to you, so I will not apply it. `
+        + 'An approval only counts for a diff you have actually read. Show the patch first, then approve that exact proposal.'
+      this.record('refuse', peeked?.item.path ?? String(id ?? ''), 'refused — the diff was never shown in chat', '')
+      return { ok: false, message, proposal: null }
+    }
+    // (2) Green checks.
+    const green = this.applyPreconditions()
+    if (!green.ok) {
+      this.record('refuse', peeked?.item.path ?? String(id ?? ''), 'refused — the checks are not green', green.message)
+      return { ok: false, message: green.message, proposal: null }
+    }
+    return this.apply(id)
+  }
+
+  /**
+   * Whether the last check run was green across all three commands.
+   *
+   * A subset run is not enough: "the tests passed" says nothing about the typecheck, so the
+   * report has to contain every required command and every one of them has to have exited 0.
+   */
+  applyPreconditions(): { ok: boolean; message: string } {
+    const report = this.lastCheckReport
+    if (!report) {
+      return {
+        ok: false,
+        message: 'Refused: no check has been run since this change was proposed, so I do not know whether it works. '
+          + 'Run the checks — the build, the typecheck and the full test suite — and apply only when all three pass.',
+      }
+    }
+    if (!report.ok) {
+      const failed = report.checks.find(c => !c.ok)
+      return {
+        ok: false,
+        message: `Refused: the checks are red${failed ? ` — \`${failed.name}\` exited ${failed.exitCode}` : ''}, so this change is not applied to my own source. `
+          + 'Nothing was written. Fix what the check reported, run the checks again, and propose it once they pass.',
+      }
+    }
+    const ran = report.checks.map(c => c.name)
+    const missing = REQUIRED_CHECKS.filter(name => !ran.includes(name))
+    if (missing.length) {
+      return {
+        ok: false,
+        message: `Refused: only ${ran.map(n => `\`${n}\``).join(', ')} has run, and applying needs all three green `
+          + `(${missing.map(n => `\`${n}\``).join(', ')} ${missing.length === 1 ? 'has' : 'have'} not run). Nothing was written.`,
+      }
+    }
+    return { ok: true, message: 'All three checks passed.' }
   }
 
   /**

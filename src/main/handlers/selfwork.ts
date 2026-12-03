@@ -31,7 +31,7 @@ export function registerSelfWorkHandlers(ipcMain: IpcMain) {
     work().proposeDelete({ path: String(input.path), summary: String(input.summary ?? '') }))
 
   ipcMain.handle('selfwork:decide', async (_e, id: string, approved: boolean) => work().decide(String(id), !!approved))
-  ipcMain.handle('selfwork:apply', async (_e, id: string) => work().apply(String(id)))
+  ipcMain.handle('selfwork:apply', async (_e, id: string) => work().applyGated(String(id)))
   ipcMain.handle('selfwork:revert', async (_e, id: string) => work().revert(String(id)))
 
   ipcMain.handle('selfwork:check', async (_e, only?: ('build' | 'typecheck' | 'tests')[]) =>

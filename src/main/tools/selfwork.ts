@@ -1,16 +1,35 @@
 import { ToolRegistry } from './registry'
 import { SelfWorkService } from '../services/selfwork/service'
-import { summariseDiff } from '../services/selfwork/diff'
 
 /**
  * The code-work tools, so a chat request can reach Goga's own source the same way the page
  * can. Reading and searching are read-only. Proposing is read-only too — it writes nothing
  * and only offers a diff. Applying is the one that changes the source, and it is on the
  * always-approve list *and* behind the single-use gate, so it takes both.
+ *
+ * Proposing here also records that the diff went into a chat message, because that result IS
+ * the chat message: the loop puts `data` in front of the user. Applying then requires that
+ * record — so a proposal nobody was shown cannot be applied, whatever is said to it.
  */
 
 const reg = ToolRegistry.getInstance()
 const work = () => SelfWorkService.getInstance()
+
+/**
+ * A proposal's diff, as the reply the user reads.
+ *
+ * It is a message, not a log line: the file, what changes and why, then the diff itself with
+ * the proposal id, so the "yes" that follows has something specific to bind to.
+ */
+function proposalMessage(proposal: { id: string; path: string; summary: string; diff: string; operation: string }): string {
+  return [
+    `Proposed change to ${proposal.path} (${proposal.operation}) — nothing has been written.`,
+    proposal.summary ? `\nWhat changes: ${proposal.summary}` : '',
+    `\nProposal id: ${proposal.id}`,
+    '\n```diff\n' + proposal.diff.trimEnd() + '\n```',
+    `\nRead it, then say "approve ${proposal.id}" to allow this exact change once. I will only apply it after the build, the typecheck and the full test suite are green.`,
+  ].filter(Boolean).join('\n')
+}
 
 reg.register({
   name: 'selfwork.list',
@@ -81,12 +100,9 @@ reg.register({
     path: String(p.path ?? ''), summary: String(p.summary ?? ''),
     find: String(p.find ?? ''), replace: String(p.replace ?? ''),
   })
-  const { added, removed } = summariseDiff(proposal.diff)
-  return {
-    success: true,
-    data: `Proposed for ${proposal.path} (+${added} −${removed}). Nothing has been written yet.`
-      + `\nId: ${proposal.id}\n\n${proposal.diff}`,
-  }
+  // This result is what the chat shows, so the diff has now been shown to the user.
+  work().markShownInChat(proposal.id)
+  return { success: true, data: proposalMessage(proposal) }
 })
 
 reg.register({
@@ -106,17 +122,13 @@ reg.register({
   const proposal = work().propose({
     path: String(p.path ?? ''), summary: String(p.summary ?? ''), after: String(p.after ?? ''),
   })
-  const { added, removed } = summariseDiff(proposal.diff)
-  return {
-    success: true,
-    data: `Proposed for ${proposal.path} (+${added} −${removed}). Nothing has been written yet.`
-      + `\nId: ${proposal.id}\n\n${proposal.diff}`,
-  }
+  work().markShownInChat(proposal.id)
+  return { success: true, data: proposalMessage(proposal) }
 })
 
 reg.register({
   name: 'selfwork.apply',
-  description: 'Apply ONE change that the user has approved, by its proposal id. Refused unless that exact proposal was approved and has not been used. Does not run the checks — call selfwork.check afterwards.',
+  description: 'Apply ONE change to Goga\'s own source, by its proposal id. It refuses unless the diff was shown to you in chat, the checks (build, typecheck and the full test suite) are all green, and that exact proposal was approved and has not been used. Does not run the checks — call selfwork.check first.',
   parameters: {
     type: 'object',
     properties: { id: { type: 'string', description: 'The proposal id from selfwork.proposePatch or selfwork.proposeWrite.' } },
@@ -124,7 +136,7 @@ reg.register({
   },
   riskLevel: 'critical', reversible: true, category: 'selfwork',
 }, async p => {
-  const r = work().apply(String(p.id ?? ''))
+  const r = work().applyGated(String(p.id ?? ''))
   return { success: r.ok, data: r.message, error: r.ok ? undefined : r.message }
 })
 
