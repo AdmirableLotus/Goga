@@ -40,6 +40,8 @@ export interface RecordOutcome {
   skipped: number
   /** Set when the note store refused the write (kill switch off or the hourly cap reached). */
   noteBlocked: string | null
+  /** Set when the journal itself could not be read, so nothing was recorded. */
+  journalProblem?: string | null
 }
 
 /** Journal + note one platform post, if it makes a directional call. */
@@ -55,10 +57,17 @@ export function recordPost(
 }
 
 /** Read the feed once and record everything directional. Never throws. */
-export async function readAndRecord(deps: AiTraderDeps, limit = 20): Promise<RecordOutcome> {
+export async function readAndRecord(deps: AiTraderDeps, limit = 20): Promise<RecordOutcome & { journalProblem: string | null }> {
   const notes = deps.notes?.() ?? null
-  const read = await readFeed({ http: deps.http, now: deps.now }, limit)
+  // If the journal cannot be read, nothing is recorded: writing would replace it with a partial
+  // file and destroy every earlier record. The failure is reported instead.
   const store = new SignalJournalStore(deps.journalFile)
+  const probe = store.readResult()
+  if (!probe.ok) {
+    const read = await readFeed({ http: deps.http, now: deps.now }, limit)
+    return { read, recorded: [], skipped: read.posts.length, noteBlocked: null, journalProblem: probe.problem }
+  }
+  const read = await readFeed({ http: deps.http, now: deps.now }, limit)
   const recorded: JournalSignal[] = []
   let skipped = 0
   let noteBlocked: string | null = null
@@ -68,12 +77,16 @@ export async function readAndRecord(deps: AiTraderDeps, limit = 20): Promise<Rec
     else skipped++
     if (r.noteBlocked) noteBlocked = r.noteBlocked
   }
-  return { read, recorded, skipped, noteBlocked }
+  return { read, recorded, skipped, noteBlocked, journalProblem: null }
 }
 
 /** The journal, newest first, as plain text. Says "not enough records to tell" when it must. */
 export function journalReport(deps: AiTraderDeps, limit = 12): string {
   const store = new SignalJournalStore(deps.journalFile)
+  const probe = store.readResult()
+  if (!probe.ok) {
+    return `The AI-Trader journal could not be read: ${probe.problem}. It has not been changed, and nothing new will be written until it is looked at.`
+  }
   const all = journalSignals(store)
   const sum = summarise(all)
   if (!all.length) return 'The AI-Trader journal is empty. Say "read the ai-trader feed" and I will read the public signals and start a record.'

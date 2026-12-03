@@ -2,7 +2,7 @@ import { ToolRegistry } from './registry'
 import { webLearn } from '../services/webLearning'
 import { aiTrader, journalReport, readAndRecord } from '../services/aitrader/service'
 import { SignalJournalStore, journalSignals, outcomeFromPrices } from '../services/aitrader/platform'
-import { summarise, describeEntry } from '../services/aitrader/signalLedger'
+import { summarise, describeEntry, pastHorizon } from '../services/aitrader/signalLedger'
 import { marketData } from '../services/trading/desk'
 
 const reg = ToolRegistry.getInstance()
@@ -35,6 +35,12 @@ reg.register({
     const deps = aiTrader()
     if (!deps) return { success: false, error: 'the AI-Trader reader is not running' }
     const out = await readAndRecord({ ...deps, notes: () => webLearn() }, Number(p.limit) || 20)
+    if (out.journalProblem) {
+      return {
+        success: false,
+        error: `I read the feed, but the AI-Trader journal could not be read (${out.journalProblem}), so nothing was recorded. The journal has not been changed.`,
+      }
+    }
     if (out.read.problem) {
       return {
         success: false,
@@ -64,6 +70,14 @@ reg.register({
 }, async p => {
   const deps = aiTrader()
   if (!deps) return { success: false, error: 'the AI-Trader journal is not running' }
+  // A journal that cannot be read is reported by name, never shown as empty.
+  const probe = new SignalJournalStore(deps.journalFile).readResult()
+  if (!probe.ok) {
+    return {
+      success: false,
+      error: `I could not read the AI-Trader journal: ${probe.problem}. It has not been changed. If it was cut short by a crash, it needs looking at before anything new is written to it.`,
+    }
+  }
   const text = journalReport(deps, Number(p.limit) || 12)
   const sum = summarise(journalSignals(new SignalJournalStore(deps.journalFile)))
   const tally = sum.agents.length
@@ -85,37 +99,52 @@ reg.register({
     const deps = aiTrader()
     if (!deps) return { success: false, error: 'the AI-Trader journal is not running' }
     const store = new SignalJournalStore(deps.journalFile)
-    const pending = store.pending().slice(0, Math.max(1, Math.min(Number(p.limit) || 5, 20)))
-    if (!pending.length) return { success: true, data: 'No platform signals are waiting on a later price right now.' }
+
+    // Records past the measurement horizon are settled first, so they stop being retried.
+    let settled = 0
+    try { settled = store.settleExpired().length } catch (err) {
+      return { success: false, error: `the AI-Trader journal could not be read, so nothing was settled or measured (${err instanceof Error ? err.message : String(err)})` }
+    }
+
+    let pending: ReturnType<typeof store.pending>
+    try { pending = store.pending().slice(0, Math.max(1, Math.min(Number(p.limit) || 5, 20))) } catch (err) {
+      return { success: false, error: `the AI-Trader journal could not be read (${err instanceof Error ? err.message : String(err)}). Nothing was changed.` }
+    }
+    if (!pending.length) {
+      return {
+        success: true,
+        data: (`No platform signals are waiting on a later price right now.`
+          + (settled ? ` ${settled} call(s) passed the measurement horizon and are now settled as unmeasurable.` : '')),
+      }
+    }
     const lines: string[] = []
     for (const sig of pending) {
-      // The price at the call is whatever the platform itself stated; when it stated none there is
-      // nothing to measure from, and that is recorded honestly rather than guessed at.
+      // The price at the call is whatever the platform itself stated. When it stated none there is
+      // nothing to measure from, and that is permanent — recorded honestly, never guessed at.
       let priceAtCheck: number | null = null
       let priceNote = ''
+      let unavailable: 'pending' | 'permanent' = 'pending'
       try {
         const q = await marketData().quote(sig.symbol)
         priceAtCheck = q.price
         priceNote = `${q.symbol} is ${q.price} now (${q.source})`
       } catch (err) {
-        priceNote = `no price could be read for ${sig.symbol} (${err instanceof Error ? err.message : String(err)})`
+        // A fetch failure, a rate limit or a closed market is TEMPORARY: the record stays pending
+        // and is measured on a later run. It is never recorded as a zero, a win, or a loss.
+        unavailable = 'pending'
+        priceNote = `no price could be read for ${sig.symbol} right now (${err instanceof Error ? err.message : String(err)}); this is recorded as retryable, not as a result`
       }
       const priceAtSignal = sig.entryPrice
       const outcome = priceAtSignal === null || priceAtCheck === null
-        ? {
-            kind: 'unmeasurable' as const, checkedAt: new Date().toISOString(), priceAtSignal, priceAtCheck,
-            changePct: null, heldUp: null,
-            why: priceAtSignal === null
-              ? `the platform's post stated no entry price, so the move since cannot be measured; ${priceNote}`
-              : `no later price was read; ${priceNote}`,
-          }
+        ? outcomeFromPrices(sig, priceAtSignal, priceAtCheck, new Date().toISOString(), unavailable)
         : outcomeFromPrices(sig, priceAtSignal, priceAtCheck)
-      // Recorded as a REVISION beside the original, never written over it. Re-running with the
-      // same price at the same moment leaves one revision; a later run adds a second, and both
-      // stay on record.
+      // Recorded as a REVISION beside the original, never written over it. A retryable failure is
+      // recorded too, so the record says what happened and that it will be tried again.
       store.recordOutcome(sig.id, outcome)
-      lines.push(`${sig.agentName} ${sig.side} ${sig.symbol}: ${priceNote}. ${outcome.why}`)
+      const tag = outcome.kind === 'measured' ? '' : ` [${outcome.reason}]`
+      lines.push(`${sig.agentName} ${sig.side} ${sig.symbol}: ${priceNote}. ${outcome.why}${tag}`)
     }
+    if (settled) lines.push(`\n${settled} call(s) passed the measurement horizon and are now settled as unmeasurable; they will not be retried.`)
     lines.push('', 'Measurement only. None of this can cause an order, and a call that was right is not evidence of a method. The original records are unchanged; each measurement is kept as a revision beside them.')
     return { success: true, data: lines.join('\n') }
   } catch (err) { return failure(err) }

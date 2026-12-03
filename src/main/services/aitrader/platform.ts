@@ -2,7 +2,7 @@ import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'
 import { hostOf, type VerifiedNote } from '../webLearning'
-import { judgeOutcome, type JournalSignal, type JournalOutcome, type SignalSide } from './signalLedger'
+import { judgeOutcome, pastHorizon, MEASUREMENT_HORIZON_MS, type JournalSignal, type JournalOutcome, type SignalSide } from './signalLedger'
 import { platformSignalRef } from './provenance'
 import { writeAtomic } from '../risk/state'
 
@@ -212,24 +212,110 @@ const IMMUTABLE_FIELDS: (keyof JournalSignal)[] = [
 const revisionId = (parts: unknown[]): string =>
   crypto.createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 24)
 
+/**
+ * A journal file that could not be read. Carries the cause so a tool can report it instead of
+ * quietly writing over the file.
+ */
+export class JournalReadError extends Error {
+  constructor(readonly problem: string, readonly code: 'corrupt' | 'unreadable') {
+    super(problem)
+    this.name = 'JournalReadError'
+  }
+}
+
+/** True when a recorded outcome is final: nothing later will change it. */
+export function isSettledOutcome(o: JournalOutcome | null): boolean {
+  if (!o) return false
+  if (o.kind === 'measured') return true
+  // An unmeasurable outcome is settled unless it is a PENDING one — a fetch that failed, a closed
+  // market — which is retried on a later run.
+  return o.reason !== 'pending'
+}
+
+/** Signals kept in the active file; the oldest move to an archive, never out of existence. */
+export const JOURNAL_SIGNAL_CAP = 2000
+/** Revisions kept in the active file before the oldest move to the same archive. */
+export const JOURNAL_REVISION_CAP = 20_000
+
 export class SignalJournalStore {
   constructor(private file: string) {}
 
+  /**
+   * Read the journal. A file that cannot be read or parsed is a REPORTED failure, never an empty
+   * journal: the previous version returned `{ signals: [], revisions: [] }` on any throw, and the
+   * next `put` then wrote that emptiness back over the file, destroying every earlier record.
+   *
+   * `missing` (no file yet) is the only case that is legitimately empty.
+   */
   private read(): StoreShape {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8')) as StoreShape
-      return {
-        signals: Array.isArray(parsed.signals) ? parsed.signals : [],
-        revisions: Array.isArray(parsed.revisions) ? parsed.revisions : [],
-        credentialState: parsed.credentialState,
-        schemaVersion: parsed.schemaVersion,
-      }
-    } catch { return { signals: [], revisions: [] } }
+    const r = this.readResult()
+    if (r.ok) return r.store
+    throw new JournalReadError(r.problem, r.code)
   }
 
-  /** Atomic, so a crash mid-write cannot leave a journal that reads as complete but is not. */
+  /** The same read, as a result object, for callers that must report rather than throw. */
+  readResult(): { ok: true; store: StoreShape } | { ok: false; code: 'corrupt' | 'unreadable'; problem: string } {
+    let text: string
+    try {
+      text = fs.readFileSync(this.file, 'utf8')
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code === 'ENOENT') return { ok: true, store: { signals: [], revisions: [] } }
+      return { ok: false, code: 'unreadable', problem: `the AI-Trader journal could not be read (${code ?? 'unknown error'})` }
+    }
+    if (!text.trim()) return { ok: true, store: { signals: [], revisions: [] } }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      return {
+        ok: false, code: 'corrupt',
+        problem: 'the AI-Trader journal is not valid JSON (it was probably cut short while being written)',
+      }
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, code: 'corrupt', problem: 'the AI-Trader journal is not a journal object' }
+    }
+    const p = parsed as StoreShape
+    if (p.signals !== undefined && !Array.isArray(p.signals)) {
+      return { ok: false, code: 'corrupt', problem: 'the AI-Trader journal has a signals field that is not a list' }
+    }
+    if (p.revisions !== undefined && !Array.isArray(p.revisions)) {
+      return { ok: false, code: 'corrupt', problem: 'the AI-Trader journal has a revisions field that is not a list' }
+    }
+    return {
+      ok: true,
+      store: {
+        signals: Array.isArray(p.signals) ? p.signals : [],
+        revisions: Array.isArray(p.revisions) ? p.revisions : [],
+        credentialState: p.credentialState,
+        schemaVersion: p.schemaVersion,
+      },
+    }
+  }
+
+  /**
+   * Atomic, so a crash mid-write cannot leave a journal that reads as complete but is not.
+   *
+   * Retention: `signals` is capped, and when the cap is reached the oldest records are moved —
+   * whole and unchanged — into a dated archive beside the file. An original is never dropped, and
+   * neither is a revision: revisions are kept unless the archive would lose them, so the cap on
+   * revisions only trims the OLDEST beyond a much larger bound, into the same archive.
+   */
   private write(s: StoreShape): void {
     writeAtomic(this.file, `${JSON.stringify({ ...s, schemaVersion: 2 }, null, 2)}\n`)
+  }
+
+  /** Move records out of the active file into a dated archive. Nothing is deleted. */
+  private archive(signals: JournalSignal[], revisions: JournalRevision[]): string {
+    const dir = path.dirname(this.file)
+    const base = path.basename(this.file).replace(/\.json$/i, '')
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    let target = path.join(dir, `${base}.archive-${stamp}.json`)
+    let n = 1
+    while (fs.existsSync(target)) target = path.join(dir, `${base}.archive-${stamp}-${n++}.json`)
+    writeAtomic(target, `${JSON.stringify({ signals, revisions, schemaVersion: 2, archivedAt: new Date().toISOString() }, null, 2)}\n`)
+    return target
   }
 
   /**
@@ -259,9 +345,14 @@ export class SignalJournalStore {
       .filter(r => r.revises === id)
       .sort((a, b) => Date.parse(a.recordedAt) - Date.parse(b.recordedAt))
     const measurements = revisions.filter(r => r.kind === 'measurement' && r.outcome)
-    const outcome = measurements.length
-      ? measurements[measurements.length - 1].outcome!
-      : original.outcome
+    // The effective outcome is the newest SETTLED measurement, so a later retryable failure (a
+    // price that did not come back) cannot overwrite a measurement that was actually made.
+    const settled = measurements.filter(r => isSettledOutcome(r.outcome ?? null))
+    const outcome = settled.length
+      ? settled[settled.length - 1].outcome!
+      : measurements.length
+        ? measurements[measurements.length - 1].outcome!
+        : original.outcome
     return { original, revisions, outcome }
   }
 
@@ -299,16 +390,33 @@ export class SignalJournalStore {
       }
       // A repeat of the same restatement (same values) is not recorded twice.
       const exists = revisions.some(r => r.id === revision.id)
-      this.write({
-        ...s,
-        signals,
-        revisions: exists ? revisions : [...revisions, revision].slice(-20_000),
-      })
+      const nextRevisions = exists ? revisions : [...revisions, revision]
+      this.writeWithRetention(signals, nextRevisions)
       return { entry: original, added: false, restated: exists ? null : revision }
     }
     signals.push(signal)
-    this.write({ ...s, signals: signals.slice(-2000), revisions })
+    this.writeWithRetention(signals, revisions)
     return { entry: signal, added: true, restated: null }
+  }
+
+  /**
+   * Write with the cap applied by ARCHIVING, not by dropping. When the active file is over either
+   * cap, the overflow at the OLD end moves into a dated archive beside the file, whole and
+   * unedited. Nothing is deleted, so no original is lost to a size limit.
+   */
+  private writeWithRetention(signals: JournalSignal[], revisions: JournalRevision[]): void {
+    let activeSignals = signals
+    let activeRevisions = revisions
+    if (signals.length > JOURNAL_SIGNAL_CAP || revisions.length > JOURNAL_REVISION_CAP) {
+      const dropSignals = Math.max(0, signals.length - JOURNAL_SIGNAL_CAP)
+      const dropRevisions = Math.max(0, revisions.length - JOURNAL_REVISION_CAP)
+      const movedSignals = signals.slice(0, dropSignals)
+      const movedRevisions = revisions.slice(0, dropRevisions)
+      activeSignals = signals.slice(dropSignals)
+      activeRevisions = revisions.slice(dropRevisions)
+      this.archive(movedSignals, movedRevisions)
+    }
+    this.write({ signals: activeSignals, revisions: activeRevisions })
   }
 
   /**
@@ -334,16 +442,53 @@ export class SignalJournalStore {
     // The exact same measurement, recorded twice, is one revision — that is what makes a repeat
     // run reproducible rather than additive noise.
     if (revisions.some(r => r.id === revision.id)) return revisions.find(r => r.id === revision.id)!
-    this.write({ ...s, revisions: [...revisions, revision].slice(-20_000) })
+    this.writeWithRetention(s.signals ?? [], [...revisions, revision])
     return revision
   }
 
-  /** Entries still waiting for a later price, oldest first. */
-  pending(): JournalSignal[] {
+  /**
+   * Entries still legitimately waiting for a later price, oldest first.
+   *
+   * An entry is NOT pending when it has been SETTLED: a measured outcome, a permanent missing
+   * entry price, a move inside the deadband, or a past-horizon settlement. A record whose newest
+   * outcome is a `pending` unmeasurable (a fetch that failed, a closed market) is still pending —
+   * it is retried on a later run.
+   */
+  pending(now = new Date()): JournalSignal[] {
     return this.entries()
-      .filter(e => !e.outcome && e.original.origin === 'platform')
+      .filter(e => {
+        if (e.original.origin !== 'platform') return false
+        if (isSettledOutcome(e.outcome)) return false
+        // No entry price on the original → permanently unmeasurable, never pending.
+        if (!(typeof e.original.entryPrice === 'number' && e.original.entryPrice > 0)) return false
+        // Past the horizon with no settlement → settled as unmeasurable, not retried.
+        if (pastHorizon(e.original.readAt, now)) return false
+        return true
+      })
       .map(e => e.original)
       .sort((a, b) => Date.parse(a.readAt) - Date.parse(b.readAt))
+  }
+
+  /**
+   * Entries that are past the horizon and still unsettled. Each is settled as unmeasurable —
+   * recorded once, so the record stops being retried and does not sit "pending" forever.
+   */
+  settleExpired(now = new Date(), horizonMs = MEASUREMENT_HORIZON_MS): { id: string; revision: JournalRevision }[] {
+    const settled: { id: string; revision: JournalRevision }[] = []
+    for (const e of this.entries()) {
+      if (e.original.origin !== 'platform') continue
+      if (isSettledOutcome(e.outcome)) continue
+      if (!pastHorizon(e.original.readAt, now, horizonMs)) continue
+      const outcome: JournalOutcome = {
+        kind: 'unmeasurable', checkedAt: now.toISOString(),
+        priceAtSignal: e.original.entryPrice, priceAtCheck: null, changePct: null, heldUp: null,
+        reason: 'horizon',
+        why: `no later price was read before the ${Math.round(horizonMs / 86_400_000)}-day measurement horizon passed, so this call is settled as unmeasurable rather than retried`,
+      }
+      const revision = this.recordOutcome(e.original.id, outcome, now.toISOString())
+      if (revision) settled.push({ id: e.original.id, revision })
+    }
+    return settled
   }
 
   credentialState(): 'none' | 'stored' { return this.read().credentialState ?? 'none' }
@@ -411,6 +556,9 @@ export async function readFeed(deps: FeedDeps, limit = 20): Promise<FeedRead> {
 }
 
 /** Judge one pending entry against a price Goga fetched itself. Never calls the platform. */
-export function outcomeFromPrices(signal: JournalSignal, priceAtSignal: number | null, priceAtCheck: number | null, checkedAt = new Date().toISOString()): JournalOutcome {
-  return judgeOutcome({ side: signal.side, priceAtSignal, priceAtCheck, checkedAt })
+export function outcomeFromPrices(
+  signal: JournalSignal, priceAtSignal: number | null, priceAtCheck: number | null,
+  checkedAt = new Date().toISOString(), priceUnavailable?: 'pending' | 'permanent',
+): JournalOutcome {
+  return judgeOutcome({ side: signal.side, priceAtSignal, priceAtCheck, checkedAt, priceUnavailable })
 }

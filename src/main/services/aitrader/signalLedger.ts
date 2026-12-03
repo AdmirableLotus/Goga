@@ -40,6 +40,19 @@ export interface JournalOutcome {
   /** true = the direction the agent called is where the price went; null = cannot be judged */
   heldUp: boolean | null
   why: string
+  /**
+   * Why this is not judgeable, when it is not.
+   *
+   *   - `permanent`     — the post never stated an entry price. It can never be measured, and no
+   *                       later run will change that.
+   *   - `pending`       — a price was unavailable RIGHT NOW (fetch failed, rate limited, market
+   *                       closed). This is retryable: a later run may measure it.
+   *   - `inside-band`   — both prices were read and the move is too small to call.
+   *   - `horizon`       — the horizon passed and it is still unmeasurable; settled, not retried.
+   *
+   * Absent on a measured outcome.
+   */
+  reason?: 'permanent' | 'pending' | 'inside-band' | 'horizon'
 }
 
 export interface JournalSignal {
@@ -115,24 +128,35 @@ export function judgeOutcome(input: {
   priceAtCheck: number | null
   checkedAt: string
   deadbandPct?: number
+  /**
+   * The cause of an unavailable `priceAtCheck`, when the caller knows it. `pending` means it may
+   * come back on a later run; anything else is treated as permanent for this call.
+   */
+  priceUnavailable?: 'pending' | 'permanent'
 }): JournalOutcome {
   const deadband = input.deadbandPct ?? DEADBAND_PCT
   const a = input.priceAtSignal
   const b = input.priceAtCheck
-  if (!(typeof a === 'number' && a > 0) || !(typeof b === 'number' && b > 0)) {
-    return {
-      kind: 'unmeasurable', checkedAt: input.checkedAt, priceAtSignal: a ?? null, priceAtCheck: b ?? null,
-      changePct: null, heldUp: null,
-      why: 'no usable price was read on one side of the call, so it cannot be judged',
-    }
+  const why = (text: string, reason: JournalOutcome['reason'], pa: number | null, pb: number | null, pct: number | null): JournalOutcome =>
+    ({ kind: 'unmeasurable', checkedAt: input.checkedAt, priceAtSignal: pa, priceAtCheck: pb, changePct: pct, heldUp: null, why: text, reason })
+
+  // The post never gave an entry price: permanent, and no later read changes it.
+  if (!(typeof a === 'number' && a > 0)) {
+    return why('the post stated no usable entry price, so the move since cannot be measured and never will be from this record', 'permanent', Number.isFinite(a) ? (a as number) : null, b ?? null, null)
+  }
+  // The later price is unavailable. `pending` is retryable; anything else is settled as permanent.
+  if (!(typeof b === 'number' && b > 0)) {
+    const reason = input.priceUnavailable === 'pending' ? 'pending' : (input.priceUnavailable === 'permanent' ? 'permanent' : 'pending')
+    return why(
+      reason === 'pending'
+        ? 'the later price was not available this time (a fetch failed, a rate limit, or the market was closed), so the call is measured on a later run'
+        : 'no later price could be read for this instrument, so the move since cannot be measured',
+      reason, a, Number.isFinite(b) ? (b as number) : null, null,
+    )
   }
   const changePct = ((b - a) / a) * 100
   if (Math.abs(changePct) < deadband) {
-    return {
-      kind: 'unmeasurable', checkedAt: input.checkedAt, priceAtSignal: a, priceAtCheck: b,
-      changePct, heldUp: null,
-      why: `the price moved ${pctText(changePct)}, inside the ${deadband}% band, so this call is neither a hit nor a miss`,
-    }
+    return why(`the price moved ${pctText(changePct)}, inside the ${deadband}% band, so this call is neither a hit nor a miss`, 'inside-band', a, b, changePct)
   }
   const wentUp = changePct > 0
   const heldUp = input.side === 'long' ? wentUp : !wentUp
@@ -140,6 +164,24 @@ export function judgeOutcome(input: {
     kind: 'measured', checkedAt: input.checkedAt, priceAtSignal: a, priceAtCheck: b, changePct, heldUp,
     why: `${input.side === 'long' ? 'a long' : 'a short'} and the price moved ${pctText(changePct)}, so this call went ${heldUp ? 'the way it said' : 'against it'}`,
   }
+}
+
+/**
+ * The measurement horizon: how long a call may stay "waiting on a later price" before it is settled
+ * as permanently unmeasurable.
+ *
+ * Thirty days. Long enough that a normal measurement (the next run after the call) always happens
+ * well inside it, short enough that a record does not sit "pending" forever and get counted as if it
+ * might still resolve. After this, a still-unmeasurable call is recorded as `horizon` and is no
+ * longer retried.
+ */
+export const MEASUREMENT_HORIZON_MS = 30 * 24 * 60 * 60 * 1000
+
+/** True when a pending call has passed the horizon and must be settled rather than retried. */
+export function pastHorizon(readAt: string, now = new Date(), horizonMs = MEASUREMENT_HORIZON_MS): boolean {
+  const at = Date.parse(readAt)
+  if (!Number.isFinite(at)) return true // an unreadable time cannot be inside any horizon
+  return now.getTime() - at > horizonMs
 }
 
 /** Per-agent tally over one set of entries. Pure. */
