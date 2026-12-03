@@ -512,7 +512,9 @@ describe('D-025 the journal keeps originals and records revisions separately', (
     expect(e.outcome!.kind).toBe('unmeasurable')
     expect(e.outcome!.heldUp).toBeNull()
     expect(e.outcome!.changePct).toBeNull()
-    expect(e.outcome!.why).toMatch(/cannot be judged|no usable price/)
+    // A post that never stated an entry price is PERMANENTLY unmeasurable, and says so by name.
+    expect(e.outcome!.reason).toBe('permanent')
+    expect(e.outcome!.why).toMatch(/no usable entry price|permanently/i)
   })
 
   it('re-measuring the same input gives the same stored revision, not a second one', () => {
@@ -549,13 +551,19 @@ describe('D-025 the journal keeps originals and records revisions separately', (
     expect(raw.revisions[0].revises).toBe('ai-trader-9001')
   })
 
-  it('the journal write is atomic, so a crash cannot leave a half file that reads as complete', () => {
+  it('the journal write is atomic, and a truncated journal is REPORTED rather than read as empty', () => {
     const j = new SignalJournalStore(journalFile())
     j.put(makeSignal() as never)
     const good = fs.readFileSync(journalFile(), 'utf8')
     fs.writeFileSync(journalFile(), good.slice(0, 40))
-    // A truncated journal is treated as empty rather than trusted.
-    expect(new SignalJournalStore(journalFile()).list()).toEqual([])
+    // The old behaviour treated a truncated journal as empty, and the next write then replaced it —
+    // losing every record. Now the read fails, is reported with its cause, and nothing is written.
+    const read = new SignalJournalStore(journalFile()).readResult()
+    expect(read.ok).toBe(false)
+    if (!read.ok) expect(read.code).toBe('corrupt')
+    // A write is refused, and the truncated file is left exactly as it was.
+    expect(() => new SignalJournalStore(journalFile()).put(makeSignal({ id: 'ai-trader-9002' }) as never)).toThrow(/not valid JSON/i)
+    expect(fs.readFileSync(journalFile(), 'utf8')).toBe(good.slice(0, 40))
   })
 })
 
