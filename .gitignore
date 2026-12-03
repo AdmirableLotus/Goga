@@ -5,7 +5,8 @@ artifacts/
 .env
 .env.*
 .env.local
-scripts/f02-screenshots/
+scripts/f02-screen_diag_out/
+shots/
 scripts/f03-screenshots/
 
 # Throwaway debugging & experiment scripts (wake word, chat stage, trading diagnostics).
