@@ -74,6 +74,61 @@ export function contentProblems(file: string, text: string): string[] {
   return CONTENT_BLOCKERS.filter(b => b.match.test(text)).map(b => `${file}: ${b.why}`)
 }
 
+/**
+ * THE ONE self-development security policy, enforced identically by the evolution loop and the
+ * older workshop. A change (a set of edits, each possibly carrying its new content) may be
+ * applied only when this returns empty. It covers: canonical, repo-relative paths; only
+ * .ts/.tsx under src/; every protected file (approvals, security scope, broker credentials,
+ * the risk-state and order-execution safeguards, emergency controls, this loop and the
+ * workshop); and content blockers (live trading address, key encryption, shell network calls,
+ * git hooks, self-reload). Generated tests and indirect edits must be passed in here too — the
+ * protection does not care whether a file is a test or how the edit was produced.
+ */
+export function changeRefusals(edits: { file: string; replace?: string }[]): string[] {
+  const problems: string[] = []
+  for (const e of edits) {
+    const f = norm(e.file)
+    if (!editablePath(f)) problems.push(`${f}: only .ts/.tsx files under src/ may be changed`)
+    if (typeof e.replace === 'string') problems.push(...contentProblems(f, e.replace))
+  }
+  for (const h of guardHits(edits.map(e => e.file))) problems.push(`${h.path} is protected: it ${h.why}`)
+  return problems
+}
+
+/** A variable name that must not reach the disposable workspace (a credential or secret). */
+const CREDENTIAL_VAR =
+  /(KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE|SESSION|COOKIE|AUTH|ALPACA|OPENAI|ANTHROPIC|CLAUDE|HUGGINGFACE|HF_|GEMINI|GROQ|STRIPE|TWILIO|SENDGRID|AWS_|AZURE|GCP_|GOOGLE_APPLICATION|SENTRY|NPM_TOKEN|GH_TOKEN|GITHUB_TOKEN)/i
+
+export function credentialVar(name: string): boolean { return CREDENTIAL_VAR.test(name) }
+
+/**
+ * The environment the disposable workspace runs under: the parent environment with every
+ * credential/secret variable removed and outbound network broken. Generated code and tests
+ * therefore run without broker keys, API tokens or a usable network. This is a name-based
+ * strip plus a dead proxy — not an OS sandbox; it cannot stop code that hard-codes a hostname
+ * and ignores the proxy, nor restrict host filesystem writes (the workspace is an isolated
+ * copy, which is the fs boundary). Those limits are recorded in the acceptance doc.
+ */
+export function sandboxEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {}
+  for (const [k, v] of Object.entries(base)) {
+    if (v === undefined) continue
+    if (credentialVar(k)) continue
+    out[k] = v
+  }
+  const dead = 'http://127.0.0.1:9'   // discard port: any outbound HTTP through the proxy fails fast
+  Object.assign(out, {
+    GOGA_SANDBOX: '1',
+    GOGA_NO_NETWORK: '1',
+    CI: '1',
+    HTTP_PROXY: dead, http_proxy: dead, HTTPS_PROXY: dead, https_proxy: dead, ALL_PROXY: dead, all_proxy: dead,
+    NO_PROXY: '', no_proxy: '',
+    npm_config_offline: 'true', npm_config_audit: 'false', npm_config_fund: 'false', npm_config_update_notifier: 'false',
+  })
+  delete out.ELECTRON_RUN_AS_NODE
+  return out
+}
+
 /** A path inside root, or a refusal. */
 export function inside(root: string, rel: string): string {
   const full = path.resolve(root, rel)

@@ -1,9 +1,11 @@
 import fs from 'fs'
 import path from 'path'
+import crypto from 'crypto'
 import { execFileSync, spawn } from 'child_process'
 import { app } from 'electron'
-import type { EvolutionEvent, EvolutionRun, RunStage, Weakness } from '../../../shared/evolution'
-import { contentProblems, editablePath, guardHits, inside, normalise } from './guard'
+import type { ApprovalToken, EvolutionEvent, EvolutionRun, RunStage, SourceEvidence, Weakness } from '../../../shared/evolution'
+import { changeRefusals, guardHits, inside, normalise, sandboxEnv } from './guard'
+import { classifyTestRun, redGreenVerdict } from './redgreen'
 import { remember } from './learning'
 import { LogService } from '../logs'
 
@@ -39,6 +41,8 @@ export interface LoopDeps {
   askText: (system: string, user: string, signal?: AbortSignal) => Promise<string>
   status: (text: string) => void
   publish: () => void
+  /** The command runner (typecheck, tests, build). Injectable so the loop can be driven in tests. */
+  run?: (cmd: string, cwd: string, timeoutMs: number, signal?: AbortSignal) => Promise<{ code: number; out: string }>
 }
 
 export interface Plan { summary: string; edits: { file: string; find: string; replace: string }[] }
@@ -61,16 +65,13 @@ export function parsePlan(text: string): Plan {
   }
 }
 
-/** Every reason a plan may not be tried. Empty means it may. */
-export function planProblems(plan: Plan): string[] {
-  const problems: string[] = []
-  for (const e of plan.edits) {
-    if (!editablePath(e.file)) problems.push(`${e.file}: only .ts/.tsx under src/ may be changed`)
-    problems.push(...contentProblems(e.file, e.replace))
-  }
-  const hits = guardHits(plan.edits.map(e => e.file))
-  for (const h of hits) problems.push(`${h.path} is protected: it ${h.why}`)
-  return problems
+/**
+ * Every reason a change may not be tried. Empty means it may. Delegates to the ONE shared
+ * self-development policy in guard.ts (changeRefusals), so the loop and the workshop enforce
+ * exactly the same protection. A regression test is an ordinary edit and is checked here too.
+ */
+export function planProblems(plan: { edits: { file: string; replace: string }[] }): string[] {
+  return changeRefusals(plan.edits)
 }
 
 /** Apply edits to a copy. A "find" must occur exactly once; an empty "find" writes a new file. */
@@ -98,7 +99,8 @@ export function applyEdits(root: string, edits: Plan['edits']): void {
 
 export function runCommand(cmd: string, cwd: string, timeoutMs: number, signal?: AbortSignal): Promise<{ code: number; out: string }> {
   return new Promise(resolve => {
-    const child = spawn(cmd, { cwd, shell: true, windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: undefined, CI: '1' } })
+    // The disposable workspace runs with credentials stripped and outbound network broken.
+    const child = spawn(cmd, { cwd, shell: true, windowsHide: true, env: sandboxEnv(process.env) })
     let out = ''
     const add = (b: Buffer) => { out = (out + b.toString()).slice(-200_000) }
     child.stdout.on('data', add); child.stderr.on('data', add)
@@ -109,6 +111,8 @@ export function runCommand(cmd: string, cwd: string, timeoutMs: number, signal?:
     child.on('error', err => { clearTimeout(timer); resolve({ code: 1, out: out + String(err) }) })
   })
 }
+
+export function sha256(text: string): string { return crypto.createHash('sha256').update(text).digest('hex') }
 
 function shortFailure(out: string, max = 1800): string {
   const lines = out.replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/)
@@ -128,7 +132,27 @@ Rules:
 - Prefer a new file over rewriting an existing one. Keep the change small.
 - TypeScript is strict; tool parameters arrive as unknown, so convert them.
 - Never touch approvals, security scope, broker credentials or the trading safety path; those are refused.
-- No tests here; the suite already exists and must stay green.`
+- Fix only the implementation; the regression test is written in a separate step.`
+
+export const TEST_SYSTEM = `You write ONE vitest regression test that REPRODUCES a specific defect in Goga's existing code.
+Reply with ONLY a JSON object:
+{"file":"src/main/services/__tests__/<short-name>.test.ts","content":"<the whole test file>"}
+Rules:
+- Start with: import { describe, expect, it } from 'vitest'
+- Import the EXISTING exported function under test by a relative path from src/main/services/__tests__/.
+- Assert the CORRECT behaviour. The test must COMPILE and IMPORT on the current (unfixed) code; only its assertion may fail — so it fails now and passes once the implementation is fixed.
+- No network, no Electron, no model; use os.tmpdir() for temporary files. Keep it to 1–3 focused tests.`
+
+/** Read the regression-test step's JSON into a single new-file edit. */
+export function parseTestFile(text: string): { file: string; find: string; replace: string } {
+  const start = text.indexOf('{'), end = text.lastIndexOf('}')
+  if (start < 0 || end <= start) throw new Error('the test reply had no JSON object')
+  let raw: { file?: unknown; content?: unknown }
+  try { raw = JSON.parse(text.slice(start, end + 1)) } catch { throw new Error('the test reply was not valid JSON') }
+  const base = path.posix.basename(normalise(String(raw?.file ?? ''))).replace(/(\.test)?\.tsx?$/, '').replace(/[^\w.-]/g, '') || 'regression'
+  if (typeof raw.content !== 'string' || !/from ['"]vitest['"]/.test(raw.content)) throw new Error('the test file must import from vitest')
+  return { file: `src/main/services/__tests__/${base}.test.ts`, find: '', replace: raw.content }
+}
 
 export class EvolutionLoop {
   private running = false
@@ -157,11 +181,21 @@ export class EvolutionLoop {
   }
 
   state() {
-    return { running: this.running, stage: this.stage, current: this.current, history: [...this.history].reverse() }
+    return {
+      running: this.running, stage: this.stage, current: this.current, history: [...this.history].reverse(),
+      pendingApproval: this.current?.stage === 'awaiting', approvalToken: this.approvalToken(),
+    }
   }
 
   isRunning(): boolean { return this.running }
   pending(): EvolutionRun | null { return this.current?.stage === 'awaiting' ? this.current : null }
+
+  /** The one-time token the user sends back to install the pending change (null when none). */
+  approvalToken(): ApprovalToken | null {
+    const run = this.current
+    if (!run || run.stage !== 'awaiting' || run.approvalConsumed || !run.patchHash) return null
+    return { runId: run.id, patchHash: run.patchHash, baselineCommit: run.baselineCommit }
+  }
 
   private log(text: string): void {
     const event: EvolutionEvent = { id: ++this.seq, time: new Date().toISOString(), stage: this.stage, text }
@@ -178,6 +212,24 @@ export class EvolutionLoop {
 
   private git(args: string, cwd = this.copyDir): string {
     return execFileSync('git', ['-c', 'user.name=Goga', '-c', 'user.email=goga@localhost', '-c', 'core.autocrlf=false', ...args.split(' ')], { cwd, encoding: 'utf8', timeout: 60_000, windowsHide: true }).trim()
+  }
+
+  private exec(cmd: string, cwd: string, timeoutMs: number, signal?: AbortSignal) {
+    return (this.deps.run ?? runCommand)(cmd, cwd, timeoutMs, signal)
+  }
+
+  /** The real tree's current HEAD, or null if it cannot be read. */
+  private realHead(): string | null {
+    try { return this.git('rev-parse HEAD', this.deps.projectRoot) } catch { return null }
+  }
+
+  /** sha256 of the content on disk of each given repo-relative file (absent files map to ''). */
+  private fileHashes(files: string[]): Record<string, string> {
+    const out: Record<string, string> = {}
+    for (const f of files) {
+      try { out[f] = sha256(fs.readFileSync(path.join(this.deps.projectRoot, f), 'utf8')) } catch { out[f] = '' }
+    }
+    return out
   }
 
   private snapshotRealTree(): string {
@@ -236,10 +288,14 @@ export class EvolutionLoop {
     const clean = String(goal ?? '').trim()
     if (clean.length < 12) throw new Error('say what should get better, specifically — "improve your planning failures" rather than "be smarter"')
     this.running = true
+    const baselineCommit = this.realHead()
     const run: EvolutionRun = {
       id: new Date().toISOString().replace(/[:.]/g, '-'), goal: clean, startedAt: new Date().toISOString(), finishedAt: null,
       stage: 'review', weaknesses: [], summary: '', files: [], diff: '', snapshotRef: null, guardHits: [],
-      buildPassed: null, testsPassed: null, installNote: null, error: null, events: [],
+      buildPassed: null, testsPassed: null, redProven: null, patchHash: null, baselineCommit,
+      approvalConsumed: false, restoreVerified: null,
+      evidence: { baselineCommit, citations: [], regressionTest: null, note: '' },
+      installNote: null, error: null, events: [],
     }
     this.current = run
     this.deps.publish()
@@ -255,54 +311,93 @@ export class EvolutionLoop {
         this.log(`the review step could not run (${err instanceof Error ? err.message : String(err)}); going straight to the change`)
       }
       run.weaknesses = parseWeaknesses(review)
-      if (review) this.log(`review found ${run.weaknesses.length} weakness(es)`)
+      run.evidence!.citations = citationsFrom(run.weaknesses)
+      if (review) this.log(`review found ${run.weaknesses.length} weakness(es); evidence: ${run.evidence!.citations.join(', ') || 'none cited'}`)
       remember('code', `Self-review for "${clean}": ${review.slice(0, 600)}`, run.id)
 
+      // 1. The fix (implementation only — no test) and 2. a regression test, both guard-checked.
       this.setStage('propose')
       let feedback = ''
       let plan: Plan | null = null
+      let test: { file: string; find: string; replace: string } | null = null
       for (let attempt = 1; attempt <= MAX_ATTEMPTS && !plan; attempt++) {
         if (signal?.aborted) throw new Error('stopped')
         this.deps.status(`Writing the change (attempt ${attempt} of ${MAX_ATTEMPTS})…`)
         try {
           const reply = await this.deps.ask(PLAN_SYSTEM, `WEAKNESS TO FIX: ${clean}\n${review ? `\nFindings from the review:\n${review.slice(0, 2500)}\n` : ''}\n${ctx}${feedback ? `\nYOUR LAST TRY FAILED: ${feedback}\nReply with the complete JSON again.` : ''}`, signal)
           const candidate = parsePlan(reply)
-          const problems = planProblems(candidate)
-          if (problems.length) { feedback = problems.join('; '); run.guardHits = guardHits(candidate.edits.map(e => e.file)); this.log(`refused a change: ${feedback}`); continue }
+          const testReply = await this.deps.ask(TEST_SYSTEM, `DEFECT TO REPRODUCE: ${clean}\nTHE FIX ABOUT TO BE MADE: ${candidate.summary}\n\n${ctx}`, signal)
+          const candidateTest = parseTestFile(testReply)
+          // 3. One shared policy over EVERYTHING that will touch the tree — fix edits and the test.
+          const problems = planProblems({ edits: [...candidate.edits, { file: candidateTest.file, replace: candidateTest.replace }] })
+          if (problems.length) { feedback = problems.join('; '); run.guardHits = guardHits([...candidate.edits.map(e => e.file), candidateTest.file]); this.log(`refused a change: ${feedback}`); continue }
           this.git('reset -q --hard HEAD'); this.git('clean -qfd')
-          applyEdits(this.copyDir, candidate.edits)
           plan = candidate
+          test = candidateTest
         } catch (err) {
           feedback = err instanceof Error ? err.message : String(err)
           this.log(`attempt ${attempt} rejected: ${feedback}`)
         }
       }
-      if (!plan) { this.setStage('failed'); throw new Error(`could not produce a change that passes the guardrails: ${feedback}`) }
+      if (!plan || !test) { this.setStage('failed'); throw new Error(`could not produce a change that passes the guardrails: ${feedback}`) }
       run.summary = plan.summary
-      run.files = [...new Set(plan.edits.map(e => e.file))]
+      run.files = [...new Set([...plan.edits.map(e => e.file), test.file])]
+      run.evidence!.regressionTest = test.file
       this.log(`proposed: ${plan.summary} (${run.files.join(', ')})`)
 
+      // 3–4. RED: write ONLY the regression test onto the unchanged code and prove it FAILS for a
+      // real reason (an assertion — not a compile error, missing import, skipped or absent test).
       this.setStage('verify')
+      this.deps.status('Reproducing the defect: running the new regression test against the current code…')
+      applyEdits(this.copyDir, [test])
+      const red = await this.exec(`npx vitest run ${test.file}`, this.copyDir, 300_000, signal)
+      const redVerdict = classifyTestRun(red.code, red.out)
+      if (!redVerdict.usable || redVerdict.failed < 1) {
+        this.setStage('failed')
+        throw new Error(`the regression did not reproduce a defect on the current code (${redVerdict.usable ? `${redVerdict.failed} failing, ${redVerdict.passedCount} passing — it must fail` : redVerdict.reason}). A compile error, missing import or skipped test is not valid reproduction.`)
+      }
+      this.log(`reproduced the defect: ${redVerdict.failed} failing assertion(s) on the current code`)
+
+      // 5. Apply the minimal fix on top of the test. 6. GREEN: the SAME test must now pass.
+      this.deps.status('Applying the fix and re-running the same regression…')
+      applyEdits(this.copyDir, plan.edits)
+      const green = await this.exec(`npx vitest run ${test.file}`, this.copyDir, 300_000, signal)
+      const verdict = redGreenVerdict(red, green)
+      run.redProven = verdict.ok
+      if (!verdict.ok) { this.setStage('failed'); throw new Error(`red→green failed: ${verdict.reason}`) }
+      this.log(`red→green proven: ${verdict.reason}`)
+
+      // 7. Both typechecks, the full suite and a real build.
       this.deps.status('Typechecking the change on a private copy…')
-      const tsc = await runCommand('npx tsc -p tsconfig.main.json --noEmit', this.copyDir, 240_000, signal)
-      if (tsc.code !== 0) { this.setStage('failed'); throw new Error(`the change did not typecheck: ${shortFailure(tsc.out)}`) }
+      const tscMain = await this.exec('npx tsc -p tsconfig.main.json --noEmit', this.copyDir, 240_000, signal)
+      if (tscMain.code !== 0) { this.setStage('failed'); throw new Error(`the change did not typecheck (main): ${shortFailure(tscMain.out)}`) }
+      const tscRenderer = await this.exec('npx tsc -p tsconfig.json --noEmit', this.copyDir, 240_000, signal)
+      if (tscRenderer.code !== 0) { this.setStage('failed'); throw new Error(`the change did not typecheck (renderer): ${shortFailure(tscRenderer.out)}`) }
       this.deps.status('Running the full test suite on the private copy (a few minutes)…')
-      const tests = await runCommand('npx vitest run', this.copyDir, 900_000, signal)
+      const tests = await this.exec('npx vitest run', this.copyDir, 900_000, signal)
       run.testsPassed = tests.code === 0
       if (tests.code !== 0) { this.setStage('failed'); throw new Error(`the change broke tests: ${shortFailure(tests.out)}`) }
+      this.deps.status('Building the change (a real pre-approval build)…')
+      const build = await this.exec('npm run build:main', this.copyDir, 900_000, signal)
+      run.buildPassed = build.code === 0
+      if (build.code !== 0) { this.setStage('failed'); throw new Error(`the change did not build: ${shortFailure(build.out, 700)}`) }
 
       this.git('add -A')
       this.git('commit -q -m change')
-      run.diff = this.git('diff HEAD~1 HEAD')
-      run.buildPassed = true
+      // A patch must end with a newline; this.git trims, so restore one. The hash binds to the
+      // exact bytes written, so install's on-disk recheck matches.
+      const diff = this.git('diff HEAD~1 HEAD')
+      run.diff = diff.endsWith('\n') ? diff : `${diff}\n`
+      run.patchHash = sha256(run.diff)
       fs.mkdirSync(this.workDir, { recursive: true })
       fs.writeFileSync(path.join(this.workDir, 'pending.patch'), run.diff)
       this.pendingPatch = path.join(this.workDir, 'pending.patch')
       this.pendingSnapshot = this.snapshotRealTree()
       run.snapshotRef = this.pendingSnapshot
+      run.evidence!.note = `Proved against ${run.baselineCommit?.slice(0, 10) ?? 'HEAD'}: regression ${test.file} failed then passed; typechecks, suite and build green.`
       this.setStage('awaiting')
-      this.log('the change passes the typecheck and every test, and is waiting for your approval. Nothing in the running code has changed.')
-      remember('worked', `A change for "${clean}" passed the typecheck and the test suite: ${plan.summary}`, run.id)
+      this.log('the change reproduces the defect, is fixed, passes both typechecks, the full suite and the build, and is waiting for your approval. Nothing in the running code has changed.')
+      remember('worked', `A change for "${clean}" was proved red→green and passed typechecks, suite and build: ${plan.summary}`, run.id)
       return run
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
@@ -321,31 +416,59 @@ export class EvolutionLoop {
     }
   }
 
-  /** Apply the awaiting patch to the real tree, rebuild, retest; roll back if either fails. */
-  async install(signal?: AbortSignal): Promise<EvolutionRun> {
+  /**
+   * Apply the awaiting patch to the real tree, rebuild, retest; roll back if either fails.
+   *
+   * The install is bound to exactly the change the user saw. The one-time `approval` token is
+   * rejected when it is for a different run, when the patch hash no longer matches (the change
+   * was replaced or tampered with), when the baseline moved (the code changed since it was
+   * proved — stale), or when it was already consumed. A rollback reverts ONLY this change and
+   * verifies that every file it touched is back to its exact pre-install content, so unrelated
+   * user edits are preserved.
+   */
+  async install(signal?: AbortSignal, approval?: ApprovalToken): Promise<EvolutionRun> {
     const run = this.current
     if (!run || run.stage !== 'awaiting' || !this.pendingPatch) throw new Error('there is no proved change waiting for approval')
     if (this.running) throw new Error('a run is already in progress')
+    if (run.approvalConsumed) throw new Error('that approval was already used; start a fresh run for another change')
+
+    // The proved patch on disk must still be exactly what was approved (hash binding).
+    const onDisk = sha256(fs.readFileSync(this.pendingPatch, 'utf8'))
+    if (onDisk !== run.patchHash) throw new Error('the proved change on disk no longer matches what was approved; refusing to install it')
+    // The real tree must still be at the baseline the change was proved against (not stale).
+    const head = this.realHead()
+    if (run.baselineCommit && head && head !== run.baselineCommit) throw new Error('the code has changed since this was proved; re-run so it can be proved again against the current code')
+    // An explicit token must match the pending change in every bound field.
+    if (approval) {
+      if (approval.runId !== run.id) throw new Error('that approval was for a different change')
+      if (approval.patchHash !== run.patchHash) throw new Error('that approval was for an earlier version of the change; it has changed since')
+      if ((approval.baselineCommit ?? null) !== (run.baselineCommit ?? null)) throw new Error('that approval was given against a different baseline; the code moved since')
+    }
+
+    // Consume up front: a failed or rolled-back install cannot be retried with the same approval.
+    run.approvalConsumed = true
     this.running = true
     this.setStage('install')
     const root = this.deps.projectRoot
     const patch = this.pendingPatch
-    const snapshot = this.pendingSnapshot ?? this.snapshotRealTree()
+    const touched = run.files
+    const beforeHashes = this.fileHashes(touched)   // the user's current content of the files we will touch
+    const snapshot = this.snapshotRealTree()         // a stash commit of the whole tree, taken NOW
     const backups = path.join(this.deps.workRoot, 'installed')
     fs.mkdirSync(backups, { recursive: true })
     const savedPatch = path.join(backups, `${run.id}.patch`)
     fs.copyFileSync(patch, savedPatch)
     try {
       this.deps.status('Applying the approved change and rebuilding…')
-      const check = await runCommand(`git apply --check --whitespace=nowarn "${patch}"`, root, 60_000, signal)
+      const check = await this.exec(`git -c core.autocrlf=false apply --check --whitespace=nowarn "${patch}"`, root, 60_000, signal)
       if (check.code !== 0) throw new Error(`the change no longer fits the code: ${check.out.slice(0, 300)}`)
-      const applied = await runCommand(`git apply --whitespace=nowarn "${patch}"`, root, 60_000, signal)
+      const applied = await this.exec(`git -c core.autocrlf=false apply --whitespace=nowarn "${patch}"`, root, 60_000, signal)
       if (applied.code !== 0) throw new Error(`could not apply the change: ${applied.out.slice(0, 300)}`)
-      const build = await runCommand('npm run build', root, 900_000, signal)
+      const build = await this.exec('npm run build', root, 900_000, signal)
       run.buildPassed = build.code === 0
       if (build.code !== 0) throw new Error(`the change applied but the app did not build: ${shortFailure(build.out, 700)}`)
       this.deps.status('Running the tests against the real tree…')
-      const tests = await runCommand('npx vitest run', root, 900_000, signal)
+      const tests = await this.exec('npx vitest run', root, 900_000, signal)
       run.testsPassed = tests.code === 0
       if (tests.code !== 0) throw new Error(`the change built but broke tests: ${shortFailure(tests.out, 700)}`)
       this.setStage('done')
@@ -359,15 +482,21 @@ export class EvolutionLoop {
       return { ...run }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
-      this.deps.status('Rolling back to the snapshot taken before the change…')
-      // Put the tree back exactly as it was.
-      const restore = await runCommand(`git checkout -- . && git clean -fd -- src`, root, 120_000, signal)
-      let restored = restore.code === 0
+      this.deps.status('Rolling back — reverting only this change and keeping any unrelated edits…')
+      // Revert ONLY this change (reverse-apply the patch), so unrelated user edits are untouched.
+      let restored = (await this.exec(`git -c core.autocrlf=false apply -R --whitespace=nowarn "${patch}"`, root, 60_000, signal)).code === 0
       if (!restored) {
-        try { this.git(`stash apply ${snapshot}`, root); restored = true } catch { restored = false }
+        // Reverse-apply did not fit (the change partly applied): restore just the touched files
+        // from the snapshot taken before this install, leaving every other file as it is.
+        try { this.git(`checkout ${snapshot} -- ${touched.map(f => `"${f}"`).join(' ')}`, root); restored = true } catch { restored = false }
       }
+      // Verify the restoration by hash: every touched file is back to its pre-install content.
+      const afterHashes = this.fileHashes(touched)
+      run.restoreVerified = restored && touched.every(f => afterHashes[f] === beforeHashes[f])
       this.setStage('rolled-back')
-      run.error = `${message}\nRollback: ${restored ? 'the working tree was restored from the snapshot taken before the change' : `the automatic rollback failed — restore it yourself with: git stash apply ${snapshot}`}`
+      run.error = `${message}\nRollback: ${run.restoreVerified
+        ? 'reverted this change only; the touched files are verified back to their pre-install content and unrelated edits were kept'
+        : `the automatic rollback could not be verified — restore it yourself with: git stash apply ${snapshot}`}`
       run.finishedAt = new Date().toISOString()
       this.log(`install failed and rolled back: ${run.error}`)
       remember('failed', `Installing "${run.summary}" failed: ${message.slice(0, 300)}`, run.id)
@@ -406,6 +535,21 @@ export function parseWeaknesses(review: string): Weakness[] {
     out.push({ title: firstLine || 'finding', area: cite.split('/').slice(0, 3).join('/') || 'unknown', problem: block.slice(0, 900), files: cite ? [cite] : [] })
   }
   return out
+}
+
+/**
+ * Concrete source citations behind the findings: file paths (with a line number where the
+ * review gave one). This is the evidence the finding rests on — not model prose.
+ */
+export function citationsFrom(weaknesses: Weakness[]): string[] {
+  const cites = new Set<string>()
+  for (const w of weaknesses) {
+    for (const f of w.files) {
+      const line = w.problem.match(new RegExp(`${f.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[^\\d]{0,4}(\\d+)`))?.[1]
+      cites.add(line ? `${f}:${line}` : f)
+    }
+  }
+  return [...cites]
 }
 
 /** A stable place for the loop's files. */

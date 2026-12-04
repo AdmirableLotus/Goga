@@ -35,6 +35,29 @@ export interface Weakness {
   files: string[]
 }
 
+/** Source evidence a run collected: the commit it worked against and the exact files/functions. */
+export interface SourceEvidence {
+  /** The real tree's HEAD when the run started — what the change was proved against. */
+  baselineCommit: string | null
+  /** Concrete, cited source locations (file[:line][ function]) the finding rests on. */
+  citations: string[]
+  /** The regression test written to reproduce the defect. */
+  regressionTest: string | null
+  note: string
+}
+
+/**
+ * A one-time approval, bound to exactly the change the user was shown. `install` rejects a
+ * token whose run, patch hash or baseline no longer matches, and one that was already used.
+ */
+export interface ApprovalToken {
+  runId: string
+  /** sha256 of the proved diff the user saw. */
+  patchHash: string
+  /** The real tree's HEAD the change was proved against. */
+  baselineCommit: string | null
+}
+
 export interface EvolutionRun {
   id: string
   goal: string
@@ -52,6 +75,18 @@ export interface EvolutionRun {
   guardHits: { path: string; why: string }[]
   buildPassed: boolean | null
   testsPassed: boolean | null
+  /** True once the regression was proved to FAIL on the current code, then PASS after the fix. */
+  redProven: boolean | null
+  /** sha256 of the proved diff; the approval is bound to this. */
+  patchHash: string | null
+  /** The real tree's HEAD the change was proved against. */
+  baselineCommit: string | null
+  /** True once this run's approval has been consumed by an install (no reuse). */
+  approvalConsumed: boolean
+  /** After a rollback: whether the touched files were verified restored to their pre-install content. */
+  restoreVerified: boolean | null
+  /** The source evidence behind the finding and the reproduction. */
+  evidence: SourceEvidence | null
   installNote: string | null
   error: string | null
   events: EvolutionEvent[]
@@ -85,6 +120,8 @@ export interface EvolutionState {
   running: boolean
   /** True when a proved change is waiting for approval. */
   pendingApproval: boolean
+  /** The one-time token the user must send back to install the pending change (null when none). */
+  approvalToken: ApprovalToken | null
   stage: RunStage
   current: EvolutionRun | null
   history: EvolutionRun[]

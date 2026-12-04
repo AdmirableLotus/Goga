@@ -14,19 +14,24 @@ describe('workshop rules', () => {
     expect(() => parsePlan('{"summary":"x","edits":[]}')).toThrow(/edits/)
   })
 
-  it('lets him change any of his files, flags the safety files, and keeps real-money paths off-limits', () => {
-    const p = (file: string, replace = 'x', find = 'y') => safetyProblems({ summary: '', edits: [{ file, find, replace }] })
-    expect(p('src/main/services/trading/paperTrading.ts')).toEqual([])
-    expect(p('src/main/services/selfImprove.ts')).toEqual([])
-    expect(safetyFilesTouched(['src/main/services/authorization.ts', 'src/main/tools/web.ts', 'src\\main\\services\\trading\\paperTrading.ts'])).toEqual([
-      { file: 'src/main/services/authorization.ts', guards: 'which actions need your approval' },
-      { file: 'src/main/services/trading/paperTrading.ts', guards: 'paper-only trading and the encrypted trading keys' },
-    ])
-    expect(p('src/main/services/trading/paperTrading.ts', "const u = 'https://api.alpaca.markets/v2'")[0]).toMatch(/real-money/)
-    expect(p('package.json')[0]).toMatch(/only .ts/)
-    expect(p('src/main/services/x.ts', "const u = 'https://api.alpaca.markets/v2'")[0]).toMatch(/real-money/)
-    expect(p('src/main/services/x.ts', 'safeStorage.decryptString(x)')[0]).toMatch(/key storage/)
+  it('enforces the one shared guard policy: protected safeguards refused, ordinary files allowed (D-046)', () => {
+    const p = (file: string, replace = 'export const ok = 1', find = 'y') => safetyProblems({ summary: '', edits: [{ file, find, replace }] })
+    // The workshop used to ALLOW edits to these; under the shared boundary they are now refused.
+    expect(p('src/main/services/trading/paperTrading.ts').join(' ')).toMatch(/protected/)
+    expect(p('src/main/services/selfImprove.ts').join(' ')).toMatch(/protected/)
+    expect(p('src/main/services/risk/reservations.ts').join(' ')).toMatch(/protected/)
+    expect(p('src/main/services/authorization.ts').join(' ')).toMatch(/protected/)
+    expect(p('src/main/services/broker/credentials.ts').join(' ')).toMatch(/protected/)
+    expect(p('src/main/services/emergencyStop.ts').join(' ')).toMatch(/protected/)
+    // A canonicalised path cannot dodge the boundary (backslashes, protected target).
+    expect(p('src\\main\\services\\risk\\orders.ts').join(' ')).toMatch(/protected/)
+    // An ordinary, unprotected source file is still allowed.
     expect(p('src/main/services/browserCheck.ts')).toEqual([])
+    // Content blockers still apply to an allowed file.
+    expect(p('src/main/services/x.ts', 'fetch("https://api.alpaca.markets/v2/orders")').join(' ')).toMatch(/live trading address/)
+    expect(p('package.json').join(' ')).toMatch(/only .ts/)
+    // safetyFilesTouched remains an informational display helper.
+    expect(safetyFilesTouched(['src/main/services/authorization.ts'])[0].guards).toMatch(/approval/)
   })
 
   it('applies exact, unique edits — Windows line endings included — and creates new files', () => {

@@ -2,6 +2,7 @@ import fs from 'fs'
 import path from 'path'
 import { spawn } from 'child_process'
 import { codeContext, sourceOverview } from './selfCode'
+import { changeRefusals, guardHits, normalise as normPath, sandboxEnv } from './evolution/guard'
 
 /**
  * Self-improvement workshop: Goga changes his own code — carefully. He works on a private
@@ -55,15 +56,16 @@ export function parsePlan(text: string): ChangePlan {
   return { summary: o.summary.trim().slice(0, 600), edits }
 }
 
-/** Every rule the plan breaks. Empty means it may be tried. */
+/**
+ * Every rule the plan breaks. Empty means it may be tried. This now delegates to the ONE
+ * shared self-development policy in evolution/guard.ts (changeRefusals), so the workshop
+ * enforces exactly the same hard protection as the evolution loop: the approval logic, risk
+ * controls, broker execution paths, credentials, emergency controls and the self-development
+ * security boundary are all refused — not merely flagged. (Previously this function allowed
+ * edits to those files; that gap is D-046 and is now closed.)
+ */
 export function safetyProblems(plan: ChangePlan): string[] {
-  const problems: string[] = []
-  for (const e of plan.edits) {
-    if (!/^src\/.+\.(ts|tsx)$/.test(e.file) || e.file.includes('..')) problems.push(`${e.file}: only .ts/.tsx files inside src/ may be changed`)
-    if (/api\.alpaca\.markets/.test(e.replace) && !/paper-api\.alpaca\.markets/.test(e.replace)) problems.push(`${e.file}: adds a live (real-money) trading address`)
-    if (/safeStorage|\.env\b/.test(e.replace) && !/safeStorage|\.env\b/.test(e.find)) problems.push(`${e.file}: touches key storage`)
-  }
-  return problems
+  return changeRefusals(plan.edits)
 }
 
 /** Apply edits inside root. A "find" must match exactly once; an empty "find" creates a new file. */
@@ -197,6 +199,8 @@ export function exposeImported(root: string, test: Edit): string[] {
   for (const m of test.replace.matchAll(/import\s*\{([^}]+)\}\s*from\s*['"](\.{1,2}\/[^'"]+)['"]/g)) {
     const target = [`${m[2]}.ts`, `${m[2]}.tsx`, `${m[2]}/index.ts`].map(f => path.resolve(dir, f)).find(f => fs.existsSync(f))
     if (!target || !target.startsWith(path.resolve(root, 'src') + path.sep)) continue
+    // An indirect edit (adding `export`) must respect the shared boundary: never a protected file.
+    if (guardHits([normPath(path.relative(root, target))]).length) continue
     let body = fs.readFileSync(target, 'utf8')
     for (const name of m[1].split(',').map(n => n.trim().split(/\s+as\s+/)[0].replace(/^type\s+/, '')).filter(n => /^\w+$/.test(n))) {
       const decl = new RegExp(`^((?:async\\s+)?function\\s+${name}\\b|const\\s+${name}\\b)`, 'm')
@@ -300,7 +304,8 @@ export interface WorkshopDeps {
 /** Run a command and capture its output (never throws for a non-zero exit). */
 export function runCommand(cmd: string, cwd: string, timeoutMs: number, signal?: AbortSignal): Promise<{ code: number; out: string }> {
   return new Promise(resolve => {
-    const child = spawn(cmd, { cwd, shell: true, windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: undefined, CI: '1' } })
+    // The disposable copy runs with credentials stripped and outbound network broken.
+    const child = spawn(cmd, { cwd, shell: true, windowsHide: true, env: sandboxEnv(process.env) })
     let out = ''
     const add = (b: Buffer) => { out = (out + b.toString()).slice(-200_000) }
     child.stdout.on('data', add); child.stderr.on('data', add)
@@ -431,6 +436,9 @@ export class Workshop {
           try {
             candidate = parseTest(await this.deps.ask([{ role: 'system', content: TEST_SYSTEM }, { role: 'user', content: `The change: ${plan.summary}\n\nThe diff:\n${changeDiff}${testFeedback ? `\n\nYOUR LAST TEST FAILED:\n${testFeedback}\nWrite the whole test file again, fixed.` : ''}` }], signal))
             candidate = { ...candidate, file: freshTestName(this.copy, candidate.file) }
+            // The generated test is subject to the same shared policy (content blockers, path).
+            const testProblems = changeRefusals([{ file: candidate.file, replace: candidate.replace }])
+            if (testProblems.length) throw new Error(`the generated test is not allowed: ${testProblems.join('; ')}`)
             applyEdits(this.copy, [candidate])
             exposeImported(this.copy, candidate)
           } catch (err) {
