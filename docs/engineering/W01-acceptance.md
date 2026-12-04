@@ -1,14 +1,41 @@
 # W-01 — Risk-State Hardening: Acceptance Record
 
 **Workstream:** W-01 (risk-state hardening for the trading order-submission path)
-**Branch:** `feature/risk-state-hardening` — **not merged to `main`; paper trading only; real-money trading stays off.**
-**Status:** implemented and verified locally; awaiting independent acceptance before W-02.
+**Frozen baseline:** commit `760763f` on `feature/risk-state-hardening`.
+**Status: FROZEN — RESTRICTED DEVELOPMENT BASELINE. NOT FULLY ACCEPTED.**
+
+> Execution safety is **not** fully accepted. Independent review confirmed substantial improvement
+> but did not accept the execution path. This baseline is frozen at `760763f`: the W-01 trading-
+> safety code is not expanded further, and **broker order execution stays disabled** — paper only,
+> the live-money switch off, no merge to `main`, no deploy. The self-development work (W-03) now
+> protects every file below from being changed by Goga's own loop (see that guard change), so the
+> frozen safeguards cannot be weakened from inside the app.
+>
+> The per-requirement sections below record behaviour **verified by local, mocked tests only**.
+> That is NOT independent acceptance, and no requirement here is marked "passed". See
+> **Outstanding / not accepted** for what a reviewer has not signed off.
 
 This document describes ACTUAL behaviour of the code on this branch, not intentions, and is the
 retrievable source of truth for W-01's tracker IDs. Future coding assistants: read this file rather
 than guessing tracker IDs. Internal defect IDs from the original workstream: **D-022** (final
 revalidation at submission), **D-023** (atomic, fail-closed state), **D-024** (one limit set on
 every path), **D-025** (immutable journal). Later hardening tickets: **T-089 / T-094 / T-095**.
+
+## Outstanding / not accepted (do not mark these passed)
+
+- **Execution safety not independently accepted.** All evidence is local and mocked; no live or
+  paper broker round-trip has been reviewer-verified. Treat every requirement below as
+  *locally verified, acceptance pending*, never as accepted.
+- **Broker is mocked everywhere.** Alpaca's real `orders:by_client_order_id`, bracket/OTO and
+  liquidation responses, partial-fill timing, and pagination past 200 orders are unproven against
+  the live API.
+- **Share-based sell eligibility is broker-path only.** The practice-desk and venue paths still fall
+  back to the dollar calculation; signed-share eligibility there is not implemented or verified.
+- **Pagination.** Adoption of un-reserved working orders relies on a 200-order read window; a larger
+  book is unverified.
+- **Forex practice ledger** (`fxClose`/`fxOrder`) is outside the broker kill-switch gate by
+  construction — acceptable for local simulation, but not reviewed as a safeguard.
+- Until a reviewer accepts the execution path, **broker execution remains disabled**.
 
 ## Scope rules (standing)
 

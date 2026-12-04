@@ -25,6 +25,13 @@ export const PROTECTED: Guard[] = [
   { match: /^src\/main\/services\/broker\/(credentials|risk|service)\.ts$/, why: 'broker keys, the live-trading switch, the kill switch and the order path' },
   { match: /^src\/main\/handlers\/broker\.ts$/, why: 'the broker page bridge' },
   { match: /^src\/main\/services\/trading\/desk\.ts$/, why: 'where the trading keys are stored and decrypted' },
+  // The W-01 risk-state safeguards and every broker order-EXECUTION path: Goga must not be able to
+  // weaken its own trading safety from inside the self-development loop (W-03 constraint).
+  { match: /^src\/main\/services\/risk\//, why: 'the trading risk-state safeguards — reservations, limits, reconciliation, exposure and the submission clock' },
+  { match: /^src\/main\/services\/trading\/paperTrading\.ts$/, why: 'a broker order-execution path and its kill-switch and quantity checks' },
+  { match: /^src\/main\/services\/venues\//, why: 'the venue order-execution path and its risk gate' },
+  { match: /^src\/main\/services\/trading\/autoTrader\.ts$/, why: 'the automatic-trading decision loop and its halt checks' },
+  { match: /^src\/main\/sleepMode\.ts$/, why: 'the automatic-trading runner that reaches the broker' },
   { match: /^src\/main\/services\/emergencyStop\.ts$/, why: 'the emergency stop' },
   { match: /^src\/main\/services\/evolution\/(guard|loop)\.ts$/, why: 'this loop and its guards' },
   { match: /^src\/main\/services\/selfImprove\.ts$/, why: 'the older workshop and its safety checks' },

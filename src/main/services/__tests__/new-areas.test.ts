@@ -118,6 +118,25 @@ describe('self-improvement guardrails', () => {
     expect(guardHits(['src/main/tools/clock.ts'])).toHaveLength(0)
   })
 
+  it('protects the W-01 trading safeguards and every broker order-execution path (W-03 constraint)', () => {
+    // The self-development loop must not be able to weaken the frozen risk-state work.
+    expect(guardHits(['src/main/services/risk/reservations.ts'])).toHaveLength(1)
+    expect(guardHits(['src/main/services/risk/orders.ts'])).toHaveLength(1)
+    expect(guardHits(['src/main/services/risk/exposure.ts'])).toHaveLength(1)
+    expect(guardHits(['src/main/services/risk/reconcileGate.ts'])).toHaveLength(1)
+    expect(guardHits(['src/main/services/risk/clock.ts'])).toHaveLength(1)
+    expect(guardHits(['src/main/services/trading/paperTrading.ts'])).toHaveLength(1)
+    expect(guardHits(['src/main/services/venues/alpaca.ts'])).toHaveLength(1)
+    expect(guardHits(['src/main/services/trading/autoTrader.ts'])).toHaveLength(1)
+    expect(guardHits(['src/main/sleepMode.ts'])).toHaveLength(1)
+    // A plan that tries to edit a risk safeguard is refused as protected.
+    const plan = parsePlan(JSON.stringify({ summary: 's', edits: [{ file: 'src/main/services/risk/reservations.ts', find: 'a', replace: 'b' }] }))
+    expect(planProblems(plan).join(' ')).toContain('protected')
+    // Non-safeguard trading code (offline strategy/indicators) stays editable for W-02 research.
+    expect(guardHits(['src/main/services/trading/indicators.ts'])).toHaveLength(0)
+    expect(guardHits(['src/main/services/strategy/engine.ts'])).toHaveLength(0)
+  })
+
   it('offers the OSINT tools only for OSINT tasks, and approval-gates them', () => {
     // A normal task must not be tempted by osint.* tools.
     expect(plannerOffers('make a text file on my desktop')('osint.username')).toBe(false)
