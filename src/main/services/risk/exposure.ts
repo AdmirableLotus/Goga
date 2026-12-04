@@ -48,6 +48,17 @@ export interface SymbolExposure {
    * a refusal: an order of unknown size must never read as harmless.
    */
   unknownOrders: string[]
+  // ── Signed share quantities, for sell eligibility (item 3). Used only when `sharesKnown`. ──
+  /** True when the caller supplied signed share quantities, so the share-based path is used. */
+  sharesKnown: boolean
+  /** Net SIGNED shares held: positive long, negative short. A short is never "sellable". */
+  heldShares: number
+  /** Remaining UNFILLED shares of working SELL orders on this symbol (qty − filled_qty). */
+  workingSellShares: number
+  /** Shares of unsent SELL intents on this symbol. */
+  pendingSellShares: number
+  /** Shares of SELL reservations on this symbol. */
+  reservedSellShares: number
 }
 
 /** `BTC/USD` and `BTCUSD` are the same instrument to Alpaca; compare on this. */
@@ -65,11 +76,12 @@ export function emptyExposure(symbol: string): SymbolExposure {
     held: 0, workingBuys: 0, pendingBuys: 0, submittedBuys: 0, reservedBuys: 0,
     workingSells: 0, pendingSells: 0, reservedSells: 0,
     unknownOrders: [],
+    sharesKnown: false, heldShares: 0, workingSellShares: 0, pendingSellShares: 0, reservedSellShares: 0,
   }
 }
 
-/** A position as the paths read it. `value` is the absolute market value. */
-export interface ExposurePosition { symbol: string; value: number }
+/** A position as the paths read it. `value` is the absolute market value; `shares` is SIGNED. */
+export interface ExposurePosition { symbol: string; value: number; shares?: number }
 
 /** A working order, as loosely as any of the three paths can describe one. */
 export interface ExposureOrder {
@@ -78,6 +90,8 @@ export interface ExposureOrder {
   side?: unknown
   notional?: unknown
   qty?: unknown
+  /** Shares already filled on this order, so the UNFILLED remainder can be counted (item 3). */
+  filled_qty?: unknown
   limit_price?: unknown
   filled_avg_price?: unknown
 }
@@ -110,12 +124,19 @@ export function buildSymbolExposure(input: {
   submitted?: { symbol: string; side: 'buy' | 'sell'; notional: number; orderId?: string | null }[]
   /** Reservations persisted across restarts. */
   reservations?: OrderReservation[]
+  /** True when the caller supplied SIGNED share quantities, enabling share-based sell eligibility. */
+  sharesKnown?: boolean
 }): SymbolExposure {
   const out = emptyExposure(input.symbol)
   const hit = bareSymbol(input.symbol)
+  out.sharesKnown = !!input.sharesKnown
+  const shareOf = (q: unknown): number => { const n = Number(q); return Number.isFinite(n) ? n : 0 }
 
   for (const p of input.positions ?? []) {
-    if (sameSymbol(String(p.symbol ?? ''), hit)) out.held += Math.abs(Number(p.value))
+    if (sameSymbol(String(p.symbol ?? ''), hit)) {
+      out.held += Math.abs(Number(p.value))
+      if (out.sharesKnown) out.heldShares += shareOf(p.shares) // signed: long +, short −
+    }
   }
   for (const o of input.orders ?? []) {
     if (!sameSymbol(String(o.symbol ?? ''), hit)) continue
@@ -128,12 +149,16 @@ export function buildSymbolExposure(input: {
       continue
     }
     if (side === 'buy') out.workingBuys += value
-    else out.workingSells += value
+    else {
+      out.workingSells += value
+      // Only the UNFILLED remainder is still committed to selling (item 3).
+      if (out.sharesKnown) out.workingSellShares += Math.max(0, Math.abs(shareOf(o.qty)) - Math.abs(shareOf(o.filled_qty)))
+    }
   }
   for (const i of input.intents ?? []) {
     if (i.spent || !sameSymbol(String(i.symbol ?? ''), hit)) continue
     const value = Math.abs(Number(i.notional))
-    if (i.side === 'sell') out.pendingSells += value
+    if (i.side === 'sell') { out.pendingSells += value; if (out.sharesKnown) out.pendingSellShares += Math.abs(shareOf((i as { qty?: unknown }).qty)) }
     else out.pendingBuys += value
   }
   for (const s of input.submitted ?? []) {
@@ -148,10 +173,19 @@ export function buildSymbolExposure(input: {
   for (const r of input.reservations ?? []) {
     if (!sameSymbol(String(r.symbol ?? ''), hit)) continue
     const value = Math.abs(Number(r.notional))
-    if (r.side === 'sell') out.reservedSells += value
+    if (r.side === 'sell') { out.reservedSells += value; if (out.sharesKnown) out.reservedSellShares += Math.abs(shareOf(r.qty)) }
     else out.reservedBuys += value
   }
   return out
+}
+
+/**
+ * Shares still free to sell, by SIGNED quantity (item 3): a long holding, less every sell share
+ * already working (unfilled remainder), unsent or reserved. A flat or SHORT position has zero — a
+ * sell against it is growth, never an exit, so it can never be "reducing".
+ */
+export function sellableShares(e: SymbolExposure): number {
+  return Math.max(0, e.heldShares) - (e.workingSellShares + e.pendingSellShares + e.reservedSellShares)
 }
 
 /** Everything that will be committed on the symbol if this order is sent, before this order. */
@@ -190,8 +224,16 @@ export function projectedExposure(e: SymbolExposure, side: 'buy' | 'sell', notio
  * growth, not an exit. This is the fix for two concurrent sells of the same holding both being
  * treated as reductions.
  */
-export function isReducing(e: SymbolExposure, side: 'buy' | 'sell', notional: number): boolean {
+export function isReducing(e: SymbolExposure, side: 'buy' | 'sell', notional: number, qty?: number | null): boolean {
   if (side !== 'sell') return false
+  // Share-based when the caller gave signed quantities (item 3): a sell is an exit only when the
+  // net LONG shares, less every sell share already committed, cover this order's shares. A short or
+  // flat position has no sellable shares, so a sell against it is growth and never reducing.
+  if (e.sharesKnown && qty !== null && qty !== undefined && Number.isFinite(qty)) {
+    if (!(e.heldShares > 0)) return false
+    return Math.abs(Number(qty)) <= sellableShares(e) + 1e-9
+  }
+  // Dollar fallback for a path that cannot supply share quantities.
   if (!(e.held > 0)) return false
   const n = Math.abs(Number(notional))
   if (!Number.isFinite(n)) return false

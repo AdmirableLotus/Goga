@@ -17,6 +17,7 @@ import type { OrderReservation, RiskSnapshot } from '../risk/state'
 import { AMBIGUOUS_SETTLE_MS, classifyError, classifyResponse } from '../risk/ambiguity'
 import { captureInstant } from '../risk/clock'
 import { orderQuantityString, validateNotional, validateQuantity } from '../risk/quantities'
+import { ensureReconciled, performReconcile } from '../risk/reconcileGate'
 import { LogService } from '../logs'
 import crypto from 'crypto'
 
@@ -63,8 +64,13 @@ const log = () => LogService.getInstance()
 /** Paper only, by construction. There is no parameter that changes this. */
 const PAPER = 'paper' as const
 
+let venueHttp: typeof fetch | undefined
+/** Test-only seam: point the venue's Alpaca client at a fake fetch so the send path can be driven
+ * end-to-end with no network. Production leaves it undefined, so the client uses the real fetch. */
+export function __setVenueHttpForTests(h?: typeof fetch): void { venueHttp = h }
+
 function client(): AlpacaClient {
-  return new AlpacaClient(() => paperKeys())
+  return new AlpacaClient(() => paperKeys(), venueHttp)
 }
 
 export interface AlpacaRead {
@@ -384,6 +390,14 @@ async function sendAlpacaOrderLocked(ticketId: string): Promise<{ ok: boolean; m
     // Read at the last instant, after the account reads, with no await before the decision.
     const read = readStateResult()
     const l = effectiveLimits()
+    // Shared reconciliation prerequisite (item 6): the venue path honours the same per-mode gate as
+    // the broker door and the practice desk. Fails closed — nothing is sent until a reconcile lands.
+    const gate = await ensureReconciled('paper', () => performReconcile('paper', client(), riskStateStore()))
+    if (!gate.ok) {
+      const message = `Refused before sending — ${gate.message}`
+      recordVenueEvent('alpaca-paper', 'refused', message)
+      return { ok: false, message, venueOrderId: null, refusedByGate: false }
+    }
     const reservations = readReservations(riskStateStore(), 'paper')
     const openOrderViews = openOrders.map(o => ({
       symbol: o.symbol, side: o.side, notional: o.notional === null ? null : Number(o.notional),

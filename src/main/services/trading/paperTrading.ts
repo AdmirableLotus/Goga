@@ -10,6 +10,8 @@ import {
   attachOrderId, describeReconcile, markReservationAmbiguous, newReservation,
   readReservations, releaseReservation, reserveBeforeSend,
 } from '../risk/reservations'
+import { ensureReconciled, performReconcile } from '../risk/reconcileGate'
+import { AlpacaClient } from '../broker/client'
 import { AMBIGUOUS_SETTLE_MS, classifyError, classifyResponse } from '../risk/ambiguity'
 import { captureInstant } from '../risk/clock'
 import { orderQuantityString, validateNotional, validateQuantity } from '../risk/quantities'
@@ -229,6 +231,12 @@ export class PaperTrading {
   async closePosition(symbol: string, reason: string): Promise<string> {
     const inst = instrument(symbol)
     if (inst.market === 'forex') return this.fxClose(inst.symbol, reason)
+    // The real broker close (DELETE /positions below) follows the shared safety controls: it does
+    // NOT bypass the kill switch, and it refuses when the risk state cannot be read. It is exempt
+    // only from the GROWTH caps — a close reduces exposure — never from the halt.
+    const guard = readStateResult()
+    if (!guard.ok) throw new Error(`Position not closed — Goga's risk state could not be read (${guard.problem}); clear the problem first.`)
+    if (guard.state.halted) throw new Error(`Position not closed — the kill switch is on (${guard.state.haltReason ?? 'engaged'}). Clear the kill switch first.`)
     const sym = inst.symbol
     const bare = sym.replace('/', '')
     const held = (await this.alpaca('/positions') as { symbol: string; qty: string; current_price: string }[])
@@ -309,6 +317,12 @@ export class PaperTrading {
       const n = validateNotional(req.notional, symbol)
       if (!n.ok) throw new Error(`Order not placed — ${n.problem}`)
     }
+    // Shared reconciliation prerequisite (item 6): the automatic trader reaches the broker through
+    // this path, so it must see a successful, persisted reconcile for the paper account before it
+    // sends — the same gate the broker door and the venue use. Fails closed.
+    const gate = await ensureReconciled('paper', () => performReconcile('paper', new AlpacaClient(() => this.deps.keys(), this.deps.http ?? fetch), riskStateStore()))
+    if (!gate.ok) throw new Error(`Order not placed — ${gate.message}`)
+
     // Every buy already working or prepared on this symbol counts against the cap, and anything
     // this process just sent or reserved across a restart does too.
     const reservations = readReservations(riskStateStore(), 'paper')
@@ -393,11 +407,35 @@ export class PaperTrading {
     noteSubmission(symbol, req.side, orderValueNow, Date.now(), placed.id)
     let note = ''
     if (crypto && req.side === 'buy' && req.stopPrice) {
-      try {
-        const qty = req.qty ?? await this.filledQty(placed.id)
-        await this.alpaca('/orders', 'POST', { symbol, side: 'sell', type: 'stop_limit', time_in_force: 'gtc', qty: String(qty), stop_price: String(req.stopPrice), limit_price: String((req.stopPrice * 0.995).toFixed(2)) })
-        note = ` A stop order at ${req.stopPrice} protects it.`
-      } catch (err) { note = ` The stop order could not be placed (${(err as Error).message}) — watch it by hand.` }
+      // The separately-submitted crypto protective stop is a real broker order, so it follows the
+      // shared controls: it does NOT bypass the kill switch, it is reserved before it is sent, and
+      // an unclear answer is held ambiguous rather than retried.
+      const guard = readStateResult()
+      if (!guard.ok || guard.state.halted) {
+        note = ` A protective stop was NOT placed (${guard.ok ? `the kill switch is on: ${guard.state.haltReason ?? 'engaged'}` : 'the risk state could not be read'}) — protect it by hand.`
+      } else {
+        try {
+          const qty = req.qty ?? await this.filledQty(placed.id)
+          const stopClientId = randomUUID()
+          const stopReservation = newReservation({ mode: 'paper', symbol, side: 'sell', notional: Math.abs(Number(qty)) * req.stopPrice, qty: Number(qty), clientOrderId: stopClientId })
+          const reservedStop = reserveBeforeSend(store, stopReservation)
+          if (!reservedStop.ok) {
+            note = ` The protective stop was not placed (${reservedStop.problem}) — protect it by hand.`
+          } else {
+            const stopBody = { symbol, side: 'sell', type: 'stop_limit', time_in_force: 'gtc', qty: orderQuantityString(Number(qty)), stop_price: String(req.stopPrice), limit_price: String((req.stopPrice * 0.995).toFixed(2)), client_order_id: stopClientId }
+            try {
+              const stopResp = await this.alpaca('/orders', 'POST', stopBody)
+              const stopOutcome = classifyResponse(stopResp, { symbol, side: 'sell', qty: Number(qty), notional: null, clientOrderId: stopClientId })
+              if (stopOutcome.kind === 'placed') { attachOrderId(store, stopReservation.id, stopOutcome.orderId); note = ` A stop order at ${req.stopPrice} protects it.` }
+              else { markReservationAmbiguous(store, stopReservation.id, stopOutcome.reason); note = ` The protective stop's outcome is UNKNOWN (${stopOutcome.reason}); it is held ambiguous and resolved by reading the broker — check it by hand.` }
+            } catch (err) {
+              const outcome = classifyError(err)
+              if (outcome.kind === 'refused') { releaseReservation(store, stopReservation.id); note = ` The stop order was refused (${(err as Error).message}) — protect it by hand.` }
+              else { const why = outcome.kind === 'ambiguous' ? outcome.reason : String(err); markReservationAmbiguous(store, stopReservation.id, why); note = ` The protective stop's outcome is UNKNOWN (${why}); it is held ambiguous — check it by hand.` }
+            }
+          }
+        } catch (err) { note = ` The stop order could not be placed (${(err as Error).message}) — watch it by hand.` }
+      }
     }
     const qty = Number(placed.qty ?? 0) || req.qty || 0
     this.writeJournal({ time: new Date().toISOString(), symbol, side: req.side, qty, price: priceNow, stop: req.stopPrice, target: req.takeProfit, reason: req.reason, orderId: placed.id, status: String(placed.status ?? 'submitted') })

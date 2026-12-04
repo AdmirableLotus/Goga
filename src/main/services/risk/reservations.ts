@@ -1,6 +1,6 @@
 import crypto from 'crypto'
-import { classifyOrderStatus, isTerminal, resolveFromBroker, type BrokerOrderRecord, type OrderLifecycle, type Resolution } from './ambiguity'
-import { ageOf, captureInstant, parseInstant, type Instant } from './clock'
+import { classifyOrderStatus, isTerminal, type BrokerOrderRecord, type OrderLifecycle, type Resolution } from './ambiguity'
+import { parseInstant, type Instant } from './clock'
 import type { OrderReservation, RiskSnapshot, RiskStateStore } from './state'
 
 /**
@@ -104,7 +104,17 @@ export function reserveBeforeSend(store: RiskStateStore, reservation: OrderReser
     }
   }
   const kept = (read.state.reservations ?? []).filter(x => x.id !== reservation.id)
-  const next = [...kept, reservation].slice(-MAX_RESERVATIONS)
+  // Never silently discard an active commitment to make room (item 1): if this mode's reservation
+  // book is already full of unresolved commitments, refuse and send nothing rather than drop the
+  // oldest, which would leave a real order uncounted.
+  const activeInMode = kept.filter(x => x.mode === reservation.mode).length
+  if (activeInMode >= MAX_RESERVATIONS) {
+    return {
+      ok: false,
+      problem: `there are already ${activeInMode} unresolved ${reservation.mode} reservations (the safety limit), so a new one cannot be recorded without discarding a live commitment — nothing was sent. Let reconciliation clear the resolved ones first.`,
+    }
+  }
+  const next = [...kept, reservation]
   try {
     store.commit({ ...read.state, reservations: next })
   } catch (err) {
@@ -221,18 +231,23 @@ export type ClientOrderLookup = (clientOrderId: string) => Promise<BrokerOrderRe
 export async function reconcileReservations(
   store: RiskStateStore,
   orders: OpenOrderLike[],
-  opts: { now?: Date; graceMs?: number; mode?: 'paper' | 'live'; lookupByClientId?: ClientOrderLookup } = {},
+  opts: { now?: Date; mode?: 'paper' | 'live'; lookupByClientId?: ClientOrderLookup } = {},
 ): Promise<ReconcileResult | { ok: false; problem: string }> {
   const read = store.read()
   if (!read.ok) return { ok: false, problem: read.problem }
   const now = opts.now ?? new Date()
-  const grace = opts.graceMs ?? IN_FLIGHT_GRACE_MS
   const mode = opts.mode ?? 'paper'
 
+  // Index the broker's records by BOTH identities, with lifecycle. These are THIS mode's/account's
+  // orders only; other-mode reservations are never judged against them.
   const byId = new Map<string, { order: OpenOrderLike; life: OrderLifecycle }>()
+  const byClientId = new Map<string, { order: OpenOrderLike; life: OrderLifecycle }>()
   for (const o of orders) {
+    const life = classifyOrderStatus(o?.status)
     const id = String(o?.id ?? '')
-    if (id) byId.set(id, { order: o, life: classifyOrderStatus(o?.status) })
+    if (id) byId.set(id, { order: o, life })
+    const cid = o?.client_order_id === undefined || o?.client_order_id === null ? '' : String(o.client_order_id)
+    if (cid) byClientId.set(cid, { order: o, life })
   }
 
   const released: string[] = []
@@ -243,58 +258,50 @@ export async function reconcileReservations(
   const survivors: OrderReservation[] = []
 
   for (const r of read.state.reservations ?? []) {
-    // ── An ambiguous reservation: resolved ONLY by definitive broker evidence, never by time. ──
-    if (r.state === 'ambiguous') {
-      const match = resolveFromBroker({ ...r }, orders as BrokerOrderRecord[])
-      if (match.resolution === 'placed') {
-        const life = classifyOrderStatus(match.order?.status)
-        if (isTerminal(life)) { resolvedPlaced.push(r.id); released.push(r.id); continue } // filled → position; dead → gone
-        resolvedPlaced.push(r.id)
-        survivors.push({ ...r, orderId: String(match.order?.id ?? r.orderId ?? '') || r.orderId, state: 'held', ambiguousReason: null })
+    // Reservations for ANOTHER account/mode are not this reconcile's business: carry them through
+    // untouched (item 2 — reconcile only within the correct mode). A paper reconcile must never
+    // release a live reservation just because it is absent from the paper order list.
+    if (r.mode !== mode) { survivors.push(r); continue }
+
+    const wasAmbiguous = r.state === 'ambiguous'
+    const keepHeld = (orderId: string) => {
+      (wasAmbiguous ? resolvedPlaced : kept).push(r.id)
+      survivors.push({ ...r, orderId: orderId || r.orderId, state: 'held', ambiguousReason: null })
+    }
+
+    // 1) EXACT-identity match in the records to hand (item 2): our broker order id, or the durable
+    //    client order id we sent. Symbol/side/size similarity is never used.
+    const m = (r.orderId ? byId.get(r.orderId) : undefined) ?? (r.clientOrderId ? byClientId.get(r.clientOrderId) : undefined)
+    if (m) {
+      const orderId = String(m.order?.id ?? r.orderId ?? '') || (r.orderId ?? '')
+      if (isTerminal(m.life)) { released.push(r.id); if (wasAmbiguous) resolvedPlaced.push(r.id); continue } // filled → position; dead → gone
+      keepHeld(orderId)
+      continue
+    }
+
+    // 2) Not matched by identity in the records to hand. NEVER release on elapsed time or on mere
+    //    absence from a (possibly truncated / paginated) list — resolve DEFINITIVELY by the durable
+    //    client order id. This also recovers a crash between reserve, send and acknowledgement.
+    if (r.clientOrderId && opts.lookupByClientId) {
+      let looked: BrokerOrderRecord | null | 'unknown'
+      try { looked = await opts.lookupByClientId(r.clientOrderId) } catch { looked = 'unknown' }
+      if (looked === null) { resolvedNotPlaced.push(r.id); released.push(r.id); continue } // a definitive 404 — never placed
+      if (looked && looked !== 'unknown') {
+        if (isTerminal(classifyOrderStatus(looked.status))) { released.push(r.id); if (wasAmbiguous) resolvedPlaced.push(r.id); continue }
+        keepHeld(String(looked.id ?? r.orderId ?? '') || (r.orderId ?? ''))
         continue
       }
-      // Not in the records to hand. Ask the broker definitively, by the durable client order id.
-      if (r.clientOrderId && opts.lookupByClientId) {
-        let looked: BrokerOrderRecord | null | 'unknown'
-        try { looked = await opts.lookupByClientId(r.clientOrderId) } catch { looked = 'unknown' }
-        if (looked === null) { resolvedNotPlaced.push(r.id); released.push(r.id); continue } // a definitive 404
-        if (looked && looked !== 'unknown') {
-          const life = classifyOrderStatus(looked.status)
-          if (isTerminal(life)) { resolvedPlaced.push(r.id); released.push(r.id); continue }
-          resolvedPlaced.push(r.id)
-          survivors.push({ ...r, orderId: String(looked.id ?? r.orderId ?? '') || r.orderId, state: 'held', ambiguousReason: null })
-          continue
-        }
-        // 'unknown': the broker could not be reached. Fail closed — keep it ambiguous.
-      }
-      stillAmbiguous.push(r.id)
-      survivors.push(r)
-      continue
+      // 'unknown': the broker could not be reached. Fail closed — keep it exactly as it was.
     }
 
-    // ── A held reservation the broker still lists. Keep it only while the order is WORKING. ──
-    const hit = r.orderId ? byId.get(r.orderId) : undefined
-    if (hit) {
-      if (isTerminal(hit.life)) { released.push(r.id); continue } // filled (now a position) or dead
-      kept.push(r.id); survivors.push({ ...r, state: 'held' }); continue
-    }
-
-    // ── A held reservation with no broker id yet: the send may still be in flight, for a bounded
-    //    time measured on the monotonic clock so a wall-clock jump cannot extend or cut it. ──
-    if (!r.orderId) {
-      const age = ageOf(r.at, { now: captureInstant(now), staleMs: Number.POSITIVE_INFINITY, what: 'the reservation time' })
-      if (age.ok && age.ageMs < grace) { kept.push(r.id); survivors.push(r); continue }
-      released.push(r.id)
-      continue
-    }
-
-    // ── A held reservation WITH an order id the broker's full set does not list at all: a
-    //    successful read that omits a known order id means the order is no longer live. ──
-    released.push(r.id)
+    // 3) No definitive answer (broker unreachable, or no client order id / lookup to use): KEEP it,
+    //    counted and un-resendable. Time and list-absence never release a commitment (items 1 & 2).
+    (wasAmbiguous ? stillAmbiguous : kept).push(r.id)
+    survivors.push(r)
   }
 
   // Orders the broker lists that Goga has no reservation for: counted from now on — but only while
-  // they are WORKING, and never as a size-less NaN-valued reservation.
+  // they are WORKING, labelled with the ACTUAL mode, and never as a size-less NaN-valued reservation.
   let added = 0
   const known = new Set(survivors.map(r => r.orderId).filter((x): x is string => !!x))
   for (const [id, { order: o, life }] of byId) {
@@ -326,7 +333,9 @@ export async function reconcileReservations(
     added++
   }
 
-  const next: RiskSnapshot = { ...read.state, reservations: survivors.slice(-MAX_RESERVATIONS) }
+  // No silent discard (item 1): every survivor is an active commitment or a live broker order, so
+  // the book is kept whole rather than sliced to a cap. Growth is bounded at reserve time instead.
+  const next: RiskSnapshot = { ...read.state, reservations: survivors }
   try {
     store.commit(next)
   } catch (err) {

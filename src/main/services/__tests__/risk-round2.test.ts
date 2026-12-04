@@ -393,37 +393,56 @@ describe('5 — order reservations survive a restart and are reconciled with bro
     expect(persisted.state.reservations![0]).toMatchObject({ orderId: 'ord-1', symbol: 'AAPL', side: 'buy' })
   })
 
-  it('reconcile: an order no longer open is released, one still open is kept, an unknown open order is added', async () => {
-    // Imported dynamically: at cc69ee1 there is no such module, and this test must fail on the
-    // assertion rather than on a module-load error that would hide every other test in the file.
-    let mod: Record<string, unknown> = {}
-    try { mod = await import('../risk/reservations') as unknown as Record<string, unknown> } catch { mod = {} }
-    const reconcile = mod.reconcileReservations as
-      | ((store: unknown, open: unknown[], opts?: unknown) => Promise<{ ok: true; released: string[]; kept: string[]; added: number } | { ok: false }>)
-      | undefined
+  it('reconcile: a listed order is kept, an absent one is released ONLY via a definitive 404 lookup, an unknown open order is added', async () => {
+    const mod = await import('../risk/reservations')
+    const reconcile = mod.reconcileReservations
     expect(typeof reconcile).toBe('function')
     const store = new RiskStateStore({ file: stateFile() })
     const first = store.read()
     if (!first.ok) throw new Error('expected a state')
     // Three reservations from before the restart; the broker now lists only the first and a new one.
+    // r2/r3 are absent from the list — which is NOT enough to release them (could be pagination);
+    // they are released only because the definitive by-client-order-id lookup returns 404.
     store.commit({
       ...first.state,
       reservations: [
-        { id: 'r1', orderId: 'o1', mode: 'paper', symbol: 'AAPL', side: 'buy', notional: 500, at: new Date().toISOString() },
-        { id: 'r2', orderId: 'o2', mode: 'paper', symbol: 'MSFT', side: 'buy', notional: 500, at: new Date().toISOString() },
-        { id: 'r3', orderId: 'o3', mode: 'paper', symbol: 'NVDA', side: 'sell', notional: 200, at: new Date().toISOString() },
+        { id: 'r1', orderId: 'o1', clientOrderId: 'c1', mode: 'paper', symbol: 'AAPL', side: 'buy', notional: 500, at: new Date().toISOString() },
+        { id: 'r2', orderId: 'o2', clientOrderId: 'c2', mode: 'paper', symbol: 'MSFT', side: 'buy', notional: 500, at: new Date().toISOString() },
+        { id: 'r3', orderId: 'o3', clientOrderId: 'c3', mode: 'paper', symbol: 'NVDA', side: 'sell', notional: 200, at: new Date().toISOString() },
       ],
     } as never)
-    const out = await reconcile!(store, [
-      { id: 'o1', symbol: 'AAPL', side: 'buy', notional: '500', qty: null, limit_price: null, filled_avg_price: null, status: 'new' },
-      { id: 'o9', symbol: 'TSLA', side: 'buy', notional: '700', qty: null, limit_price: null, filled_avg_price: null, status: 'new' },
-    ]) as { ok: true; released: string[]; kept: string[]; added: number }
+    const lookupByClientId = async (cid: string) => (cid === 'c1' ? { id: 'o1', status: 'new' } : null) // c2/c3 -> 404
+    const out = await reconcile(store, [
+      { id: 'o1', client_order_id: 'c1', symbol: 'AAPL', side: 'buy', notional: '500', qty: null, limit_price: null, filled_avg_price: null, status: 'new' },
+      { id: 'o9', client_order_id: 'c9', symbol: 'TSLA', side: 'buy', notional: '700', qty: null, limit_price: null, filled_avg_price: null, status: 'new' },
+    ], { lookupByClientId })
+    if (!out.ok) throw new Error('expected ok')
     expect(out.released.sort()).toEqual(['r2', 'r3'])
     expect(out.kept).toEqual(['r1'])
     expect(out.added).toBe(1)
     const after = store.read()
     if (!after.ok) throw new Error('expected a state after reconcile')
     expect(after.state.reservations.map(r => r.orderId).sort()).toEqual(['o1', 'o9'])
+  })
+
+  it('reconcile leaves OTHER-mode reservations untouched (a paper reconcile never releases a live one)', async () => {
+    const { reconcileReservations } = await import('../risk/reservations')
+    const store = new RiskStateStore({ file: stateFile() })
+    const first = store.read()
+    if (!first.ok) throw new Error('expected a state')
+    store.commit({
+      ...first.state,
+      reservations: [
+        { id: 'live1', orderId: 'L1', clientOrderId: 'lc1', mode: 'live', symbol: 'AAPL', side: 'buy', notional: 500, at: new Date().toISOString() },
+      ],
+    } as never)
+    // A paper reconcile with an empty paper book and a lookup that would 404 everything.
+    const out = await reconcileReservations(store, [], { mode: 'paper', lookupByClientId: async () => null })
+    if (!out.ok) throw new Error('expected ok')
+    expect(out.released).toHaveLength(0)
+    const after = store.read()
+    if (!after.ok) throw new Error('expected a state')
+    expect(after.state.reservations.map(r => r.id)).toEqual(['live1']) // the live reservation survives
   })
 
   it('reconcile is status-aware: a FILLED order releases its reservation (now a position), not kept', async () => {

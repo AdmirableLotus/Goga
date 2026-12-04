@@ -81,9 +81,14 @@ describe('W-01 item 3 — resolveFromBroker matches on EVIDENCE only, never on e
     expect(resolveFromBroker(reservation(), orders).resolution).toBe('placed')
   })
 
-  it('a same symbol/side/quantity order submitted around the send time is placed', () => {
-    const orders: BrokerOrderRecord[] = [{ id: 'ord-9', symbol: 'AAPL', side: 'buy', qty: '5', submitted_at: '2026-12-03T12:00:00.000Z' }]
-    expect(resolveFromBroker(reservation({ clientOrderId: null }), orders).resolution).toBe('placed')
+  it('our own broker order id in the records is placed (exact identity)', () => {
+    const orders: BrokerOrderRecord[] = [{ id: 'ord-9', symbol: 'AAPL', side: 'buy', qty: '5' }]
+    expect(resolveFromBroker(reservation({ clientOrderId: null, orderId: 'ord-9' }), orders).resolution).toBe('placed')
+  })
+
+  it('a same symbol/side/quantity order that does NOT match by id is UNRESOLVED — similarity is not proof (item 2)', () => {
+    const orders: BrokerOrderRecord[] = [{ id: 'someone-else', symbol: 'AAPL', side: 'buy', qty: '5', submitted_at: '2026-12-03T12:00:00.000Z' }]
+    expect(resolveFromBroker(reservation({ clientOrderId: null, orderId: null }), orders).resolution).toBe('unresolved')
   })
 
   it('nothing found is UNRESOLVED — and stays unresolved no matter how much time has passed', () => {

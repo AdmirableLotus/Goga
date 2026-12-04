@@ -24,6 +24,39 @@
 /** A small tolerance for clock skew between the wall clock and the monotonic clock. */
 export const CLOCK_SKEW_MS = 2_000
 
+/**
+ * How old a piece of market data may be before it is treated as stale. ~6 days clears a long holiday
+ * weekend of closed daily bars while still catching data that is genuinely weeks old (a delisted or
+ * halted symbol, or a data-feed outage returning an old bar).
+ */
+export const MARKET_DATA_MAX_AGE_MS = 6 * 86_400_000
+
+/**
+ * Whether a market-data timestamp is too old (or in the future) to size an order against. Unlike
+ * `parseInstant`/`ageOf`, this is LENIENT about format on purpose: a daily bar's `t` is a date or a
+ * zone-less datetime, not the strict ISO Goga itself writes. The point is to catch "an old daily bar
+ * fetched just now is still old market data" — the time of the DATA, not the time of the fetch.
+ */
+export function marketDataStale(
+  timestamp: unknown,
+  opts: { now?: number; maxMs?: number } = {},
+): { stale: boolean; ageMs: number; message: string } {
+  const now = opts.now ?? Date.now()
+  const max = opts.maxMs ?? MARKET_DATA_MAX_AGE_MS
+  const ms = Date.parse(String(timestamp ?? ''))
+  if (!Number.isFinite(ms)) {
+    return { stale: true, ageMs: Number.NaN, message: `the market-data timestamp ("${String(timestamp)}") could not be read, so its freshness is unknown` }
+  }
+  const age = now - ms
+  if (age > max) {
+    return { stale: true, ageMs: age, message: `the latest price is ${Math.round(age / 86_400_000)} day(s) old, past the ${Math.round(max / 86_400_000)}-day freshness limit — this is stale market data` }
+  }
+  if (age < -max) {
+    return { stale: true, ageMs: age, message: 'the market-data timestamp is in the future, so it cannot be trusted' }
+  }
+  return { stale: false, ageMs: Math.max(0, age), message: 'fresh' }
+}
+
 /** An instant from one clock reading: the wall time, and the monotonic reading taken with it. */
 export interface Instant {
   /** ISO-8601 UTC, millisecond precision, always ending `Z`. */

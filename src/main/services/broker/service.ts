@@ -15,11 +15,12 @@ import { persistIntent, markIntentSpent, liveIntents } from '../risk/intents'
 import { buildSymbolExposure, committedBefore } from '../risk/exposure'
 import { noteSubmission, recentSubmissions } from '../risk/recentSubmissions'
 import {
-  addReservation, attachOrderId, describeReconcile, markReservationAmbiguous, newReservation,
-  readReservations, reconcileReservations, releaseReservation, reserveBeforeSend,
+  attachOrderId, markReservationAmbiguous, newReservation,
+  readReservations, releaseReservation, reserveBeforeSend,
 } from '../risk/reservations'
+import { ensureReconciled as gateEnsureReconciled, markReconciled, performReconcile } from '../risk/reconcileGate'
 import { AMBIGUOUS_SETTLE_MS, classifyError, classifyResponse } from '../risk/ambiguity'
-import { captureInstant } from '../risk/clock'
+import { captureInstant, marketDataStale } from '../risk/clock'
 import { orderQuantityString, validateQuantity } from '../risk/quantities'
 import { withSubmissionLock } from '../risk/submissionQueue'
 import type { RiskSnapshot } from '../risk/state'
@@ -64,27 +65,17 @@ function modeKeys(mode: BrokerMode) {
 export class BrokerService {
   constructor(private http: typeof fetch = fetch) {}
 
-  /**
-   * Whether a reservation reconcile has SUCCESSFULLY landed since this process started, per mode.
-   * Until it has, new submissions are blocked (T-094): a reconcile whose write failed, or that
-   * never ran, must not be papered over by trading on an un-reconciled reservation book.
-   */
-  private reconciled: Record<BrokerMode, boolean> = { paper: false, live: false }
-
   private client(mode: BrokerMode): AlpacaClient {
     return new AlpacaClient(() => modeKeys(mode), this.http)
   }
 
   /**
-   * The submission gate for T-094: ensure a reconcile has landed for this mode before anything is
-   * sent. If one has not, run it now; if it still cannot be completed and persisted, the caller
-   * must refuse the order. Fails closed — a broker that cannot be read, or a state that cannot be
-   * written, both leave `ok: false`.
+   * The submission gate for T-094, via the SHARED reconcile gate (item 6) so the broker, the
+   * practice desk and the venue all honour the same per-mode prerequisite. Ensures a reconcile has
+   * landed for this mode before anything is sent; fails closed when it cannot complete and persist.
    */
   private async ensureReconciled(mode: BrokerMode): Promise<{ ok: boolean; message: string }> {
-    if (this.reconciled[mode]) return { ok: true, message: 'already reconciled' }
-    const out = await this.reconcileOrderReservations(mode)
-    return { ok: out.ok, message: out.message }
+    return gateEnsureReconciled(mode, () => this.reconcileOrderReservations(mode))
   }
 
   state(): RiskState { return readState() }
@@ -400,10 +391,11 @@ export class BrokerService {
     let equity = 0
     let buyingPower = 0
     let dayPnlPct = 0
-    let positions: { symbol: string; value: number; side: string }[] = []
-    let openOrders: { symbol: string; side: string; notional: number | null; qty: number | null; limit_price: number | null; filled_avg_price: number | null }[] = []
+    let positions: { symbol: string; value: number; side: string; shares: number }[] = []
+    let openOrders: { symbol: string; side: string; notional: number | null; qty: number | null; filled_qty: number | null; limit_price: number | null; filled_avg_price: number | null }[] = []
     let openOrderNotional = 0
     let priceNow = Number.NaN
+    let barTime: unknown = null
     const snapshotAt = captureInstant()
     try {
       const [account, held, working] = await Promise.all([
@@ -415,10 +407,12 @@ export class BrokerService {
       // A last_equity that is absent or zero means today's change cannot be computed. That is not
       // "flat": it is unknown, and NaN below makes the daily-loss check refuse by name.
       dayPnlPct = lastEquity > 0 ? (equity / lastEquity - 1) * 100 : Number.NaN
-      positions = held.map(p => ({ symbol: p.symbol, value: Math.abs(Number(p.market_value) || 0), side: String(p.side ?? 'long') }))
+      positions = held.map(p => ({ symbol: p.symbol, value: Math.abs(Number(p.market_value) || 0), side: String(p.side ?? 'long'), shares: Number(p.qty) }))
       openOrders = working.map(o => ({
         symbol: o.symbol, side: o.side, notional: o.notional === null ? null : Number(o.notional),
-        qty: o.qty === null ? null : Number(o.qty), limit_price: o.limit_price === null ? null : Number(o.limit_price),
+        qty: o.qty === null ? null : Number(o.qty),
+        filled_qty: o.filled_qty === null || o.filled_qty === undefined ? null : Number(o.filled_qty),
+        limit_price: o.limit_price === null ? null : Number(o.limit_price),
         filled_avg_price: o.filled_avg_price === null ? null : Number(o.filled_avg_price),
       }))
       openOrderNotional = openOrders.reduce((s, o) => {
@@ -435,11 +429,14 @@ export class BrokerService {
       if (i.qty !== null) {
         try {
           const bars = await this.client(i.mode).dailyBars(i.symbol, 5)
-          priceNow = Number(bars[bars.length - 1]?.c ?? 0)
+          const lastBar = bars[bars.length - 1]
+          priceNow = Number(lastBar?.c ?? 0)
+          barTime = lastBar?.t ?? null
         } catch { /* tried again below, then refused */ }
         if (!(priceNow > 0)) {
           const raw = held.find(p => p.symbol.replace('/', '') === i.symbol.replace('/', ''))
           priceNow = Number(raw?.current_price ?? 0) || Number.NaN
+          barTime = null // the position's current_price is real-time, not a dated bar
         }
       }
       // The clock for every staleness bound below starts when the figures were read. It carries a
@@ -453,6 +450,15 @@ export class BrokerService {
         `the price of ${i.symbol} could not be read at submission, so this order cannot be sized against the limits`
         + ' — nothing was sent. The price used when it was prepared is deliberately not reused.',
       )
+    }
+
+    // Validate the market data's OWN timestamp, not just that it was fetched now: an old daily bar
+    // fetched a moment ago is still old market data, and sizing a share order on it is unsafe.
+    if (i.qty !== null && barTime !== null) {
+      const freshness = marketDataStale(barTime)
+      if (freshness.stale) {
+        return refuse(`the price of ${i.symbol} comes from stale market data — ${freshness.message}; nothing was sent`)
+      }
     }
 
     // T-094 submission gate: the reservation book must be reconciled with the broker (and that
@@ -473,11 +479,12 @@ export class BrokerService {
     const reservations = readReservations(riskStateStore(), i.mode)
     const exposure = buildSymbolExposure({
       symbol: i.symbol,
-      positions: positions.map(p => ({ symbol: p.symbol, value: p.value })),
+      positions: positions.map(p => ({ symbol: p.symbol, value: p.value, shares: p.shares })),
       orders: openOrders,
       intents: liveIntents().filter(x => x.id !== i.id),
       submitted: recentSubmissions(),
       reservations,
+      sharesKnown: true,
     })
 
     const check = {
@@ -487,7 +494,7 @@ export class BrokerService {
       limits: l.merged, positionCaps: l.positionCaps, orderCaps: l.orderCaps,
       state: stateRead.ok ? toFinalState(stateRead.state) : null,
       stateProblem: stateRead.ok ? null : stateRead.problem,
-      today: tradingDay(), snapshotAsOf: snapshotAt, qty: sentQty, integerShares: true,
+      today: tradingDay(), snapshotAsOf: snapshotAt, qty: sentQty, integerShares: true, sharesKnown: true,
       intentId: i.id,
       exposure,
       openOrders, intents: liveIntents().filter(x => x.id !== i.id), reservations,
@@ -616,41 +623,16 @@ export class BrokerService {
    */
   async reconcileOrderReservations(mode: BrokerMode = 'paper'): Promise<{ ok: boolean; message: string }> {
     if (!modeKeys(mode)) {
-      this.reconciled[mode] = false
+      markReconciled(mode, false)
       return { ok: false, message: `no ${mode} key is stored, so the reservations could not be reconciled` }
     }
-    try {
-      // Both the open orders and the full recent history: an ambiguous order may already have
-      // filled, cancelled, rejected or partially filled, and a terminal order is not in the open
-      // list. Reading only 'open' would call a filled order "not placed". The reconciler is
-      // status-aware, so filled/dead orders are released rather than kept as live commitments.
-      const [open, all] = await Promise.all([
-        this.client(mode).orders(mode, 'open', 200),
-        this.client(mode).orders(mode, 'all', 200),
-      ])
-      const seen = new Map<string, (typeof all)[number]>()
-      for (const o of [...all, ...open]) if (o?.id) seen.set(o.id, o)
-      // A definitive lookup by the durable client order id: the order, null for a 404 (does not
-      // exist), or 'unknown' when the broker could not be reached — never a time-based guess.
-      const lookupByClientId = async (clientOrderId: string) => {
-        try { return await this.client(mode).orderByClientId(mode, clientOrderId) }
-        catch { return 'unknown' as const }
-      }
-      const out = await reconcileReservations(riskStateStore(), [...seen.values()], { mode, lookupByClientId })
-      if (!out.ok) {
-        // Fail closed: an unreadable state OR a reconciled view that could not be written both block
-        // new submissions until a reconcile actually lands.
-        this.reconciled[mode] = false
-        return { ok: false, message: `reservations could not be reconciled and persisted (${out.problem}); new ${mode} orders are blocked until this succeeds` }
-      }
-      this.reconciled[mode] = true
-      const message = describeReconcile(out)
-      log().info(`Broker: ${message}`)
-      return { ok: true, message }
-    } catch (err) {
-      this.reconciled[mode] = false
-      return { ok: false, message: `the broker's orders could not be read (${err instanceof Error ? err.message : String(err)}), so reconciliation did not complete; new ${mode} orders are blocked until it does` }
-    }
+    // The reconcile itself (full order set across every status + a definitive by-client-order-id
+    // lookup + a status-aware, fail-closed reconcile) lives in the shared runner, so the broker,
+    // the practice desk and the venue all reconcile identically.
+    const out = await performReconcile(mode, this.client(mode), riskStateStore())
+    markReconciled(mode, out.ok)
+    if (out.ok) log().info(`Broker: ${out.message}`)
+    return out
   }
 
   /** Cancel every open order in the mode, then stop the strategy loop. */

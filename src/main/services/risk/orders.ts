@@ -2,7 +2,7 @@ import type { RiskLimitsView } from '../../../shared/broker'
 import { ageOf, captureInstant, parseInstant, type Instant } from './clock'
 import {
   bareSymbol, buildSymbolExposure, committedBefore, committedSymbols, describeExposure, isReducing,
-  projectedExposure, sellableRemaining, sellsCommitted, type ExposureOrder, type ExposurePosition,
+  projectedExposure, sellableRemaining, sellableShares, sellsCommitted, type ExposureOrder, type ExposurePosition,
   type SymbolExposure,
 } from './exposure'
 import { validateQuantity } from './quantities'
@@ -54,6 +54,8 @@ export interface FinalPosition {
   symbol: string
   /** Absolute market value held. */
   value: number
+  /** SIGNED shares held (long +, short −), when the path can supply them, for share-based eligibility. */
+  shares?: number
 }
 
 export interface FinalRiskState {
@@ -119,6 +121,8 @@ export interface FinalCheckInput {
   qty?: number | null
   /** True when the venue only accepts whole shares. Defaults to true for stocks. */
   integerShares?: boolean
+  /** True when `positions` carry SIGNED `shares`, so sell eligibility is judged by share quantity. */
+  sharesKnown?: boolean
   /**
    * The id of the intent being submitted, when there is one. A reservation already holding this
    * intent means the order was already submitted (or its outcome is unknown) and this is a
@@ -159,13 +163,15 @@ export function exposureFor(input: FinalCheckInput): SymbolExposure {
       ? [{ id: 'aggregate', mode: input.mode, symbol: input.symbol, side: 'buy', notional: input.pendingIntentNotional, createdAt: '', expiresAt: '', spent: false }]
       : []
   )
+  const sharesKnown = input.sharesKnown ?? input.positions.some(p => p.shares !== undefined)
   return buildSymbolExposure({
     symbol: input.symbol,
-    positions: input.positions.map(p => ({ symbol: p.symbol, value: p.value })),
+    positions: input.positions.map(p => ({ symbol: p.symbol, value: p.value, shares: p.shares })),
     orders: input.openOrders,
     intents,
     submitted: input.submitted,
     reservations: input.reservations,
+    sharesKnown,
   })
 }
 
@@ -386,19 +392,29 @@ export function finalRiskRefusals(input: FinalCheckInput): string[] {
   const exposure = exposureFor(input)
   const before = committedBefore(exposure)
   const after = projectedExposure(exposure, input.side, input.notional)
-  const reducing = isReducing(exposure, input.side, input.notional)
+  const reducing = isReducing(exposure, input.side, input.notional, input.qty)
 
   // 5. A sell that would take more than the selling room, or sell a symbol with nothing held, is a
   //    short — not an exit. It is refused by name here, rather than being judged as growth and
   //    quietly sent, which is how an accidental short used to happen. This runs whether or not the
   //    order is reducing, because "not reducing" is exactly the case that opens a short.
   if (input.side === 'sell' && !reducing) {
-    const room = sellableRemaining(exposure)
-    if (!(exposure.held > 0)) {
+    const useShares = exposure.sharesKnown && input.qty !== null && input.qty !== undefined && Number.isFinite(input.qty)
+    if (useShares) {
+      if (!(exposure.heldShares > 0)) {
+        out.push(`the ${input.symbol} position is ${exposure.heldShares < 0 ? 'short' : 'flat'} (${exposure.heldShares} shares), so this sell would open or grow a short — Goga does not open shorts from a sell`)
+      } else {
+        out.push(
+          `only ${sellableShares(exposure)} share(s) of ${input.symbol} are available to sell (held ${exposure.heldShares}`
+          + `${(exposure.workingSellShares + exposure.pendingSellShares + exposure.reservedSellShares) ? `, less ${exposure.workingSellShares + exposure.pendingSellShares + exposure.reservedSellShares} already committed to sells` : ''})`
+          + ` and this order is ${Math.abs(Number(input.qty))} share(s) — sending it would open a short, which Goga will not do from a sell`,
+        )
+      }
+    } else if (!(exposure.held > 0)) {
       out.push(`there is no ${input.symbol} position to sell, so this order would open a short — Goga does not open shorts from a sell`)
     } else {
       out.push(
-        `only ${money(room)} of ${input.symbol} is available to sell (held ${money(exposure.held)}`
+        `only ${money(sellableRemaining(exposure))} of ${input.symbol} is available to sell (held ${money(exposure.held)}`
         + `${sellsCommitted(exposure) ? `, less ${money(sellsCommitted(exposure))} already committed to sells` : ''})`
         + ` and this order is ${money(Math.abs(input.notional))} — sending it would open a short, which Goga will not do from a sell`,
       )
@@ -496,7 +512,7 @@ export function finalRiskRefusals(input: FinalCheckInput): string[] {
 
 /** Whether this order, judged on the caller's own figures, is an exit that lowers exposure. */
 export function isReducingOrder(input: FinalCheckInput): boolean {
-  return isReducing(exposureFor(input), input.side, input.notional)
+  return isReducing(exposureFor(input), input.side, input.notional, input.qty)
 }
 
 /** The rules this order PASSED at submission time, for the audit line. */
@@ -506,7 +522,7 @@ export function finalRiskPasses(input: FinalCheckInput): string[] {
     `kill switch ${input.state?.halted ? 'on — refused' : 'off'}`,
   ]
   const exposure = exposureFor(input)
-  const reducing = isReducing(exposure, input.side, input.notional)
+  const reducing = isReducing(exposure, input.side, input.notional, input.qty)
   if (reducing) {
     out.push(`this order reduces ${input.symbol}: ${describeExposure(exposure)}, so the growth caps do not apply to it (the kill switch and the daily loss limit still do)`)
   }

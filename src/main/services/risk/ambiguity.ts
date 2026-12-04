@@ -160,53 +160,32 @@ export interface BrokerOrderRecord {
 export type Resolution = 'placed' | 'not-placed' | 'unresolved'
 
 /**
- * Find an ambiguous order in the broker's OWN records, from evidence alone — never from elapsed
- * time (T-089 / T-095). Matching runs most-precise first, so a loose match never overrules a
- * precise one:
+ * Find an order in the broker's OWN records by EXACT IDENTITY only — the durable client order id we
+ * sent, or the broker order id we already recorded. Symbol/side/size similarity is deliberately NOT
+ * used (T-095 / item 2): a same-size order on the same symbol is not proof it is OUR order, and a
+ * near-match must never be treated as definitive. Elapsed time is never evidence either (T-089).
  *
- *   1. the durable client order id we sent appears in the broker's records → placed (exact; the
- *      broker itself de-duplicates on it, so it cannot describe a different order);
- *   2. an order on the same symbol and side, for the same quantity or dollar amount (when the
- *      reservation knows them), submitted no earlier than a moment before the send → placed.
- *
- * Nothing matched → `unresolved`. "Unresolved" is NOT "not placed": the records to hand simply do
- * not prove it either way. Only a definitive broker lookup by client order id (a 404) can say
- * "not placed", and that decision lives in the reconciler, not here.
+ * Nothing matched by identity → `unresolved`. "Unresolved" is NOT "not placed": the records to hand
+ * simply do not prove it either way. Only a definitive broker lookup by client order id (a 404) can
+ * say "not placed", and that decision lives in the reconciler, not here.
  */
 export function resolveFromBroker(
   reservation: OrderReservation,
   orders: BrokerOrderRecord[],
 ): { resolution: Exclude<Resolution, 'not-placed'>; order: BrokerOrderRecord | null; reason: string } {
-  const since = Date.parse(String(reservation.ambiguousAt ?? reservation.at ?? ''))
-
   for (const o of orders) {
     const cid = o?.client_order_id === undefined || o?.client_order_id === null ? '' : String(o.client_order_id)
     if (reservation.clientOrderId && cid && cid === reservation.clientOrderId) {
       return { resolution: 'placed', order: o, reason: `the broker lists client order ${cid}, so the order exists` }
     }
   }
-
   for (const o of orders) {
-    if (bare(o?.symbol) !== bare(reservation.symbol)) continue
-    if (String(o?.side ?? '').toLowerCase() !== reservation.side) continue
-    // A quantity we know must match the broker's quantity; else the dollar amount must match.
-    if (reservation.qty !== null && reservation.qty !== undefined && o?.qty !== undefined && o?.qty !== null) {
-      if (!(Math.abs(Number(o.qty) - reservation.qty) < 1e-9)) continue
-    } else if (reservation.notional > 0 && o?.notional !== undefined && o?.notional !== null) {
-      if (!(Math.abs(Number(o.notional) - reservation.notional) < 0.01)) continue
-    } else {
-      // A record with no size at all cannot be matched to this order on size; keep looking.
-      if (o?.qty === undefined && o?.notional === undefined) continue
-    }
-    const submitted = o?.submitted_at === undefined || o?.submitted_at === null ? Number.NaN : Date.parse(String(o.submitted_at))
-    if (Number.isFinite(submitted) && Number.isFinite(since) && submitted < since - 60_000) continue
-    return {
-      resolution: 'placed', order: o,
-      reason: `the broker lists a ${reservation.side} of ${reservation.symbol} that matches this order, so the order exists`,
+    const id = o?.id === undefined || o?.id === null ? '' : String(o.id)
+    if (reservation.orderId && id && id === reservation.orderId) {
+      return { resolution: 'placed', order: o, reason: `the broker lists order ${id}, so the order exists` }
     }
   }
-
-  return { resolution: 'unresolved', order: null, reason: 'the broker records to hand do not list this order; a definitive lookup by client order id is needed before it can be released' }
+  return { resolution: 'unresolved', order: null, reason: 'the broker records to hand do not list this order by id; a definitive lookup by client order id is needed before it can be released' }
 }
 
 /** The reservation as it looks once a send came back ambiguous. Never throws. */

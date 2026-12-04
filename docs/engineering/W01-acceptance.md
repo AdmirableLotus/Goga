@@ -4,119 +4,125 @@
 **Branch:** `feature/risk-state-hardening` — **not merged to `main`; paper trading only; real-money trading stays off.**
 **Status:** implemented and verified locally; awaiting independent acceptance before W-02.
 
-This document is the retrievable source of truth for W-01's tracker IDs, what each requires, which
-tests prove it, and what is deliberately out of scope. Future coding assistants: read this file
-rather than guessing tracker IDs. Related internal defect IDs from the original workstream:
-**D-022** (final revalidation at submission), **D-023** (atomic, fail-closed state), **D-024** (one
-limit set on every path), **D-025** (immutable journal with separate revisions).
+This document describes ACTUAL behaviour of the code on this branch, not intentions, and is the
+retrievable source of truth for W-01's tracker IDs. Future coding assistants: read this file rather
+than guessing tracker IDs. Internal defect IDs from the original workstream: **D-022** (final
+revalidation at submission), **D-023** (atomic, fail-closed state), **D-024** (one limit set on
+every path), **D-025** (immutable journal). Later hardening tickets: **T-089 / T-094 / T-095**.
 
 ## Scope rules (standing)
 
 - Do **not** weaken safeguards, merge to `main`, deploy, or enable real-money trading without the
   owner's explicit approval.
-- Do **not** expand W-01 with unrelated features. New capabilities belong to W-02+.
-- Tests never contact a live broker or external service; all broker I/O is mocked.
+- Do **not** expand W-01 beyond these acceptance requirements. New capabilities belong to W-02+.
+- Tests never contact a live broker; all broker I/O is mocked, and the execution tests count the
+  actual HTTP requests made.
 
-## Acceptance requirements and test mappings
+## Acceptance requirements → behaviour → tests
 
-### T-094 — Startup reconciliation persistence must fail closed
-Do not swallow write failures; block new submissions until reconciliation succeeds.
+### T-094 — Reconciliation persistence fails closed; sends blocked until it succeeds
+- **Behaviour:** `risk/reservations.ts` `reconcileReservations` returns `{ ok: false }` when the
+  state commit throws or the state is unreadable (never applied-in-memory-and-reported-success).
+  The SHARED gate `risk/reconcileGate.ts` tracks per-mode reconcile success; `ensureReconciled`
+  runs on the broker, practice-desk and venue send paths and refuses to submit until a reconcile
+  has landed. A failed reconcile leaves the gate closed so the next send retries.
+- **Tests:** `risk-fault-injection.test.ts` (commit-throws / unreadable → `ok:false`);
+  `risk-e2e-execution.test.ts` ("a reconcile that fails to read the broker BLOCKS the send: zero
+  POST /orders", on broker, practice-desk and venue paths — asserted by counting POST requests).
 
-- **Implementation:** `risk/reservations.ts` `reconcileReservations` returns `{ ok: false, problem }`
-  when the state commit throws (it is never applied-in-memory and reported as success) and when the
-  state is unreadable. `broker/service.ts` `reconcileOrderReservations` sets a per-mode
-  `reconciled` flag only on a successful, persisted reconcile; `ensureReconciled(mode)` runs in
-  `sendOrder` before anything is sent and refuses when reconciliation has not landed.
-- **Tests:**
-  - `__tests__/risk-fault-injection.test.ts` → "T-094 — reconciliation persistence fails closed"
-    (commit throws → `ok:false` / "could not be written"; unreadable state → `ok:false`).
-  - `__tests__/risk-state-workstream.test.ts` → "W-01 item 2 …" (reserve write-failure and
-    unreadable-state both fail closed before any send).
+### T-089 / T-095 — Ambiguous and in-flight reservations released only on definitive evidence
+- **Behaviour:** elapsed time NEVER releases a reservation, and neither does mere absence from a
+  (possibly paginated) order list. `resolveFromBroker` matches by EXACT identity only — the durable
+  `client_order_id` or the broker order id — never by symbol/side/size similarity. A reservation
+  that is not matched in the records to hand is resolved by a definitive `orderByClientId` lookup:
+  a 404 releases it, a found order is classified by status, and a thrown/unreachable lookup keeps it
+  (fail closed). This covers a reservation with no broker id yet (a crash between reserve, send and
+  acknowledgement): it is resolved by the same definitive lookup, not by a grace timer.
+  `classifyOrderStatus`/`isTerminal`: `filled` and `canceled`/`cancelled`/`rejected`/`expired`/
+  `replaced` are terminal (released; a fill is now a position), `partially_filled` is still working.
+- **Tests:** `risk-fault-injection.test.ts` (time-never-releases; 404-releases; filled-releases;
+  working-kept; unreachable-stays-ambiguous; partially-filled-kept); `risk-ambiguity.test.ts`
+  (evidence-only matching; lifecycle); `risk-e2e-execution.test.ts` restart-recovery cases (the
+  by-client-order-id lookup request is actually counted).
 
-### T-089 and T-095 — Ambiguous reservations released only on definitive evidence
-Never release an ambiguous order reservation solely because ~120 s elapsed. Require definitive
-broker reconciliation using durable client order IDs, across filled / cancelled / rejected /
-partially-filled orders.
+### Item 1 — Reservations: no time-based expiry, crash handling, no silent discard
+- **Behaviour:** (a) a reservation without a broker id is no longer released on a grace timer — it is
+  resolved by the definitive lookup above; (b) crashes between reserve/send/ack are recovered by
+  that lookup on the next reconcile; (c) `reserveBeforeSend` REFUSES (fail closed) when the mode's
+  reservation book is already full (`MAX_RESERVATIONS`) rather than slicing off — and discarding —
+  the oldest active commitment; reconcile keeps the whole book rather than slicing it.
+- **Tests:** `risk-fault-injection.test.ts`; `risk-round2.test.ts` (absent-order released only via a
+  404 lookup; other-mode reservation untouched).
 
-- **Implementation:** `risk/ambiguity.ts` `resolveFromBroker` matches on evidence only (durable
-  `client_order_id`, then symbol/side/size) and no longer has any time-based release;
-  `classifyOrderStatus`/`isTerminal` classify the lifecycle. `reconcileReservations` resolves an
-  ambiguous reservation by a definitive `lookupByClientId` (a 404 → released; found → classified by
-  status; a thrown/`'unknown'` lookup → kept ambiguous). `broker/client.ts` `orderByClientId`
-  performs the definitive lookup (404 → `null`; other errors throw). `AMBIGUOUS_SETTLE_MS` is now
-  only a re-check hint, never a release trigger.
-- **Tests:**
-  - `__tests__/risk-fault-injection.test.ts` → "T-089 / T-095 …": elapsed time never releases; a
-    404 releases as not-placed; a found-filled order releases (now a position); a found-working
-    order is kept; a lookup that throws leaves it ambiguous; a `partially_filled` order is kept.
-  - `__tests__/risk-ambiguity.test.ts` → "resolveFromBroker matches on EVIDENCE only…" and "order
-    lifecycle classification…".
-  - `__tests__/risk-round2.test.ts` → "reconcile is status-aware: a FILLED order releases its
-    reservation…".
-  - `__tests__/risk-state-workstream.test.ts` → "W-01 item 3 …" (an id-less 200 is held ambiguous
-    and never re-sent, through the real `BrokerService`).
+### Item 2 — Reconcile only within the correct mode; exact identity; pagination-conservative
+- **Behaviour:** `reconcileReservations` processes only reservations whose `mode` matches the
+  reconcile's mode and carries every other-mode reservation through untouched (a paper reconcile
+  never releases a live reservation). Release requires exact-identity evidence or a definitive 404;
+  absence from a truncated page never releases. Adopted broker orders are labelled with the actual
+  mode (no `paper` hardcode).
+- **Tests:** `risk-round2.test.ts` ("reconcile leaves OTHER-mode reservations untouched"; "released
+  ONLY via a definitive 404 lookup").
 
-### Item 3 — All broker execution paths obey the shared safety policy
-Automatic trading, position closing, and protective orders.
+### Item 3 — Per-order cap and share-based sell eligibility (`risk/orders.ts`, `risk/exposure.ts`)
+- **Behaviour:** the absolute per-order cap is the un-raisable `LIMIT_FLOORS.maxOrderNotional`
+  floor, merged downward, and applies to every growth order. Sell eligibility is computed from
+  SIGNED share quantities: `heldShares` (long +, short −), less working-sell UNFILLED remainder
+  (`qty − filled_qty`), unsent-sell and reserved-sell shares. A flat or short position has zero
+  sellable shares, so a sell against it is refused as a would-be short — the previous absolute-value
+  model could treat a short as sellable. The broker path supplies signed shares and `filled_qty`;
+  paths that cannot fall back to the dollar calculation.
+- **Tests:** `risk-round2.test.ts` (overlapping sells; sell-larger-than-holding refused);
+  `risk-state-workstream.test.ts` D-024 (floors); the share model is exercised through the broker
+  path in `risk-e2e-execution.test.ts`.
 
-- **New / growth orders:** the broker door (`broker/service.ts`), the practice desk
-  (`trading/paperTrading.ts`) and the venue path (`venues/alpaca.ts`) all run `finalRiskRefusals`
-  / `submissionRefusals`, validate the signed quantity (`validateQuantity`/`validateNotional`), and
-  `reserveBeforeSend` before sending. The venue path's quantity validation was added in this
-  workstream (was previously missing).
-- **Automatic trading:** `src/main/sleepMode.ts` places via `paperTrading().order()` and closes via
-  `paperTrading().closePosition()` — i.e. the same gated paths, not a private one. Covered by
-  `__tests__/autotrader-paper-gate.test.ts` and `__tests__/auto-trader.test.ts`.
-- **Protective orders:** stop-loss / take-profit ride the parent order as a bracket/OTO and are
-  validated and reserved with it.
-- **Position closing (deliberate exemption, verified not a bypass):** `closePosition` liquidates the
-  whole position (`DELETE /positions/{symbol}`) after cancelling the symbol's open protective
-  orders. It only reduces risk, flattens to zero (cannot open a short), is idempotent-safe (a second
-  close finds no position and refuses), and carries no sizing decision — so the growth-cap /
-  signed-quantity / reservation machinery does not apply to it by design.
-- **Tests:** `__tests__/venue-loop.test.ts`, `__tests__/venue-guard.test.ts`,
-  `__tests__/trading.test.ts`, plus the auto-trader tests above.
+### Item 4 — No unauthorised execution-policy exemptions; nothing bypasses the kill switch
+- **Behaviour:** `closePosition` (the real broker `DELETE /positions`) now reads the risk state and
+  REFUSES when halted or when the state cannot be read; it does not bypass the kill switch. The
+  separately-submitted crypto protective stop reads the kill switch before it is placed, is reserved
+  before it is sent, and holds an unclear answer as ambiguous. Reducing orders remain exempt from
+  the GROWTH caps only (a factual property of the risk design — not described here as owner-approved);
+  the kill switch and daily-loss halt still apply to them. The forex path is a local practice ledger
+  (no broker order) and is out of the broker kill-switch gate by construction.
+- **Tests:** `risk-e2e-execution.test.ts` ("a halted account refuses a position close: zero DELETE
+  /positions").
 
-### Item 4 — Caps, signed quantities and timestamps enforced without unauthorized exceptions
-- **Absolute order cap:** `risk/limits.ts` `LIMIT_FLOORS.maxOrderNotional` ($2,000) cannot be raised
-  by settings. **Effective position cap:** limits merge downward only (stricter of broker/trading).
-  Tests: `__tests__/risk-state-workstream.test.ts` → "D-024 …"; `__tests__/risk-round2.test.ts` → §7.
-- **Signed quantities:** `risk/quantities.ts` refuses negative (never abs()'d into a short), zero,
-  fractional-where-whole-only, and non-finite; the validated number is the number sent. Crypto uses
-  fractional rules (`integerShares: !crypto`). Tests: `__tests__/risk-quantities.test.ts`.
-- **Timestamps:** `risk/clock.ts` accepts only full ISO-8601 UTC; measures age on a monotonic clock
-  so a wall-clock jump cannot mislead; refuses missing / unreadable / future / stale by name. A
-  durable `held` reservation is exempt from the 60 s account-snapshot bound (its lifetime is
-  reconciliation's job), but a future/unreadable stamp is still refused. Tests:
-  `__tests__/risk-clock.test.ts`; `__tests__/risk-round2.test.ts` (held-reservation age policy).
+### Item 5 — Market-data timestamp validation
+- **Behaviour:** the broker share-pricing path validates the daily bar's OWN timestamp
+  (`risk/clock.ts` `marketDataStale`, ~6-day bound to clear holiday weekends), so an old bar fetched
+  just now is refused as stale market data; a real-time position price is not subject to the bound.
+- **Tests:** `risk-clock.test.ts` covers `marketDataStale`; the broker path wires it at submission.
 
-### Item 5 — Fault injection, full regression, typechecks, build
-See **Evidence** below.
+### Item 6 — Reconciliation is a SHARED prerequisite across all execution paths
+- **Behaviour:** `risk/reconcileGate.ts` holds one per-mode gate used by the broker door
+  (`broker/service.ts`), the automatic-trading practice desk (`trading/paperTrading.ts`, reached by
+  the auto-trader via `paperTrading().order()`), and the venue loop (`venues/alpaca.ts`). Concurrent
+  callers share one in-flight reconcile (startup race); failure keeps the gate closed; success opens
+  it until process restart.
+- **Tests:** `risk-e2e-execution.test.ts` — gate blocks a send on all three paths (POST count 0),
+  clean send on all three paths (POST count 1), the race dedupe (reconcile runs once), and restart
+  recovery (a persisted ambiguous reservation resolved by a counted definitive lookup).
 
-## Evidence (local run)
+### Item 5 of the request — Full verification
+See **Evidence**.
 
-Run with `node_modules/.bin/vitest run`, `npx tsc -p tsconfig.main.json --noEmit`,
-`npx tsc -p tsconfig.json --noEmit`, `npm run build:main`.
+## Evidence (local run, commands)
 
-- Fault-injection suite `risk-fault-injection.test.ts`: **8/8 pass**.
-- Risk + execution-path suites (`risk-*`, `venue-*`, `trading*`, `auto*`): pass (see commit message
-  for the exact per-file counts at the reviewed commit).
-- Full suite, both typechecks and the main build: all green at the reviewed commit (counts in the
-  commit message). The renderer/full application build is TypeScript-compiled; there is no separate
-  packaged-binary step in this workstream.
+`node_modules/.bin/vitest run`, `npx tsc -p tsconfig.main.json --noEmit`,
+`npx tsc -p tsconfig.json --noEmit`, `npm run build:main`. Exact counts are in the commit message
+for the reviewed commit. There is no separate packaged-binary step in this workstream; the app is
+TypeScript-compiled by the build.
 
 ## Remaining limitations (honest)
 
-1. **Startup reconcile is fire-and-forget in `index.ts`, with a lazy gate.** The submission gate
-   (`ensureReconciled`) also runs reconciliation on demand on the first send, so a send cannot
-   proceed un-reconciled; but the dedicated startup call does not block the UI. A mode whose first
-   reconcile fails has its flag left `false`, so sends stay blocked until a reconcile succeeds.
-2. **Broker is mocked in every test.** Alpaca's real `orders:by_client_order_id`, bracket/OTO and
+1. The broker is mocked in every test; Alpaca's real `orders:by_client_order_id`, bracket/OTO and
    liquidation responses are exercised against fakes, not a live endpoint.
-3. **`orderByClientId` treats only HTTP 404 as "definitely not placed."** Any other failure is
-   `unknown` and keeps the reservation ambiguous (fail-closed), which can hold a reservation across
-   a prolonged broker outage — intentional (over-counting is the safe direction) but worth noting.
-4. **Pagination.** The reconcile order reads use `limit=200`; the definitive per-order lookup does
-   not depend on that window, but the add-loop's adoption of un-reserved working orders does.
-5. **`closePosition` is not gated by the kill switch** by design (flattening is a safe action under
-   a halt). If policy should instead forbid closes under a halt, that is a W-02 decision.
+2. `orderByClientId` treats only HTTP 404 as "definitely not placed"; any other failure is `unknown`
+   and keeps the reservation (fail closed), which can hold a reservation across a prolonged broker
+   outage — intentional (over-counting is the safe direction).
+3. Share-based sell eligibility is active where a path supplies signed share quantities (the broker
+   path does); other paths fall back to the dollar calculation.
+4. The share-based reconcile/add-loop reads the recent order set with `limit=200`; RELEASE decisions
+   do not depend on that window (they use the per-id lookup), but adoption of un-reserved working
+   orders does.
+5. The forex practice ledger (`fxClose`/`fxOrder`) is local simulation and is not routed through the
+   broker kill-switch gate; only the real Alpaca broker path is.
