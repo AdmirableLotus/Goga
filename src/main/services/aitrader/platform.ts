@@ -327,8 +327,8 @@ export class SignalJournalStore {
    */
   list(): JournalSignal[] { return this.entries().map(effectiveSignal) }
 
-  /** Every revision, in the order recorded. */
-  revisions(): JournalRevision[] { return (this.read().revisions ?? []).slice() }
+  /** Every revision, in the order recorded, including those that retention has archived. */
+  revisions(): JournalRevision[] { return (this.readAll().revisions ?? []).slice() }
 
   /** One record as a signal with its effective outcome. Use `entry()` for the original itself. */
   get(id: string): JournalSignal | null {
@@ -338,7 +338,7 @@ export class SignalJournalStore {
 
   /** The original plus its revisions, with the effective outcome. Null when the id is unknown. */
   entry(id: string): JournalEntryRead | null {
-    const s = this.read()
+    const s = this.readAll()
     const original = (s.signals ?? []).find(x => x.id === id)
     if (!original) return null
     const revisions = (s.revisions ?? [])
@@ -356,9 +356,83 @@ export class SignalJournalStore {
     return { original, revisions, outcome }
   }
 
+  /**
+   * The active file plus every archive, merged, with each record appearing exactly once.
+   *
+   * The defect this fixes: `read()` saw only the active file, so as soon as retention moved the
+   * oldest signals into a dated archive they vanished from `entry()`, `entries()` and every lookup
+   * and tally — preserved on disk, invisible to the product. Merging is by id: the active copy wins,
+   * which is also what stops the same record existing twice across the two.
+   */
+  private readAll(): StoreShape {
+    const active = this.read()
+    const archived = this.archived()
+    const signals = new Map<string, JournalSignal>()
+    const revisions = new Map<string, JournalRevision>()
+    for (const r of archived.revisions) revisions.set(r.id, r)
+    for (const r of active.revisions ?? []) revisions.set(r.id, r)
+    for (const s of archived.signals) signals.set(s.id, s)
+    for (const s of active.signals ?? []) signals.set(s.id, s)
+    return { ...active, signals: [...signals.values()], revisions: [...revisions.values()] }
+  }
+
+  /** Every archive beside the journal, oldest first. */
+  archiveFiles(): string[] {
+    const dir = path.dirname(this.file)
+    const base = path.basename(this.file).replace(/\.json$/i, '')
+    try {
+      return fs.readdirSync(dir)
+        .filter(f => f.startsWith(`${base}.archive-`) && f.endsWith('.json'))
+        .sort()
+        .map(f => path.join(dir, f))
+    } catch { return [] }
+  }
+
+  /**
+   * Every record held in an archive. A corrupt archive is REPORTED (the read throws), never
+   * silently skipped: skipping it would make archived records look absent.
+   */
+  private archived(): { signals: JournalSignal[]; revisions: JournalRevision[] } {
+    const signals: JournalSignal[] = []
+    const revisions: JournalRevision[] = []
+    for (const file of this.archiveFiles()) {
+      let text: string
+      try { text = fs.readFileSync(file, 'utf8') } catch { continue }
+      if (!text.trim()) continue
+      let parsed: unknown
+      try { parsed = JSON.parse(text) } catch {
+        throw new JournalReadError(`the AI-Trader journal archive ${path.basename(file)} is not valid JSON, so its records cannot be read`, 'corrupt')
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new JournalReadError(`the AI-Trader journal archive ${path.basename(file)} is not a journal object`, 'corrupt')
+      }
+      const p = parsed as StoreShape
+      if (Array.isArray(p.signals)) signals.push(...p.signals)
+      if (Array.isArray(p.revisions)) revisions.push(...p.revisions)
+    }
+    return { signals, revisions }
+  }
+
+  /**
+   * Every record matching a text query, across the active file and every archive.
+   *
+   * Matched case-insensitively against the fields a person would search by: id, symbol, side,
+   * claim, agent name and the dates. An empty query returns every record.
+   */
+  search(query: string): JournalSignal[] {
+    const q = String(query ?? '').trim().toLowerCase()
+    const all = this.list()
+    if (!q) return all
+    return all.filter(s => {
+      const hay = [s.id, s.symbol, s.side, s.claim, s.agentName, s.platformSignalId, s.publishedAt ?? '', s.readAt ?? '']
+        .join(' ').toLowerCase()
+      return hay.includes(q)
+    })
+  }
+
   /** Every entry: original + revisions + effective outcome, oldest first. */
   entries(): JournalEntryRead[] {
-    const s = this.read()
+    const s = this.readAll()
     return (s.signals ?? []).map(o => this.entry(o.id)!).filter(Boolean)
   }
 
@@ -369,9 +443,13 @@ export class SignalJournalStore {
    * is recorded as a `restated` revision beside it.
    */
   put(signal: JournalSignal): { entry: JournalSignal; added: boolean; restated: JournalRevision | null } {
+    // The active file is what gets written; the whole SET (active + archives) decides whether this
+    // record already exists. Without that second read, a record retention had archived would be
+    // written into the active file again — the same record in two files.
     const s = this.read()
     const signals = s.signals ?? []
     const revisions = s.revisions ?? []
+    const known = this.readAll().signals ?? []
     const at = signals.findIndex(x => x.id === signal.id)
     if (at >= 0) {
       const original = signals[at]
@@ -394,6 +472,9 @@ export class SignalJournalStore {
       this.writeWithRetention(signals, nextRevisions)
       return { entry: original, added: false, restated: exists ? null : revision }
     }
+    // Already known from an archive: not added again, and its archived original is what stands.
+    const archived = known.find(x => x.id === signal.id)
+    if (archived) return { entry: archived, added: false, restated: null }
     signals.push(signal)
     this.writeWithRetention(signals, revisions)
     return { entry: signal, added: true, restated: null }
@@ -427,7 +508,10 @@ export class SignalJournalStore {
    */
   recordOutcome(id: string, outcome: JournalOutcome, recordedAt?: string): JournalRevision | null {
     const s = this.read()
-    if (!(s.signals ?? []).some(x => x.id === id)) return null
+    // An archived original can still be measured: only its REVISION is new, and revisions are
+    // written to the active file. Without this, retention would quietly freeze the measurement.
+    const known = (this.readAll().signals ?? []).some(x => x.id === id)
+    if (!known) return null
     const revision: JournalRevision = {
       id: revisionId([id, 'measurement', outcome.checkedAt, outcome.priceAtSignal, outcome.priceAtCheck, outcome.kind]),
       kind: 'measurement',

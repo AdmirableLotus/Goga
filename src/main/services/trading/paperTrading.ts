@@ -3,8 +3,9 @@ import type { AlpacaKeys, MarketData } from './marketData'
 import { instrument } from './marketData'
 import { carriesPlatformSignal, platformSignalRefusal } from '../aitrader/provenance'
 import { finalRiskRefusals, type FinalRiskState } from '../risk/orders'
-import { limitSources, readStateResult, tradingDay } from '../broker/risk'
+import { limitSources, readStateResult, riskStateStore, tradingDay } from '../broker/risk'
 import { buildSymbolExposure } from '../risk/exposure'
+import { addReservation, attachOrderId, newReservation, readReservations, releaseReservation } from '../risk/reservations'
 import { noteSubmission, recentSubmissions } from '../risk/recentSubmissions'
 import { withSubmissionLock } from '../risk/submissionQueue'
 import { writeAtomic, type RiskSnapshot } from '../risk/state'
@@ -169,12 +170,16 @@ export class PaperTrading {
     buyingPower?: number
     price?: number
     exposure?: ReturnType<typeof buildSymbolExposure>
+    reservations?: ReturnType<typeof readReservations>
   }): string[] {
     const read = readStateResult()
     const l = limitSources()
+    const reservations = input.reservations ?? readReservations(riskStateStore(), 'paper')
+    const intents = liveIntents().filter(i => !i.spent)
+    const submitted = recentSubmissions()
     const exposure = input.exposure ?? buildSymbolExposure({
       symbol: input.symbol, positions: input.positions, orders: undefined,
-      intents: liveIntents().filter(i => !i.spent), submitted: recentSubmissions(),
+      intents, submitted, reservations,
     })
     return finalRiskRefusals({
       mode: 'paper', symbol: input.symbol, side: input.side, notional: input.notional,
@@ -187,6 +192,7 @@ export class PaperTrading {
       state: read.ok ? toFinalState(read.state) : null,
       stateProblem: read.ok ? null : read.problem,
       today: tradingDay(), snapshotAsOf: new Date().toISOString(), exposure,
+      intents, submitted, reservations,
     })
   }
 
@@ -273,8 +279,15 @@ export class PaperTrading {
     const all = await this.alpaca('/positions') as { symbol: string; market_value: string }[]
     const openRaw = await this.alpaca('/orders?status=open&limit=100') as { symbol?: string; side?: string; notional?: string | null; qty?: string | null; limit_price?: string | null; filled_avg_price?: string | null }[]
     const openOrderNotional = openRaw.reduce((s, o) => s + Math.abs(Number(o.notional ?? 0) || 0), 0)
+    // Re-price at submission: the quote is taken again here rather than reusing the one read when
+    // the order was worked out, so the decision is made on what the price is now.
+    let priceNow = req.limitPrice ?? 0
+    if (!(priceNow > 0)) priceNow = (await this.deps.data.quote(symbol)).price
+    if (!(priceNow > 0)) throw new Error(`Order not placed — the price of ${symbol} could not be read at submission, so the order cannot be sized`)
+    const orderValueNow = req.notional ?? (req.qty ?? 0) * priceNow
     // Every buy already working or prepared on this symbol counts against the cap, and anything
-    // this process just sent does too, because the broker may not list it for a moment.
+    // this process just sent or reserved across a restart does too.
+    const reservations = readReservations(riskStateStore(), 'paper')
     const exposure = buildSymbolExposure({
       symbol,
       positions: all.map(p => ({ symbol: p.symbol, value: Math.abs(Number(p.market_value) || 0) })),
@@ -286,11 +299,12 @@ export class PaperTrading {
       })),
       intents: liveIntents(),
       submitted: recentSubmissions(),
+      reservations,
     })
     const finalRefusals = this.submissionRefusals({
-      symbol, side: req.side, notional: orderValue, equity, dayPnlPct,
+      symbol, side: req.side, notional: orderValueNow, equity, dayPnlPct,
       positions: all.map(p => ({ symbol: p.symbol, value: Math.abs(Number(p.market_value) || 0) })),
-      openOrderNotional, buyingPower, price, exposure,
+      openOrderNotional, buyingPower, price: priceNow, exposure, reservations,
     })
     if (finalRefusals.length) throw new Error(`Order not placed — ${finalRefusals.join('; ')}`)
 
@@ -308,8 +322,20 @@ export class PaperTrading {
       body.stop_loss = { stop_price: String(req.stopPrice) }
       if (req.takeProfit) body.take_profit = { limit_price: String(req.takeProfit) }
     }
-    const placed = await this.alpaca('/orders', 'POST', body)
-    noteSubmission(symbol, req.side, orderValue)
+    // Reserve the commitment before the send, so a crash between them still counts it. Released
+    // again if the broker does not take the order.
+    const store = riskStateStore()
+    const reservation = newReservation({ mode: 'paper', symbol, side: req.side, notional: orderValueNow })
+    addReservation(store, reservation)
+    let placed: { id: string; status?: string; qty?: string }
+    try {
+      placed = await this.alpaca('/orders', 'POST', body)
+    } catch (err) {
+      releaseReservation(store, reservation.id)
+      throw err
+    }
+    attachOrderId(store, reservation.id, placed.id)
+    noteSubmission(symbol, req.side, orderValueNow, Date.now(), placed.id)
     let note = ''
     if (crypto && req.side === 'buy' && req.stopPrice) {
       try {
@@ -319,7 +345,7 @@ export class PaperTrading {
       } catch (err) { note = ` The stop order could not be placed (${(err as Error).message}) — watch it by hand.` }
     }
     const qty = Number(placed.qty ?? 0) || req.qty || 0
-    this.writeJournal({ time: new Date().toISOString(), symbol, side: req.side, qty, price, stop: req.stopPrice, target: req.takeProfit, reason: req.reason, orderId: placed.id, status: placed.status })
+    this.writeJournal({ time: new Date().toISOString(), symbol, side: req.side, qty, price: priceNow, stop: req.stopPrice, target: req.takeProfit, reason: req.reason, orderId: placed.id, status: String(placed.status ?? 'submitted') })
     const rr = rewardToRisk(price, req.stopPrice, req.takeProfit)
     return `Paper order placed: ${req.side} ${req.qty ?? `$${req.notional} of`} ${symbol} (${type}, about ${price}), status ${placed.status}, id ${placed.id}.${note}${rr ? ` Reward to risk ${rr.toFixed(1)} : 1.` : ''}`
   }

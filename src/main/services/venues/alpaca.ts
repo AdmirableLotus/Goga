@@ -6,10 +6,11 @@ import { approvalGate, riskPasses, riskRefusals, TICKET_TTL_MS, type RiskInput }
 import { openTrade } from './journal'
 import { readHalt, recordVenueEvent } from './state'
 import { effectiveLimits } from '../risk/limits'
-import { readStateResult, tradingDay } from '../broker/risk'
+import { readStateResult, riskStateStore, tradingDay } from '../broker/risk'
 import { finalRiskRefusals, finalRiskPasses, type FinalRiskState } from '../risk/orders'
 import { buildSymbolExposure } from '../risk/exposure'
 import { liveIntents } from '../risk/intents'
+import { addReservation, attachOrderId, newReservation, readReservations, releaseReservation } from '../risk/reservations'
 import { noteSubmission, recentSubmissions } from '../risk/recentSubmissions'
 import { withSubmissionLock } from '../risk/submissionQueue'
 import type { RiskSnapshot } from '../risk/state'
@@ -243,21 +244,28 @@ export async function prepareAlpacaOrder(input: AlpacaPrepareInput): Promise<Ven
   // the user approves and the refusal they may get later cannot count different things.
   const stateRead = readStateResult()
   const merged = effectiveLimits()
+  const ticketReservations = readReservations(riskStateStore(), 'paper')
+  const ticketIntents = liveIntents()
+  const ticketSubmitted = recentSubmissions()
+  // The venue account view only carries open orders as sentences, so no structured order list is
+  // passed here; the submission-time check reads the real open orders.
   const ticketExposure = buildSymbolExposure({
     symbol,
     positions: read.account.positions.map(p => ({ symbol: p.symbol, value: Math.abs(p.size * p.currentPrice) })),
-    intents: liveIntents(),
-    submitted: recentSubmissions(),
+    intents: ticketIntents,
+    submitted: ticketSubmitted,
+    reservations: ticketReservations,
   })
   const preparedCheck = {
     mode: 'paper' as const, symbol, side: input.side, notional: orderNotional,
     equity: read.account.equity, dayPnlPct: read.account.dayPnlPct,
     positions: read.account.positions.map(p => ({ symbol: p.symbol, value: Math.abs(p.size * p.currentPrice) })),
-    openOrderNotional: 0, pendingIntentNotional: ticketExposure.pendingBuys,
+    openOrderNotional: 0, pendingIntentNotional: ticketExposure.pendingBuys + ticketExposure.pendingSells,
     limits: merged, positionCaps: [merged.maxPositionPct], orderCaps: [merged.maxOrderNotional],
     state: stateRead.ok ? toFinalState(stateRead.state) : null,
     stateProblem: stateRead.ok ? null : stateRead.problem,
     today: tradingDay(), snapshotAsOf: new Date().toISOString(), exposure: ticketExposure,
+    intents: ticketIntents, submitted: ticketSubmitted, reservations: ticketReservations,
   }
   const sharedRefusals = finalRiskRefusals(preparedCheck)
   if (sharedRefusals.length) {
@@ -322,10 +330,14 @@ async function sendAlpacaOrderLocked(ticketId: string): Promise<{ ok: boolean; m
   }
 
   // Final revalidation at submission, on the same rules the broker path uses, with the same
-  // exposure arithmetic including unsent Goga intents and anything this process just sent. The
-  // account is re-read now, so an order prepared before a halt, a loss limit or a filled position
-  // is refused.
+  // exposure arithmetic including unsent Goga intents, reservations persisted across restarts and
+  // anything this process just sent. The account is re-read now, so an order prepared before a
+  // halt, a loss limit or a filled position is refused. The risk state and the limits are read
+  // AFTER the account reads, so a halt or a tightened limit that landed during them is applied.
   let notionalAtSubmit = Math.abs(ticket.estimatedNotional)
+  let snapshotAsOf = new Date().toISOString()
+  let check: Record<string, unknown> | null = null
+  let reservation: ReturnType<typeof newReservation> | null = null
   try {
     const [account, positions, openOrders] = await Promise.all([
       client().account(PAPER), client().positions(PAPER), client().orders(PAPER, 'open', 100),
@@ -334,44 +346,61 @@ async function sendAlpacaOrderLocked(ticketId: string): Promise<{ ok: boolean; m
     const buyingPower = Number(account.buying_power ?? 0)
     const lastEquity = Number(account.last_equity ?? 0)
     const dayPnlPct = lastEquity > 0 ? (equity / lastEquity - 1) * 100 : Number.NaN
-    // Re-price a share order at the current mark so the cap is judged on what it commits now.
+    // Re-price a share order at the price as it is NOW. There is no fallback to the prepare-time
+    // price: if no current price can be read, the order is refused rather than sent at a stale one.
     if (ticket.sizeUnit === 'shares') {
       const raw = positions.find(p => p.symbol.replace('/', '') === ticket.symbol.replace('/', ''))
-      const price = Number(raw?.current_price ?? 0) || ticket.estimatedPrice
-      if (price > 0) notionalAtSubmit = Math.abs(ticket.size) * price
+      const price = Number(raw?.current_price ?? 0)
+      if (!(price > 0)) {
+        const message = `the price of ${ticket.symbol} could not be read at submission, so this order cannot be sized — nothing was sent`
+        recordVenueEvent('alpaca-paper', 'refused', message)
+        return { ok: false, message, venueOrderId: null, refusedByGate: false }
+      }
+      notionalAtSubmit = Math.abs(ticket.size) * price
     }
+    snapshotAsOf = new Date().toISOString()
+
+    // Read at the last instant, after the account reads, with no await before the decision.
     const read = readStateResult()
     const l = effectiveLimits()
-    const exposure = buildSymbolExposure({
-      symbol: ticket.symbol,
-      positions: positions.map(p => ({ symbol: p.symbol, value: Math.abs(Number(p.market_value) || 0) })),
-      orders: openOrders.map(o => ({
-        symbol: o.symbol, side: o.side, notional: o.notional === null ? null : Number(o.notional),
-        qty: o.qty === null ? null : Number(o.qty), limit_price: o.limit_price === null ? null : Number(o.limit_price),
-        filled_avg_price: o.filled_avg_price === null ? null : Number(o.filled_avg_price),
-      })),
-      intents: liveIntents(),
-      submitted: recentSubmissions(),
-    })
-    const check = {
+    const reservations = readReservations(riskStateStore(), 'paper')
+    const openOrderViews = openOrders.map(o => ({
+      symbol: o.symbol, side: o.side, notional: o.notional === null ? null : Number(o.notional),
+      qty: o.qty === null ? null : Number(o.qty), limit_price: o.limit_price === null ? null : Number(o.limit_price),
+      filled_avg_price: o.filled_avg_price === null ? null : Number(o.filled_avg_price),
+    }))
+    const intentsNow = liveIntents()
+    const submittedNow = recentSubmissions()
+    const checkInput = {
       mode: 'paper' as const, symbol: ticket.symbol, side: ticket.side, notional: notionalAtSubmit,
       equity, buyingPower, dayPnlPct,
       positions: positions.map(p => ({ symbol: p.symbol, value: Math.abs(Number(p.market_value) || 0) })),
-      openOrderNotional: exposure.workingBuys + exposure.workingSells,
-      pendingIntentNotional: exposure.pendingBuys + exposure.pendingSells,
+      openOrderNotional: openOrderViews.reduce((s, o) => {
+        const n = Number(o.notional)
+        if (Number.isFinite(n) && n > 0) return s + Math.abs(n)
+        const q = Math.abs(Number(o.qty))
+        const px = Number(o.limit_price) || Number(o.filled_avg_price) || 0
+        return q > 0 && px > 0 ? s + q * px : s
+      }, 0),
+      pendingIntentNotional: intentsNow.reduce((s, i) => s + (Number.isFinite(i.notional) ? Math.abs(i.notional) : 0), 0),
       limits: l, positionCaps: [l.maxPositionPct], orderCaps: [l.maxOrderNotional],
       state: read.ok ? toFinalState(read.state) : null,
       stateProblem: read.ok ? null : read.problem,
-      today: tradingDay(), snapshotAsOf: new Date().toISOString(), exposure,
+      today: tradingDay(), snapshotAsOf,
+      openOrders: openOrderViews, intents: intentsNow, reservations, submitted: submittedNow,
     }
-    const refusals = finalRiskRefusals(check)
+    const refusals = finalRiskRefusals(checkInput)
+    check = checkInput as unknown as Record<string, unknown>
     if (refusals.length) {
       const message = `Refused at final revalidation — ${refusals.join('; ')}`
       recordVenueEvent('alpaca-paper', 'refused', message)
       log().warn(`Alpaca paper: ${message}`)
       return { ok: false, message, venueOrderId: null, refusedByGate: false }
     }
-    recordVenueEvent('alpaca-paper', 'note', `final revalidation passed: ${finalRiskPasses(check).join('; ')}`)
+    // Reserve before the send, so a crash between the send and its journal line still counts it.
+    reservation = newReservation({ mode: 'paper', symbol: ticket.symbol, side: ticket.side, notional: notionalAtSubmit })
+    addReservation(riskStateStore(), reservation)
+    recordVenueEvent('alpaca-paper', 'note', `final revalidation passed: ${finalRiskPasses(checkInput as never).join('; ')}`)
   } catch (err) {
     const message = `the paper account could not be re-read at submission, so nothing was sent (${err instanceof Error ? err.message : String(err)})`
     recordVenueEvent('alpaca-paper', 'refused', message)
@@ -379,6 +408,7 @@ async function sendAlpacaOrderLocked(ticketId: string): Promise<{ ok: boolean; m
   }
 
   // No await between the validation above and this call: nothing can change in the window.
+  const store = riskStateStore()
   try {
     const placed = await client().placeOrder(PAPER, {
       symbol: ticket.symbol,
@@ -388,7 +418,8 @@ async function sendAlpacaOrderLocked(ticketId: string): Promise<{ ok: boolean; m
       ...(ticket.sizeUnit === 'notional' ? { notional: String(ticket.size) } : { qty: String(ticket.size) }),
       ...(ticket.orderType === 'limit' && ticket.limitPrice !== null ? { limit_price: String(ticket.limitPrice) } : {}),
     })
-    noteSubmission(ticket.symbol, ticket.side, notionalAtSubmit)
+    if (reservation) attachOrderId(store, reservation.id, placed.id)
+    noteSubmission(ticket.symbol, ticket.side, notionalAtSubmit, Date.now(), placed.id)
     openTrade(ticket, placed.id, ticket.estimatedPrice)
     recordVenueEvent('alpaca-paper', 'sent', `${ticket.confirmation} → order ${placed.id} ${placed.status}`)
     log().info(`Alpaca paper: order SENT ${placed.id} ${ticket.side} ${ticket.size} ${ticket.symbol}`)
@@ -398,6 +429,8 @@ async function sendAlpacaOrderLocked(ticketId: string): Promise<{ ok: boolean; m
       venueOrderId: placed.id, refusedByGate: false,
     }
   } catch (err) {
+    // The broker did not take the order: release the reservation so it does not shrink the limits.
+    if (reservation) releaseReservation(store, reservation.id)
     const message = err instanceof AlpacaError ? err.message : err instanceof Error ? err.message : String(err)
     recordVenueEvent('alpaca-paper', 'error', message)
     log().warn(`Alpaca paper: send failed — ${message}`)

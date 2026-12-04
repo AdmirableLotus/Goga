@@ -48,17 +48,38 @@ export const JOURNAL_MAX_ENTRIES = 1000
 /** How many of the oldest entries move into an archive when the cap is reached. */
 export const JOURNAL_ARCHIVE_CHUNK = 500
 
+/**
+ * A record's identity, for deduplication across the active file and its archives.
+ *
+ * Deliberately built from the fields that make a trade record what it is. Two records that agree on
+ * all of them are the same trade written twice — which is exactly what a retention pass re-run after
+ * a restart would produce if it were not checked.
+ */
+export function archiveKey(e: TradingJournalEntry): string {
+  return [e.time, e.symbol, e.side, e.qty, e.price, e.reason, e.status, e.orderId ?? ''].join('|')
+}
+
 export class TradingJournal {
   constructor(private file: string) {}
 
   /** Every entry, oldest first. Fails closed with a named cause. */
   read(): JournalRead {
+    return this.readFile(this.file)
+  }
+
+  /** One file read, with the same fail-closed rules. Used for the active file and every archive. */
+  private readFile(file: string, optional = false): JournalRead {
     let text: string
     try {
-      text = fs.readFileSync(this.file, 'utf8')
+      text = fs.readFileSync(file, 'utf8')
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code
-      if (code === 'ENOENT') return { ok: true, entries: [] } // a genuine first run
+      if (code === 'ENOENT') {
+        // The active file missing on a genuine first run is an empty journal; an archive that
+        // vanished between listing it and reading it is not the journal's problem either.
+        if (optional || file === this.file) return { ok: true, entries: [] }
+        return { ok: true, entries: [] }
+      }
       return { ok: false, code: 'unreadable', problem: `the trading journal could not be read (${code ?? 'unknown error'})` }
     }
     if (!text.trim()) return { ok: true, entries: [] }
@@ -68,7 +89,9 @@ export class TradingJournal {
     } catch {
       return {
         ok: false, code: 'corrupt',
-        problem: 'the trading journal is not valid JSON (it was probably cut short while being written), so Goga will not add to it or read past it',
+        problem: file === this.file
+          ? 'the trading journal is not valid JSON (it was probably cut short while being written), so Goga will not add to it or read past it'
+          : `the trading journal archive ${path.basename(file)} is not valid JSON, so the records in it cannot be read`,
       }
     }
     if (!Array.isArray(parsed)) {
@@ -84,19 +107,78 @@ export class TradingJournal {
     return { ok: true, entries }
   }
 
-  /** The newest `limit` entries. An unreadable journal yields nothing rather than a fake empty list. */
+  /**
+   * Every record: the active file plus every archive, oldest first, with each record appearing
+   * exactly once.
+   *
+   * The defect this fixes: `read()` saw only the active file, so as soon as retention moved the
+   * oldest records into an archive they disappeared from every read, lookup and search — the
+   * records were preserved on disk and invisible to the product. Deduplication is by record
+   * identity (time + symbol + side + qty + price + reason), so a retention pass that ran twice, or
+   * a restart in the middle of one, cannot make a record appear twice.
+   */
+  all(): JournalRead {
+    const active = this.read()
+    if (!active.ok) return active
+    const seen = new Set<string>()
+    const out: TradingJournalEntry[] = []
+    const add = (e: TradingJournalEntry) => {
+      const k = archiveKey(e)
+      if (seen.has(k)) return
+      seen.add(k)
+      out.push(e)
+    }
+    // Archives first: they hold the OLDEST records, and this keeps the merged list oldest-first.
+    for (const a of this.archives()) {
+      const r = this.readFile(a, true)
+      if (!r.ok) return r // a corrupt archive is reported, not silently skipped
+      for (const e of r.entries) add(e)
+    }
+    for (const e of active.entries) add(e)
+    return { ok: true, entries: out }
+  }
+
+  /**
+   * Every record matching a text query, across the active file and every archive.
+   *
+   * The query is matched case-insensitively against the fields a person would search by: symbol,
+   * side, reason, status, order id and the date. An empty query returns every record.
+   */
+  search(query: string): TradingJournalEntry[] {
+    const q = String(query ?? '').trim().toLowerCase()
+    const r = this.all()
+    if (!r.ok) return []
+    if (!q) return r.entries
+    return r.entries.filter(e => {
+      const hay = [e.symbol, e.side, e.reason, e.status, e.orderId ?? '', e.time, String(e.qty), String(e.price)]
+        .join(' ').toLowerCase()
+      return hay.includes(q)
+    })
+  }
+
+  /** The newest `limit` entries, including any that retention has archived. */
   recent(limit = 20): TradingJournalEntry[] {
-    const r = this.read()
+    const r = this.all()
     return r.ok ? r.entries.slice(-limit) : []
   }
 
   /**
    * Append an entry. Refuses — with the cause — when the current journal cannot be read, so a
    * corrupt file is never overwritten. Archives rather than truncating when the cap is reached.
+   *
+   * A record that already exists anywhere in the journal — active file or any archive — is not
+   * written again, so a retention pass repeated after a restart cannot duplicate it.
    */
   append(entry: TradingJournalEntry): { ok: true; archived: string | null } | { ok: false; problem: string } {
+    // The active file first: a corrupt active file is a refusal, unchanged from before.
     const r = this.read()
     if (!r.ok) return { ok: false, problem: `${r.problem}. Nothing was written, so no earlier record was destroyed.` }
+    // Then the whole set, so a record that lives in an archive is not added a second time.
+    const merged = this.all()
+    if (!merged.ok) return { ok: false, problem: `${merged.problem}. Nothing was written, so no earlier record was destroyed.` }
+    if (merged.entries.some(e => archiveKey(e) === archiveKey(entry))) {
+      return { ok: true, archived: null }
+    }
     const all = [...r.entries, entry]
     let active = all
     let archived: string | null = null
