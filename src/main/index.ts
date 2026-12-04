@@ -37,6 +37,7 @@ import { setLivePublisher } from './services/lab/liveRun'
 import { registerSetupHandlers } from './handlers/setup'
 import { startJobs, stopJobs } from './services/jobs/instance'
 import { reconcileStaleRuns } from './services/lab/runs'
+import { broker } from './services/broker/service'
 import { ActionStore } from './services/actionStore'
 import { AgentLoop } from './services/agentLoop'
 import { LocalLlamaService } from './services/localLlama'
@@ -289,6 +290,15 @@ app.whenReady().then(() => {
   // A Lab run left 'running' by a crash is marked stopped, so the record never lies that an
   // offensive process is still going when no process exists.
   reconcileStaleRuns()
+
+  // Order reservations persisted from the last run are compared with the broker's open orders
+  // before anything may be submitted: an order still open stays counted, one that is gone is
+  // released, and an order the broker lists with no reservation is counted. Read-only until the
+  // broker answers, and no order is placed — a failure leaves the reservations as they were, which
+  // over-counts rather than under-counts.
+  {
+    void broker().reconcileOrderReservations('paper').catch(() => { /* left as they were */ })
+  }
 
   // Hands-free "hey goga": start the always-on wake listener at launch when
   // enabled, so it works with the window open — not only when asleep in the tray.

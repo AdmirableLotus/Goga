@@ -44,6 +44,29 @@ export interface PersistedExposure {
   value: number
 }
 
+/**
+ * An order Goga has sent, or is about to send, whose commitment it must keep counting.
+ *
+ * The defect this fixes: the record of a just-sent order lived in memory only. A restart dropped
+ * it, so after a restart the account looked as though nothing had been committed until the broker
+ * happened to list the order — and a reservation for an order the broker never accepted was
+ * invisible either way. These are persisted in the same atomic state file and reconciled with the
+ * broker's open orders on startup.
+ */
+export interface OrderReservation {
+  /** Stable id for the reservation itself. */
+  id: string
+  /** The broker's order id, once a response came back. Null while the send is in flight. */
+  orderId: string | null
+  mode: 'paper' | 'live'
+  symbol: string
+  side: 'buy' | 'sell'
+  /** The dollar value committed, as computed at submission. */
+  notional: number
+  /** When the reservation was taken. */
+  at: string
+}
+
 export interface ExposureSnapshot {
   asOf: string
   equity: number
@@ -66,6 +89,8 @@ export interface RiskSnapshot {
   exposure: ExposureSnapshot | null
   /** Intents still outstanding, plus spent ids kept as tombstones. */
   openIntents: PersistedIntent[]
+  /** Orders sent whose commitment must still be counted, persisted so a restart keeps counting it. */
+  reservations: OrderReservation[]
   lastBootAt: string | null
   bootCount: number
 }
@@ -113,6 +138,7 @@ export function freshSnapshot(now: Date): RiskSnapshot {
     dayLoss: null,
     exposure: null,
     openIntents: [],
+    reservations: [],
     lastBootAt: null,
     bootCount: 0,
   }
@@ -190,6 +216,12 @@ function normalise(s: RiskSnapshot): RiskSnapshot {
       openPositionCount: Number(s.exposure.openPositionCount) || 0,
     } : null,
     dayLoss: isObject(s.dayLoss) ? { day: String(s.dayLoss.day ?? ''), realizedPnl: Number(s.dayLoss.realizedPnl) || 0 } : null,
+    reservations: Array.isArray(s.reservations) ? s.reservations.filter(isObject).map(r => ({
+      id: String(r.id ?? ''), orderId: r.orderId === null || r.orderId === undefined ? null : String(r.orderId),
+      mode: r.mode === 'live' ? 'live' as const : 'paper' as const,
+      symbol: String(r.symbol ?? ''), side: r.side === 'sell' ? 'sell' as const : 'buy' as const,
+      notional: Number(r.notional), at: String(r.at ?? ''),
+    })) : [],
   }
 }
 

@@ -16,6 +16,8 @@ export interface RecentSubmission {
   side: 'buy' | 'sell'
   notional: number
   at: number
+  /** The broker's order id, when one came back, so it is not counted twice against a reservation. */
+  orderId?: string | null
 }
 
 /** Long enough to cover the write-then-list gap; short enough not to double-count for long. */
@@ -23,9 +25,9 @@ export const RECENT_SUBMISSION_MS = 120_000
 
 const recent: RecentSubmission[] = []
 
-export function noteSubmission(symbol: string, side: 'buy' | 'sell', notional: number, now = Date.now()): void {
+export function noteSubmission(symbol: string, side: 'buy' | 'sell', notional: number, now = Date.now(), orderId: string | null = null): void {
   if (!Number.isFinite(notional) || notional <= 0) return
-  recent.push({ symbol, side, notional: Math.abs(notional), at: now })
+  recent.push({ symbol, side, notional: Math.abs(notional), at: now, orderId })
   // Keep it small; nothing needs a long history here.
   while (recent.length > 50) recent.shift()
 }

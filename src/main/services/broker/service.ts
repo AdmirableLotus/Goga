@@ -8,12 +8,13 @@ import { keysFor, credentialStatus } from './credentials'
 import { readAudit, recordAudit } from './audit'
 import {
   limits, limitSources, lossLimitReached, noteLossBreach, persistExposure, readState, readStateResult,
-  riskPasses, riskRefusals, tradingDay, writeState, type RiskState,
+  riskPasses, riskRefusals, riskStateStore, tradingDay, writeState, type RiskState,
 } from './risk'
 import { finalRiskPasses, finalRiskRefusals, type FinalRiskState } from '../risk/orders'
 import { persistIntent, markIntentSpent, liveIntents } from '../risk/intents'
 import { buildSymbolExposure, committedBefore } from '../risk/exposure'
 import { noteSubmission, recentSubmissions } from '../risk/recentSubmissions'
+import { addReservation, attachOrderId, newReservation, readReservations, reconcileReservations, releaseReservation } from '../risk/reservations'
 import { withSubmissionLock } from '../risk/submissionQueue'
 import type { RiskSnapshot } from '../risk/state'
 import { IntentBook, intentFingerprint } from './intents'
@@ -214,16 +215,21 @@ export class BrokerService {
     // counted. `sinceReadMs` stays 0: these reads were taken a moment ago.
     const stateRead = readStateResult()
     const l = limitSources()
+    const reservations = readReservations(riskStateStore(), mode)
+    const openOrderViews = openOrders.map(o => ({
+      symbol: o.symbol, side: o.side, notional: o.notional === null ? null : Number(o.notional),
+      qty: o.qty === null ? null : Number(o.qty), limit_price: o.limit_price === null ? null : Number(o.limit_price),
+      filled_avg_price: o.filled_avg_price === null ? null : Number(o.filled_avg_price),
+    }))
+    const intentsNow = liveIntents()
+    const submittedNow = recentSubmissions()
     const exposure = buildSymbolExposure({
       symbol,
       positions: positions.map(p => ({ symbol: p.symbol, value: Math.abs(Number(p.market_value) || 0) })),
-      orders: openOrders.map(o => ({
-        symbol: o.symbol, side: o.side, notional: o.notional === null ? null : Number(o.notional),
-        qty: o.qty === null ? null : Number(o.qty), limit_price: o.limit_price === null ? null : Number(o.limit_price),
-        filled_avg_price: o.filled_avg_price === null ? null : Number(o.filled_avg_price),
-      })),
-      intents: liveIntents(),
-      submitted: recentSubmissions(),
+      orders: openOrderViews,
+      intents: intentsNow,
+      submitted: submittedNow,
+      reservations,
     })
     const check = {
       mode, symbol, side, notional: estimatedNotional, equity, buyingPower: Number(account.buying_power ?? 0),
@@ -234,6 +240,7 @@ export class BrokerService {
       state: stateRead.ok ? toFinalState(stateRead.state) : null,
       stateProblem: stateRead.ok ? null : stateRead.problem,
       today: tradingDay(), snapshotAsOf: new Date().toISOString(), exposure,
+      openOrders: openOrderViews, intents: intentsNow, submitted: submittedNow, reservations,
     }
     const refusals = finalRiskRefusals(check)
     if (refusals.length) {
@@ -347,9 +354,11 @@ export class BrokerService {
     markIntentSpent(i.id)
 
     // ── FINAL REVALIDATION ────────────────────────────────────────────────────────────────
-    // Read the risk state. An unreadable state is a refusal with its own named cause.
-    const stateRead = readStateResult()
-    const l = limitSources()
+    // NOTE the order of the next two blocks. The account is read FIRST and the risk state and the
+    // limits are read AFTER it, so the kill switch and the limits being applied are the ones in
+    // force at the instant of the decision — not the ones that were in force when the read started.
+    // Reading them first (as the previous version did) let a halt or a tightened limit that landed
+    // during the account reads pass unseen.
 
     // Re-price and re-read the account. If the reads fail, nothing is sent: an order that cannot
     // be re-checked is not allowed through on the strength of a check made when it was prepared.
@@ -359,13 +368,12 @@ export class BrokerService {
     let positions: { symbol: string; value: number; side: string }[] = []
     let openOrders: { symbol: string; side: string; notional: number | null; qty: number | null; limit_price: number | null; filled_avg_price: number | null }[] = []
     let openOrderNotional = 0
-    let priceNow = 0
+    let priceNow = Number.NaN
     let snapshotAsOf = new Date().toISOString()
     try {
       const [account, held, working] = await Promise.all([
         this.client(i.mode).account(i.mode), this.client(i.mode).positions(i.mode), this.client(i.mode).orders(i.mode, 'open', 100),
       ])
-      snapshotAsOf = new Date().toISOString()
       equity = Number(account.equity ?? 0)
       buyingPower = Number(account.buying_power ?? 0)
       const lastEquity = Number(account.last_equity ?? 0)
@@ -385,43 +393,61 @@ export class BrokerService {
         const px = Number(o.limit_price) || Number(o.filled_avg_price) || 0
         return q > 0 && px > 0 ? s + q * px : s
       }, 0)
-      // Re-price the order at the live price where the broker lists one. A share order is valued at
-      // the current mark; a notional order keeps the dollar amount, which is what it will send.
+      // Re-price the order at the price as it is NOW. A share order is valued at the current mark.
+      // There is NO fallback to the price cached when the order was prepared: that stale price is
+      // exactly what would let an order prepared at $100 go out when the symbol now trades at $150.
+      // If no current price can be read, the order is refused by name below.
       if (i.qty !== null) {
         try {
           const bars = await this.client(i.mode).dailyBars(i.symbol, 5)
           priceNow = Number(bars[bars.length - 1]?.c ?? 0)
-        } catch { /* the reads below, then the intent's own estimate */ }
+        } catch { /* tried again below, then refused */ }
         if (!(priceNow > 0)) {
           const raw = held.find(p => p.symbol.replace('/', '') === i.symbol.replace('/', ''))
-          priceNow = Number(raw?.current_price ?? 0)
+          priceNow = Number(raw?.current_price ?? 0) || Number.NaN
         }
-        if (!(priceNow > 0)) priceNow = Number(i.estimatedPrice)
       }
+      // The clock for every staleness bound below starts when the figures were read.
+      snapshotAsOf = new Date().toISOString()
     } catch (err) {
       return refuse(`the account could not be re-read at submission time, so nothing was sent (${err instanceof Error ? err.message : String(err)})`)
     }
 
+    if (i.qty !== null && !(priceNow > 0)) {
+      return refuse(
+        `the price of ${i.symbol} could not be read at submission, so this order cannot be sized against the limits`
+        + ' — nothing was sent. The price used when it was prepared is deliberately not reused.',
+      )
+    }
+
+    // The risk state and the limits, read at the last instant — after the account reads, with no
+    // `await` between this and the decision below.
+    const stateRead = readStateResult()
+    const l = limitSources()
+
     const notionalAtSubmit = i.qty !== null ? Math.abs(i.qty) * priceNow : Math.abs(i.estimatedNotional)
 
     // Everything already promised to this symbol: the position, buys working at the broker,
-    // unsent Goga intents, and what this process just sent.
+    // unsent Goga intents, what this process just sent, and reservations persisted across restarts.
+    const reservations = readReservations(riskStateStore(), i.mode)
     const exposure = buildSymbolExposure({
       symbol: i.symbol,
       positions: positions.map(p => ({ symbol: p.symbol, value: p.value })),
       orders: openOrders,
       intents: liveIntents().filter(x => x.id !== i.id),
       submitted: recentSubmissions(),
+      reservations,
     })
 
     const check = {
       mode: i.mode, symbol: i.symbol, side: i.side, notional: notionalAtSubmit,
       equity, buyingPower, price: i.qty !== null ? priceNow : undefined, dayPnlPct, positions,
-      openOrderNotional, pendingIntentNotional: exposure.pendingBuys,
+      openOrderNotional, pendingIntentNotional: exposure.pendingBuys + exposure.pendingSells,
       limits: l.merged, positionCaps: l.positionCaps, orderCaps: l.orderCaps,
       state: stateRead.ok ? toFinalState(stateRead.state) : null,
       stateProblem: stateRead.ok ? null : stateRead.problem,
       today: tradingDay(), snapshotAsOf, exposure,
+      openOrders, intents: liveIntents().filter(x => x.id !== i.id), reservations,
     }
     const refusals = finalRiskRefusals(check)
     if (refusals.length) {
@@ -430,11 +456,20 @@ export class BrokerService {
       return refuse(`Refused at final revalidation — ${refusals.join('; ')}`, 'refused')
     }
 
-    // Everything still holds. Record what was checked at submission, then send.
+    // Everything still holds. Reserve the commitment BEFORE the send, in the persisted state, so a
+    // crash between the send and its audit line still leaves the money counted. A refused or
+    // failed send releases it again below.
+    const store = riskStateStore()
+    const reservation = newReservation({
+      mode: i.mode, symbol: i.symbol, side: i.side, notional: notionalAtSubmit,
+    })
+    addReservation(store, reservation)
+
+    // Record what was checked at submission, then send.
     persistExposure(equity, positions)
     recordAudit({
       stage: 'intent', mode: i.mode, symbol: i.symbol, side: i.side, qty: i.qty, notional: notionalAtSubmit,
-      orderType: i.orderType, price: i.estimatedPrice,
+      orderType: i.orderType, price: priceNow,
       detail: `final revalidation passed: ${finalRiskPasses(check).join('; ')}`,
     })
     // ──────────────────────────────────────────────────────────────────────────────────────
@@ -458,12 +493,13 @@ export class BrokerService {
     }
     try {
       const placed = await this.client(i.mode).placeOrder(i.mode, body)
-      // The broker may not list this order for a moment. Record it here so the next submission on
-      // this symbol counts it instead of seeing an empty book.
-      noteSubmission(i.symbol, i.side, notionalAtSubmit)
+      // Attach the broker's id to the reservation, and record the submission for the short window
+      // before the broker lists the order.
+      attachOrderId(store, reservation.id, placed.id)
+      noteSubmission(i.symbol, i.side, notionalAtSubmit, Date.now(), placed.id)
       const audit = recordAudit({
-        stage: 'sent', mode: i.mode, symbol: i.symbol, side: i.side, qty: i.qty, notional: i.estimatedNotional,
-        orderType: i.orderType, price: i.estimatedPrice,
+        stage: 'sent', mode: i.mode, symbol: i.symbol, side: i.side, qty: i.qty, notional: notionalAtSubmit,
+        orderType: i.orderType, price: priceNow,
         orderId: placed.id, detail: `${placed.status} ${placed.side} ${placed.qty ?? `$${placed.notional}`} ${placed.symbol}`,
       })
       log().info(`Broker: order SENT ${placed.id} (${i.mode}) ${placed.side} ${placed.qty ?? placed.notional} ${placed.symbol}`)
@@ -473,10 +509,34 @@ export class BrokerService {
         audit,
       }
     } catch (err) {
+      // The broker did not take the order, so the money is not committed: release the reservation.
+      releaseReservation(store, reservation.id)
       const detail = err instanceof AlpacaError ? err.message : err instanceof Error ? err.message : String(err)
-      const audit = recordAudit({ stage: 'error', mode: i.mode, symbol: i.symbol, side: i.side, qty: i.qty, notional: i.estimatedNotional, orderType: i.orderType, price: i.estimatedPrice, detail })
+      const audit = recordAudit({ stage: 'error', mode: i.mode, symbol: i.symbol, side: i.side, qty: i.qty, notional: notionalAtSubmit, orderType: i.orderType, price: priceNow, detail })
       log().warn(`Broker: order failed: ${detail}`)
       return { ok: false, orderId: null, status: null, message: detail, audit }
+    }
+  }
+
+  /**
+   * Startup reconciliation: compare the persisted reservations with the broker's open orders.
+   *
+   * Called once, before anything may be submitted. A reservation for an order the broker still
+   * lists stays counted; one whose order is gone is released; an order the broker lists with no
+   * reservation is counted from now on. Never throws — a failure to read the account leaves the
+   * reservations as they are, which over-counts rather than under-counts.
+   */
+  async reconcileOrderReservations(mode: BrokerMode = 'paper'): Promise<{ ok: boolean; message: string }> {
+    if (!modeKeys(mode)) return { ok: false, message: `no ${mode} key is stored, so the reservations were left as they were` }
+    try {
+      const open = await this.client(mode).orders(mode, 'open', 200)
+      const out = reconcileReservations(riskStateStore(), open)
+      if (!out.ok) return { ok: false, message: `the risk state could not be read (${out.problem}), so the reservations were left as they were` }
+      const message = `reservations reconciled: ${out.kept.length} still open, ${out.released.length} released, ${out.added} broker order(s) newly counted`
+      log().info(`Broker: ${message}`)
+      return { ok: true, message }
+    } catch (err) {
+      return { ok: false, message: `the broker's open orders could not be read (${err instanceof Error ? err.message : String(err)}), so the reservations were left as they were` }
     }
   }
 

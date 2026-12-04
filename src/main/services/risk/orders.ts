@@ -1,9 +1,10 @@
 import type { RiskLimitsView } from '../../../shared/broker'
 import {
-  buildSymbolExposure, committedBefore, describeExposure, isReducing, projectedExposure,
-  type ExposureOrder, type ExposurePosition, type SymbolExposure,
+  bareSymbol, buildSymbolExposure, committedBefore, committedSymbols, describeExposure, isReducing,
+  projectedExposure, sellableRemaining, sellsCommitted, type ExposureOrder, type ExposurePosition,
+  type SymbolExposure,
 } from './exposure'
-import type { PersistedIntent } from './state'
+import type { OrderReservation, PersistedIntent } from './state'
 
 /**
  * The last check before an order is submitted — the one place the rules live.
@@ -16,20 +17,36 @@ import type { PersistedIntent } from './state'
  * immediately before its network call, with no `await` in between (see services/risk/submissionQueue.ts
  * for how the read-decide-send sequence is also serialised so two orders cannot both pass).
  *
- * Two rules govern the shape of every refusal here:
+ * Three rules govern the shape of every refusal here:
  *
  *   1. **Anything unreadable, absent, stale or not a number is a refusal by name.** A NaN equity, a
- *      zero price, a missing buying power, a snapshot older than `SNAPSHOT_STALE_MS`: each is a
+ *      zero price, a missing buying power, a working order whose size cannot be worked out, a
+ *      reservation with no usable time, an account read older than `SNAPSHOT_STALE_MS`: each is a
  *      sentence about that exact field, never a quiet zero and never a pass. An order of unknown
  *      size must not read as harmless.
  *
- *   2. **A position-reducing exit is judged differently from growth.** The per-order, per-position
- *      and per-symbol caps exist to stop exposure growing; a sell that lowers exposure cannot be
- *      trapped by them. The kill switch still stops it (the user asked for a hard stop), and the
- *      daily loss limit does not (an exit lowers risk, so refusing it at the loss limit would lock
- *      the loss in). `isReducing` is the exact test, and it never treats a sell larger than the
- *      holding — a new short — as a reduction.
+ *   2. **Everything already committed on a symbol is counted before this order.** The held
+ *      position, buy orders working at the broker, unsent intents, orders just sent and
+ *      reservations persisted across restarts all count against the per-symbol cap and the
+ *      position-slot limit. Sells already working, unsent or reserved count against the holding, so
+ *      two overlapping sells cannot together exceed it.
+ *
+ *   3. **A position-reducing exit is judged differently from growth — but only against the growth
+ *      caps.** The per-order, per-position and position-slot caps exist to stop exposure growing; a
+ *      sell that lowers exposure cannot be trapped by them. The kill switch and the daily loss
+ *      limit still apply to it: the user approved an exemption from the growth caps, not from those
+ *      two. `isReducing` is the exact test, and it never treats a sell larger than the selling
+ *      room — a new short — as a reduction.
  */
+
+/**
+ * How old a market/account read may be and still be trusted for a submission.
+ *
+ * Sixty seconds: longer than any of the reads these paths make, short enough that an order cannot
+ * be judged against an account that has moved. A snapshot older than this is refused by name with
+ * its age, so the next step (read again) is obvious.
+ */
+export const SNAPSHOT_STALE_MS = 60_000
 
 export interface FinalPosition {
   symbol: string
@@ -46,15 +63,6 @@ export interface FinalRiskState {
   /** Realised result for one trading day, when one is recorded. */
   dayLoss: { day: string; realizedPnl: number } | null
 }
-
-/**
- * How old a market/account read may be and still be trusted for a submission.
- *
- * Sixty seconds: longer than any of the reads these paths make, short enough that an order cannot
- * be judged against an account that has moved. A snapshot older than this is refused by name with
- * its age, so the next step (read again) is obvious.
- */
-export const SNAPSHOT_STALE_MS = 60_000
 
 export interface FinalCheckInput {
   mode: 'paper' | 'live'
@@ -92,7 +100,7 @@ export interface FinalCheckInput {
   buyingPower?: number
   /** The mark/last price used to value this order. A zero or negative price is refused by name. */
   price?: number
-  /** When the account/positions read that produced this input was taken. */
+  /** When the account/positions read that produced this input was taken. Required by the gate. */
   snapshotAsOf?: string
   /** The clock to measure staleness against. Defaults to now. */
   now?: Date
@@ -107,6 +115,8 @@ export interface FinalCheckInput {
   intents?: PersistedIntent[]
   /** Submissions Goga just made that the broker list may not show yet. */
   submitted?: { symbol: string; side: 'buy' | 'sell'; notional: number }[]
+  /** Order reservations persisted across restarts, counted against the symbol and the slots. */
+  reservations?: OrderReservation[]
   /** Position quantity and percent, when the caller has them. Validated when present. */
   positionDetail?: { symbol: string; qty: number; exposurePct: number }[]
 }
@@ -117,7 +127,7 @@ const finite = (n: unknown): n is number => typeof n === 'number' && Number.isFi
 
 /**
  * The exposure used for the per-symbol cap. Built from whatever the caller passed; a caller that
- * passes nothing still gets a figure from positions and the pending-intent total.
+ * passes nothing still gets a figure from positions, the pending-intent total and the reservations.
  */
 export function exposureFor(input: FinalCheckInput): SymbolExposure {
   if (input.exposure) return input.exposure
@@ -134,6 +144,7 @@ export function exposureFor(input: FinalCheckInput): SymbolExposure {
     orders: input.openOrders,
     intents,
     submitted: input.submitted,
+    reservations: input.reservations,
   })
 }
 
@@ -143,14 +154,17 @@ export function exposureFor(input: FinalCheckInput): SymbolExposure {
  */
 export function validateRiskInputs(input: FinalCheckInput): string[] {
   const out: string[] = []
+  const now = input.now ?? new Date()
 
   // The snapshot's age. An account read from a minute ago is not the account.
-  if (input.snapshotAsOf !== undefined) {
-    const at = Date.parse(input.snapshotAsOf)
+  if (input.snapshotAsOf === undefined || input.snapshotAsOf === null || String(input.snapshotAsOf).trim() === '') {
+    out.push('no time is given for the account read, so its age cannot be checked and the figures cannot be trusted')
+  } else {
+    const at = Date.parse(String(input.snapshotAsOf))
     if (!Number.isFinite(at)) {
-      out.push(`the time of the account read could not be read ("${input.snapshotAsOf}"), so the figures cannot be trusted`)
+      out.push(`the time of the account read could not be read ("${String(input.snapshotAsOf)}"), so the figures cannot be trusted`)
     } else {
-      const age = (input.now ?? new Date()).getTime() - at
+      const age = now.getTime() - at
       if (age > SNAPSHOT_STALE_MS) {
         out.push(`the account figures are ${Math.round(age / 1000)} seconds old, past the ${Math.round(SNAPSHOT_STALE_MS / 1000)}-second limit, so they are too old to judge an order against — read the account again`)
       }
@@ -189,6 +203,59 @@ export function validateRiskInputs(input: FinalCheckInput): string[] {
   // The aggregate figures the caller computed.
   if (!finite(input.notional)) out.push('this order has no computable dollar value')
   if (!finite(input.openOrderNotional) || input.openOrderNotional < 0) out.push('the value of orders already working at the broker is not a usable number')
+  if (!finite(input.pendingIntentNotional) || input.pendingIntentNotional < 0) out.push('the value of unsent orders is not a usable number')
+
+  // The exposure on this symbol. Every part of it is a number, or the order cannot be judged.
+  const exposure = exposureFor(input)
+  if (!finite(exposure.held)) out.push(`the held value on ${bareSymbol(input.symbol)} is not a number, so the exposure on that symbol is unknown`)
+  else if (exposure.held < 0) out.push(`the held value on ${bareSymbol(input.symbol)} is negative, which is impossible, so the exposure on that symbol is unknown`)
+  const label: Record<string, string> = {
+    workingBuys: 'working buys', pendingBuys: 'unsent buys', submittedBuys: 'just-sent buys', reservedBuys: 'reservations',
+    workingSells: 'working sells', pendingSells: 'unsent sells', reservedSells: 'reserved sells',
+  }
+  for (const [field, name] of Object.entries(label)) {
+    const v = (exposure as unknown as Record<string, unknown>)[field]
+    if (!finite(v)) out.push(`the exposure figure for ${name} on ${bareSymbol(input.symbol)} is not a number, so nothing can be counted against the limit`)
+    else if ((v as number) < 0) out.push(`the exposure figure for ${name} on ${bareSymbol(input.symbol)} is negative, which is impossible`)
+  }
+  for (const u of exposure.unknownOrders ?? []) {
+    out.push(`the size of ${u} could not be worked out, so what is already committed on ${bareSymbol(input.symbol)} is unknown`)
+  }
+
+  // Working orders the caller listed separately: each must have a size, or be named.
+  for (const o of input.openOrders ?? []) {
+    if (!sameSymbolLoose(o.symbol, input.symbol)) continue
+    const n = Number(o.notional)
+    const q = Math.abs(Number(o.qty))
+    const px = Number(o.limit_price) || Number(o.filled_avg_price) || 0
+    const usable = (Number.isFinite(n) && n > 0) || (Number.isFinite(q) && q > 0 && px > 0)
+    if (!usable && !(exposure.unknownOrders ?? []).length) {
+      out.push(`the size of a working ${String(o.side ?? 'buy')} order on ${bareSymbol(input.symbol)} could not be worked out, so what is already committed there is unknown`)
+    }
+  }
+
+  // Unsent orders: each must carry a usable value, or be named.
+  for (const i of input.intents ?? []) {
+    if (!i || i.spent) continue
+    const v = Number(i.notional)
+    if (!finite(v) || v <= 0) out.push(`the unsent order ${i.id || '(no id)'} has no usable dollar value, so it cannot be counted against the limit`)
+  }
+
+  // Reservations: a usable value and a readable time, or a named refusal.
+  for (const r of input.reservations ?? []) {
+    if (!r) continue
+    const v = Number(r.notional)
+    if (!finite(v) || v <= 0) out.push(`the reservation ${r.id || '(no id)'} has no usable dollar value, so it cannot be counted against the limit`)
+    const at = Date.parse(String(r.at ?? ''))
+    if (!Number.isFinite(at)) {
+      out.push(`the reservation ${r.id || '(no id)'} has a time that could not be read, so its age is unknown`)
+      continue
+    }
+    const age = now.getTime() - at
+    if (age > SNAPSHOT_STALE_MS) {
+      out.push(`the reservation ${r.id || '(no id)'} is ${Math.round(age / 1000)} seconds old, past the ${Math.round(SNAPSHOT_STALE_MS / 1000)}-second limit, so it cannot be trusted to describe what is committed`)
+    }
+  }
 
   // The limits themselves. A NaN limit would let anything through.
   const l = input.limits
@@ -211,6 +278,8 @@ export function validateRiskInputs(input: FinalCheckInput): string[] {
 
   return [...new Set(out)]
 }
+
+const sameSymbolLoose = (a: unknown, b: unknown) => bareSymbol(String(a ?? '')) === bareSymbol(String(b ?? ''))
 
 /** Every reason this order may not be submitted right now. Empty means it may. */
 export function finalRiskRefusals(input: FinalCheckInput): string[] {
@@ -251,9 +320,27 @@ export function finalRiskRefusals(input: FinalCheckInput): string[] {
   const after = projectedExposure(exposure, input.side, input.notional)
   const reducing = isReducing(exposure, input.side, input.notional)
 
-  // 5. Growth caps. A position-reducing exit is exempt from all of them — that is the rule
-  //    implemented here, and `reducing` is the only way in.
-  if (!reducing) {
+  // 5. A sell that would take more than the selling room, or sell a symbol with nothing held, is a
+  //    short — not an exit. It is refused by name here, rather than being judged as growth and
+  //    quietly sent, which is how an accidental short used to happen. This runs whether or not the
+  //    order is reducing, because "not reducing" is exactly the case that opens a short.
+  if (input.side === 'sell' && !reducing) {
+    const room = sellableRemaining(exposure)
+    if (!(exposure.held > 0)) {
+      out.push(`there is no ${input.symbol} position to sell, so this order would open a short — Goga does not open shorts from a sell`)
+    } else {
+      out.push(
+        `only ${money(room)} of ${input.symbol} is available to sell (held ${money(exposure.held)}`
+        + `${sellsCommitted(exposure) ? `, less ${money(sellsCommitted(exposure))} already committed to sells` : ''})`
+        + ` and this order is ${money(Math.abs(input.notional))} — sending it would open a short, which Goga will not do from a sell`,
+      )
+    }
+  }
+
+  // 6. Growth caps. A position-reducing exit is exempt from all of them — that is the one
+  //    exemption the user approved. `reducing` is the only way in, and it accounts for sells
+  //    already committed, so two overlapping sells cannot both be exempt.
+  if (!reducing && input.side === 'buy') {
     // Per-order cap.
     const orderCap = Math.min(input.limits.maxOrderNotional, ...(input.orderCaps ?? [input.limits.maxOrderNotional]))
     if (input.notional > orderCap) {
@@ -277,15 +364,32 @@ export function finalRiskRefusals(input: FinalCheckInput): string[] {
       }
     }
 
-    // Position slots, counting orders already working as slots taken.
-    const slots = input.positions.filter(p => p.value > 0).length + (input.openOrderNotional > 0 ? 1 : 0)
-    if (input.side === 'buy' && exposure.held === 0 && after > 0 && slots >= input.limits.maxOpenPositions) {
-      out.push(`you already hold ${input.positions.length} positions, your limit is ${input.limits.maxOpenPositions}`)
+    // Position slots: every DISTINCT symbol already committed — held, working as a buy, unsent as
+    // a buy, or reserved — takes a slot. An order on a symbol that takes no slot yet needs a free one.
+    const taken = committedSymbols({
+      positions: input.positions,
+      orders: input.openOrders,
+      intents: input.intents,
+      reservations: input.reservations,
+      submitted: input.submitted,
+    })
+    // A caller that passed only an aggregate figure still takes the slots its positions show.
+    if (!input.openOrders && !input.intents && !input.reservations && !input.submitted) {
+      for (const p of input.positions) if (p.value > 0) taken.add(bareSymbol(p.symbol))
+    }
+    const isNew = !taken.has(bareSymbol(input.symbol))
+    if (isNew && after > 0 && taken.size >= input.limits.maxOpenPositions) {
+      out.push(
+        `this would be a new position on ${input.symbol}, and the position-slot limit is ${input.limits.maxOpenPositions}`
+        + ` — ${taken.size} distinct positions are already committed (${[...taken].sort().join(', ')}),`
+        + ` counting what is held, what is working at the broker and what is still pending`,
+      )
     }
   }
 
-  // 6. The daily loss limit. It blocks growth, and is ALSO what stops Goga making things worse —
-  //    but it does not block an exit, because refusing an exit locks the loss in.
+  // 7. The daily loss limit. It blocks growth, and it blocks an exit too: the user approved an
+  //    exemption from the growth caps, NOT from this limit. A closing order at the loss limit is
+  //    refused by name, and the refusal says so plainly rather than pretending the rule is absent.
   const lossHit = (finite(input.dayPnlPct) && input.dayPnlPct <= -input.limits.dailyLossPct)
     || input.state?.lossHaltDay === input.today
     || (input.state?.dayLoss != null && input.state.dayLoss.day === input.today
@@ -293,15 +397,24 @@ export function finalRiskRefusals(input: FinalCheckInput): string[] {
       && input.state.dayLoss.realizedPnl <= -halfUp(input.equity * input.limits.dailyLossPct / 100))
 
   if (lossHit) {
+    const why = finite(input.dayPnlPct) && input.dayPnlPct <= -input.limits.dailyLossPct
+      ? `the account is down ${Math.abs(input.dayPnlPct).toFixed(2)}% today, at or past your ${input.limits.dailyLossPct}% daily loss limit`
+      : input.state?.lossHaltDay === input.today
+        ? `the daily loss limit was hit today (${input.state.lossHaltDay})`
+        : `realised losses today are ${money(Math.abs(input.state?.dayLoss?.realizedPnl ?? 0))}, at or past your ${input.limits.dailyLossPct}% daily loss limit`
     if (reducing) {
-      // Allowed, and said so: an exit lowers exposure and is the correct response to a loss limit.
+      out.push(
+        `${why} — closing order is not exempt from the daily loss limit, so this sell is refused.`
+        + ` The growth caps do not apply to it, but the loss limit and the kill switch do.`
+        + ` Clear the halt in Goga → Trading if you want this position closed today.`,
+      )
     } else if (finite(input.dayPnlPct) && input.dayPnlPct <= -input.limits.dailyLossPct) {
-      out.push(`the account is down ${Math.abs(input.dayPnlPct).toFixed(2)}% today, at or past your ${input.limits.dailyLossPct}% daily loss limit — no new positions today`)
+      out.push(`${why} — no new positions today`)
     } else if (input.state?.lossHaltDay === input.today) {
-      out.push(`the daily loss limit was hit today (${input.state.lossHaltDay}); trading resumes tomorrow unless you clear the halt`)
+      out.push(`${why}; trading resumes tomorrow unless you clear the halt`)
     } else if (input.state?.dayLoss && input.state.dayLoss.day === input.today) {
       const lossCap = halfUp(input.equity * input.limits.dailyLossPct / 100)
-      out.push(`realised losses today are ${money(Math.abs(input.state.dayLoss.realizedPnl))}, at or past your ${input.limits.dailyLossPct}% daily loss limit (${money(lossCap)})`)
+      out.push(`${why} (${money(lossCap)})`)
     }
   }
 
@@ -322,7 +435,7 @@ export function finalRiskPasses(input: FinalCheckInput): string[] {
   const exposure = exposureFor(input)
   const reducing = isReducing(exposure, input.side, input.notional)
   if (reducing) {
-    out.push(`this order reduces ${input.symbol}: ${describeExposure(exposure)}, so the growth caps do not apply to it`)
+    out.push(`this order reduces ${input.symbol}: ${describeExposure(exposure)}, so the growth caps do not apply to it (the kill switch and the daily loss limit still do)`)
   }
   if (finite(input.notional) && input.notional > 0) {
     out.push(`order ${money(input.notional)} within the ${money(input.limits.maxOrderNotional)} per-order limit`)
@@ -331,6 +444,7 @@ export function finalRiskPasses(input: FinalCheckInput): string[] {
     out.push(`${input.positions.length} position(s) held, ${money(input.openOrderNotional)} in open orders`)
   }
   out.push(`${input.symbol} committed ${money(committedBefore(exposure))} (${describeExposure(exposure)})`)
+  if (input.reservations?.length) out.push(`${input.reservations.length} reservation(s) counted`)
   out.push(`${input.positions.length} of ${input.limits.maxOpenPositions} position slots used`)
   if (input.snapshotAsOf) out.push(`account read ${Math.max(0, Math.round(((input.now ?? new Date()).getTime() - Date.parse(input.snapshotAsOf)) / 1000))}s before submission`)
   return out

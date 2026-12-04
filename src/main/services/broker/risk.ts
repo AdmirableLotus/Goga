@@ -97,7 +97,7 @@ export function writeState(patch: Partial<RiskState>, opts: { repair?: boolean }
     : {
         schemaVersion: 2, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
         liveEnabled: false, halted: true, haltReason: null, haltedOn: null, lossHaltDay: null,
-        dayLoss: null, exposure: null, openIntents: [], lastBootAt: null, bootCount: 0,
+        dayLoss: null, exposure: null, openIntents: [], reservations: [], lastBootAt: null, bootCount: 0,
       }
   const next = riskStateStore().commit({ ...base, ...patch })
   return toRiskState(next)
