@@ -14,7 +14,7 @@ import { describe, it, expect } from 'vitest'
  *                       and only "not placed" after the settle window releases it.
  */
 
-const { classifyError, classifyResponse, resolveFromBroker, markAmbiguous, AMBIGUOUS_SETTLE_MS } =
+const { classifyError, classifyResponse, resolveFromBroker, markAmbiguous, classifyOrderStatus, isTerminal } =
   await import('../risk/ambiguity')
 
 type SendRequestEcho = import('../risk/ambiguity').SendRequestEcho
@@ -75,32 +75,46 @@ describe('W-01 item 3 — classifyResponse treats a 2xx as placed only when it n
   })
 })
 
-describe('W-01 item 3 — resolveFromBroker decides only from the broker\'s own records', () => {
-  it('a matching client order id in the broker list means the order exists', () => {
+describe('W-01 item 3 — resolveFromBroker matches on EVIDENCE only, never on elapsed time (T-089/T-095)', () => {
+  it('a matching durable client order id in the broker list means the order exists', () => {
     const orders: BrokerOrderRecord[] = [{ id: 'ord-9', client_order_id: 'cid-1', symbol: 'AAPL', side: 'buy', qty: '5' }]
-    const out = resolveFromBroker(reservation(), orders, { now: new Date('2026-12-03T12:01:00.000Z') })
-    expect(out.resolution).toBe('placed')
+    expect(resolveFromBroker(reservation(), orders).resolution).toBe('placed')
   })
 
   it('a same symbol/side/quantity order submitted around the send time is placed', () => {
     const orders: BrokerOrderRecord[] = [{ id: 'ord-9', symbol: 'AAPL', side: 'buy', qty: '5', submitted_at: '2026-12-03T12:00:00.000Z' }]
-    const out = resolveFromBroker(reservation({ clientOrderId: null }), orders, { now: new Date('2026-12-03T12:01:00.000Z') })
-    expect(out.resolution).toBe('placed')
+    expect(resolveFromBroker(reservation({ clientOrderId: null }), orders).resolution).toBe('placed')
   })
 
-  it('nothing found and still inside the settle window is UNRESOLVED, never released', () => {
-    const out = resolveFromBroker(reservation(), [], { now: new Date('2026-12-03T12:00:30.000Z'), settleMs: AMBIGUOUS_SETTLE_MS })
-    expect(out.resolution).toBe('unresolved')
+  it('nothing found is UNRESOLVED — and stays unresolved no matter how much time has passed', () => {
+    // The old code released after a 120s settle window; it must never do that again. Only a
+    // definitive lookup (handled by the reconciler) may release it.
+    expect(resolveFromBroker(reservation(), []).resolution).toBe('unresolved')
+    expect(resolveFromBroker(reservation({ ambiguousAt: '2020-01-01T00:00:00.000Z' }), []).resolution).toBe('unresolved')
+  })
+})
+
+describe('W-01 item 3 — order lifecycle classification (filled / cancelled / rejected / partial)', () => {
+  it('filled is terminal; partially_filled is still working', () => {
+    expect(classifyOrderStatus('filled')).toBe('filled')
+    expect(isTerminal('filled')).toBe(true)
+    expect(classifyOrderStatus('partially_filled')).toBe('open')
+    expect(isTerminal('open')).toBe(false)
   })
 
-  it('nothing found after the settle window is not-placed, so it can be released', () => {
-    const out = resolveFromBroker(reservation(), [], { now: new Date('2026-12-03T12:10:00.000Z'), settleMs: AMBIGUOUS_SETTLE_MS })
-    expect(out.resolution).toBe('not-placed')
+  it('cancelled, canceled, rejected, expired and replaced are all dead (terminal)', () => {
+    for (const s of ['canceled', 'cancelled', 'rejected', 'expired', 'replaced']) {
+      expect(classifyOrderStatus(s)).toBe('dead')
+      expect(isTerminal(classifyOrderStatus(s))).toBe(true)
+    }
   })
 
-  it('an unreadable ambiguous time is UNRESOLVED, not released on a guess', () => {
-    const out = resolveFromBroker(reservation({ ambiguousAt: 'not a time', at: 'not a time' }), [], { now: new Date('2026-12-03T13:00:00.000Z') })
-    expect(out.resolution).toBe('unresolved')
+  it('a working status, and an unknown or missing status, are treated as open (keep counting)', () => {
+    expect(classifyOrderStatus('new')).toBe('open')
+    expect(classifyOrderStatus('accepted')).toBe('open')
+    expect(classifyOrderStatus('pending_new')).toBe('open')
+    expect(classifyOrderStatus('')).toBe('unknown')
+    expect(isTerminal('unknown')).toBe(false)
   })
 })
 

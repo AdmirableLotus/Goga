@@ -112,6 +112,26 @@ export class AlpacaClient {
     return this.call<RawOrder[]>(`${hostFor(mode)}/orders?status=${status}&limit=${Math.min(Math.max(limit, 1), 500)}&direction=desc`)
   }
 
+  /**
+   * A DEFINITIVE lookup of one order by its durable client order id. Returns the order, or `null`
+   * when the broker says it does not exist (404) — a definitive "not placed". Any other failure
+   * throws, so the caller can tell "definitely not there" from "could not reach the broker" and
+   * never releases an ambiguous reservation on a read it could not complete (T-089 / T-095).
+   */
+  async orderByClientId(mode: BrokerMode, clientOrderId: string): Promise<RawOrder | null> {
+    const url = `${hostFor(mode)}/orders:by_client_order_id?client_order_id=${encodeURIComponent(clientOrderId)}`
+    const res = await this.http(url, { headers: this.headers(), signal: AbortSignal.timeout(20_000) })
+    if (res.status === 404) return null
+    const text = await res.text()
+    if (res.status === 401 || res.status === 403) throw new AlpacaError('Alpaca refused the key (401/403) — check it, and that it is the right mode (paper vs live)', res.status)
+    if (!res.ok) {
+      let detail = text.slice(0, 240)
+      try { detail = (JSON.parse(text) as { message?: string }).message ?? detail } catch { /* not JSON */ }
+      throw new AlpacaError(`Alpaca said ${res.status}: ${detail}`, res.status)
+    }
+    return text ? (JSON.parse(text) as RawOrder) : null
+  }
+
   async clock(mode: BrokerMode): Promise<{ is_open?: boolean; next_open?: string; next_close?: string; timestamp?: string }> {
     return this.call(`${hostFor(mode)}/clock`)
   }

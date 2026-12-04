@@ -301,7 +301,9 @@ export class PaperTrading {
     // The quantity, decided once: signed, whole shares where the venue requires it. The number
     // that passes is the number sent below, with no rounding in between.
     if (req.qty !== undefined && req.qty !== null) {
-      const q = validateQuantity({ qty: req.qty, rules: { symbol, integerShares: true } })
+      // Crypto trades in fractional units; stocks/ETFs are whole shares only. Using whole-share
+      // rules for crypto would refuse a legal 0.5-unit order.
+      const q = validateQuantity({ qty: req.qty, rules: { symbol, integerShares: !crypto } })
       if (!q.ok) throw new Error(`Order not placed — ${q.problem}`)
     } else {
       const n = validateNotional(req.notional, symbol)
@@ -327,7 +329,7 @@ export class PaperTrading {
       symbol, side: req.side, notional: orderValueNow, equity, dayPnlPct,
       positions: all.map(p => ({ symbol: p.symbol, value: Math.abs(Number(p.market_value) || 0) })),
       openOrderNotional, buyingPower, price: priceNow,
-      qty: req.qty ?? null, integerShares: true, exposure, reservations,
+      qty: req.qty ?? null, integerShares: !crypto, exposure, reservations,
     })
     if (finalRefusals.length) throw new Error(`Order not placed — ${finalRefusals.join('; ')}`)
 

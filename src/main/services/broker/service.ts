@@ -64,8 +64,27 @@ function modeKeys(mode: BrokerMode) {
 export class BrokerService {
   constructor(private http: typeof fetch = fetch) {}
 
+  /**
+   * Whether a reservation reconcile has SUCCESSFULLY landed since this process started, per mode.
+   * Until it has, new submissions are blocked (T-094): a reconcile whose write failed, or that
+   * never ran, must not be papered over by trading on an un-reconciled reservation book.
+   */
+  private reconciled: Record<BrokerMode, boolean> = { paper: false, live: false }
+
   private client(mode: BrokerMode): AlpacaClient {
     return new AlpacaClient(() => modeKeys(mode), this.http)
+  }
+
+  /**
+   * The submission gate for T-094: ensure a reconcile has landed for this mode before anything is
+   * sent. If one has not, run it now; if it still cannot be completed and persisted, the caller
+   * must refuse the order. Fails closed — a broker that cannot be read, or a state that cannot be
+   * written, both leave `ok: false`.
+   */
+  private async ensureReconciled(mode: BrokerMode): Promise<{ ok: boolean; message: string }> {
+    if (this.reconciled[mode]) return { ok: true, message: 'already reconciled' }
+    const out = await this.reconcileOrderReservations(mode)
+    return { ok: out.ok, message: out.message }
   }
 
   state(): RiskState { return readState() }
@@ -436,6 +455,12 @@ export class BrokerService {
       )
     }
 
+    // T-094 submission gate: the reservation book must be reconciled with the broker (and that
+    // reconcile persisted) before anything is sent. This runs its own awaits, so it is done BEFORE
+    // the last-instant risk read below — it also refreshes the reservations that read then counts.
+    const rec = await this.ensureReconciled(i.mode)
+    if (!rec.ok) return refuse(`Refused before sending — ${rec.message}`, 'refused')
+
     // The risk state and the limits, read at the last instant — after the account reads, with no
     // `await` between this and the decision below.
     const stateRead = readStateResult()
@@ -486,7 +511,8 @@ export class BrokerService {
     })
     const reserved = reserveBeforeSend(store, reservation)
     if (!reserved.ok) {
-      if (stateRead.ok && /daily loss limit/.test(reserved.problem)) noteLossBreach()
+      // reserveBeforeSend only ever fails on reading/writing the risk state, never on a limit, so
+      // there is no daily-loss breach to note here — this is a fail-closed persistence refusal.
       return refuse(`Refused before sending — ${reserved.problem}`, 'refused')
     }
 
@@ -589,24 +615,41 @@ export class BrokerService {
    * reservations as they are, which over-counts rather than under-counts.
    */
   async reconcileOrderReservations(mode: BrokerMode = 'paper'): Promise<{ ok: boolean; message: string }> {
-    if (!modeKeys(mode)) return { ok: false, message: `no ${mode} key is stored, so the reservations were left as they were` }
+    if (!modeKeys(mode)) {
+      this.reconciled[mode] = false
+      return { ok: false, message: `no ${mode} key is stored, so the reservations could not be reconciled` }
+    }
     try {
       // Both the open orders and the full recent history: an ambiguous order may already have
-      // filled, and a filled order is not in the open list. Reading only 'open' would call a
-      // filled order "not placed" and release a commitment that was real.
+      // filled, cancelled, rejected or partially filled, and a terminal order is not in the open
+      // list. Reading only 'open' would call a filled order "not placed". The reconciler is
+      // status-aware, so filled/dead orders are released rather than kept as live commitments.
       const [open, all] = await Promise.all([
         this.client(mode).orders(mode, 'open', 200),
         this.client(mode).orders(mode, 'all', 200),
       ])
       const seen = new Map<string, (typeof all)[number]>()
       for (const o of [...all, ...open]) if (o?.id) seen.set(o.id, o)
-      const out = reconcileReservations(riskStateStore(), [...seen.values()])
-      if (!out.ok) return { ok: false, message: `the risk state could not be read (${out.problem}), so the reservations were left as they were` }
+      // A definitive lookup by the durable client order id: the order, null for a 404 (does not
+      // exist), or 'unknown' when the broker could not be reached — never a time-based guess.
+      const lookupByClientId = async (clientOrderId: string) => {
+        try { return await this.client(mode).orderByClientId(mode, clientOrderId) }
+        catch { return 'unknown' as const }
+      }
+      const out = await reconcileReservations(riskStateStore(), [...seen.values()], { mode, lookupByClientId })
+      if (!out.ok) {
+        // Fail closed: an unreadable state OR a reconciled view that could not be written both block
+        // new submissions until a reconcile actually lands.
+        this.reconciled[mode] = false
+        return { ok: false, message: `reservations could not be reconciled and persisted (${out.problem}); new ${mode} orders are blocked until this succeeds` }
+      }
+      this.reconciled[mode] = true
       const message = describeReconcile(out)
       log().info(`Broker: ${message}`)
       return { ok: true, message }
     } catch (err) {
-      return { ok: false, message: `the broker's open orders could not be read (${err instanceof Error ? err.message : String(err)}), so the reservations were left as they were` }
+      this.reconciled[mode] = false
+      return { ok: false, message: `the broker's orders could not be read (${err instanceof Error ? err.message : String(err)}), so reconciliation did not complete; new ${mode} orders are blocked until it does` }
     }
   }
 

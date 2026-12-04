@@ -24,8 +24,38 @@ import type { OrderReservation } from './state'
  * releasing on that basis is the same mistake as releasing on a timeout.
  */
 
-/** How long an ambiguous reservation is held before a broker read may call it "not placed". */
+/**
+ * How long Goga waits before it tries a definitive broker re-check of an ambiguous order. This is a
+ * hint for the user-facing message and for WHEN to re-check — it is NOT a release trigger. Elapsed
+ * time alone never releases an ambiguous reservation (T-089 / T-095); only a definitive broker
+ * answer does.
+ */
 export const AMBIGUOUS_SETTLE_MS = 120_000
+
+/** Where an order sits in its lifecycle, from the broker's status string. */
+export type OrderLifecycle = 'open' | 'filled' | 'dead' | 'unknown'
+
+/** Statuses that mean the order is finished and gone (not a pending commitment any more). */
+const DEAD_STATUSES = new Set(['canceled', 'cancelled', 'expired', 'rejected', 'replaced'])
+
+/**
+ * Classify a broker order's status. `partially_filled` is still WORKING (the unfilled remainder is
+ * live), `filled` is done, the cancel/reject/expire family is dead, and an unknown or missing status
+ * is treated conservatively as still open — the safe direction is to keep counting, never to release.
+ */
+export function classifyOrderStatus(status: unknown): OrderLifecycle {
+  const s = String(status ?? '').toLowerCase()
+  if (!s) return 'unknown'
+  if (s === 'filled') return 'filled'
+  if (s === 'partially_filled') return 'open'
+  if (DEAD_STATUSES.has(s)) return 'dead'
+  return 'open'
+}
+
+/** True when an order is no longer a pending commitment: it has filled (now a position) or died. */
+export function isTerminal(life: OrderLifecycle): boolean {
+  return life === 'filled' || life === 'dead'
+}
 
 /** An order id: Alpaca's are opaque UUIDs, but any non-empty token names an order. */
 const ORDER_ID = /^\S{1,128}$/
@@ -130,27 +160,24 @@ export interface BrokerOrderRecord {
 export type Resolution = 'placed' | 'not-placed' | 'unresolved'
 
 /**
- * Decide, from the broker's OWN order records, whether an ambiguous order was created.
+ * Find an ambiguous order in the broker's OWN records, from evidence alone — never from elapsed
+ * time (T-089 / T-095). Matching runs most-precise first, so a loose match never overrules a
+ * precise one:
  *
- * Matching runs in this order, so a precise match is never overruled by a loose one:
- *
- *   1. the client order id we sent appears in the broker's records   → placed (exact, and the
+ *   1. the durable client order id we sent appears in the broker's records → placed (exact; the
  *      broker itself de-duplicates on it, so it cannot describe a different order);
  *   2. an order on the same symbol and side, for the same quantity or dollar amount (when the
- *      reservation knows them), submitted no earlier than a moment before the send   → placed;
- *   3. nothing matched, and the request is younger than the settle window → unresolved (still
- *      ambiguous: the order may not have propagated yet);
- *   4. nothing matched, and the settle window has passed → not-placed. Release it.
+ *      reservation knows them), submitted no earlier than a moment before the send → placed.
+ *
+ * Nothing matched → `unresolved`. "Unresolved" is NOT "not placed": the records to hand simply do
+ * not prove it either way. Only a definitive broker lookup by client order id (a 404) can say
+ * "not placed", and that decision lives in the reconciler, not here.
  */
 export function resolveFromBroker(
   reservation: OrderReservation,
   orders: BrokerOrderRecord[],
-  opts: { now?: Date; settleMs?: number } = {},
-): { resolution: Resolution; order: BrokerOrderRecord | null; reason: string } {
-  const settle = opts.settleMs ?? AMBIGUOUS_SETTLE_MS
-  const now = (opts.now ?? new Date()).getTime()
+): { resolution: Exclude<Resolution, 'not-placed'>; order: BrokerOrderRecord | null; reason: string } {
   const since = Date.parse(String(reservation.ambiguousAt ?? reservation.at ?? ''))
-  const age = Number.isFinite(since) ? now - since : Number.NaN
 
   for (const o of orders) {
     const cid = o?.client_order_id === undefined || o?.client_order_id === null ? '' : String(o.client_order_id)
@@ -179,20 +206,7 @@ export function resolveFromBroker(
     }
   }
 
-  if (!Number.isFinite(age)) {
-    return { resolution: 'unresolved', order: null, reason: 'the time this order became unknown could not be read, so it will not be released' }
-  }
-  if (age < settle) {
-    return {
-      resolution: 'unresolved', order: null,
-      reason: `the broker does not list it yet, and the ${Math.round(settle / 1000)}-second settle window has not passed`
-      + ` (${Math.max(0, Math.round(age / 1000))}s of it have)`,
-    }
-  }
-  return {
-    resolution: 'not-placed', order: null,
-    reason: `the broker does not list it, and ${Math.round(age / 1000)} seconds have passed — past the ${Math.round(settle / 1000)}-second settle window, so it was not placed`,
-  }
+  return { resolution: 'unresolved', order: null, reason: 'the broker records to hand do not list this order; a definitive lookup by client order id is needed before it can be released' }
 }
 
 /** The reservation as it looks once a send came back ambiguous. Never throws. */

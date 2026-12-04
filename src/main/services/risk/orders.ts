@@ -294,17 +294,21 @@ export function validateRiskInputs(input: FinalCheckInput): string[] {
     // refused as a duplicate if its intent is resubmitted; the age bound would only block the whole
     // account for a reason that reading the broker fixes.
     if (r.state === 'ambiguous') continue
-    const age = ageOf(r.at, { now: nowInstant, staleMs: SNAPSHOT_STALE_MS, what: `the reservation ${r.id || '(no id)'}` })
+    // A held reservation is a DURABLE commitment: a working GTC/limit order can sit at the broker
+    // for hours, so its age is NOT bounded by the account-snapshot staleness window — bounding it
+    // there would let one long-lived working order refuse every new order after 60 seconds. Its age
+    // is still checked for INTEGRITY (an unreadable or future time means the clock moved and the
+    // reservation cannot be trusted); its lifetime is governed by reconciliation against the broker,
+    // not by a wall clock here.
+    const age = ageOf(r.at, { now: nowInstant, staleMs: Number.POSITIVE_INFINITY, what: `the reservation ${r.id || '(no id)'}` })
     if (!age.ok) {
-      if (age.problem === 'unreadable') {
-        out.push(`the reservation ${r.id || '(no id)'} has a time that could not be read, so its age is unknown`)
-      } else if (age.problem === 'future') {
+      if (age.problem === 'future') {
         out.push(
           `the reservation ${r.id || '(no id)'} is stamped in the future, so the clock moved backwards`
           + ' or its time is wrong and it cannot be trusted',
         )
       } else {
-        out.push(`the reservation ${r.id || '(no id)'} is ${Math.round(age.ageMs / 1000)} seconds old, past the ${Math.round(SNAPSHOT_STALE_MS / 1000)}-second limit, so it cannot be trusted to describe what is committed`)
+        out.push(`the reservation ${r.id || '(no id)'} has a time that could not be read, so its age is unknown`)
       }
     }
   }

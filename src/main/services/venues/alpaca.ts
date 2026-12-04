@@ -16,7 +16,7 @@ import { withSubmissionLock } from '../risk/submissionQueue'
 import type { OrderReservation, RiskSnapshot } from '../risk/state'
 import { AMBIGUOUS_SETTLE_MS, classifyError, classifyResponse } from '../risk/ambiguity'
 import { captureInstant } from '../risk/clock'
-import { orderQuantityString } from '../risk/quantities'
+import { orderQuantityString, validateNotional, validateQuantity } from '../risk/quantities'
 import { LogService } from '../logs'
 import crypto from 'crypto'
 
@@ -353,6 +353,16 @@ async function sendAlpacaOrderLocked(ticketId: string): Promise<{ ok: boolean; m
     // Re-price a share order at the price as it is NOW. There is no fallback to the prepare-time
     // price: if no current price can be read, the order is refused rather than sent at a stale one.
     if (ticket.sizeUnit === 'shares') {
+      // The signed, whole-share quantity is validated here, on the same shared policy as every other
+      // execution path: a negative quantity is refused by name (never abs()'d into an unintended
+      // short), a fraction is refused (this venue trades whole shares), and the exact number that
+      // passes is the number sent — nothing between here and the body re-derives it.
+      const q = validateQuantity({ qty: ticket.size, rules: { symbol: ticket.symbol, integerShares: true } })
+      if (!q.ok) {
+        const message = `Refused at final revalidation — ${q.problem}`
+        recordVenueEvent('alpaca-paper', 'refused', message)
+        return { ok: false, message, venueOrderId: null, refusedByGate: false }
+      }
       const raw = positions.find(p => p.symbol.replace('/', '') === ticket.symbol.replace('/', ''))
       const price = Number(raw?.current_price ?? 0)
       if (!(price > 0)) {
@@ -361,6 +371,13 @@ async function sendAlpacaOrderLocked(ticketId: string): Promise<{ ok: boolean; m
         return { ok: false, message, venueOrderId: null, refusedByGate: false }
       }
       notionalAtSubmit = Math.abs(ticket.size) * price
+    } else {
+      const n = validateNotional(ticket.size, ticket.symbol)
+      if (!n.ok) {
+        const message = `Refused at final revalidation — ${n.problem}`
+        recordVenueEvent('alpaca-paper', 'refused', message)
+        return { ok: false, message, venueOrderId: null, refusedByGate: false }
+      }
     }
     snapshotAt = captureInstant()
 

@@ -189,14 +189,28 @@ describe('1 — an exposure figure or timestamp that cannot be trusted is refuse
     expect(bad.join(' ')).toMatch(/reservation r2 has a time that could not be read/)
   })
 
-  it('a reservation older than the staleness bound is refused by name', () => {
+  it('a held reservation that is merely old is NOT refused — a working order may sit for hours', () => {
+    // Regression guard (W-01 Finding 5 / T-089): a long-lived held reservation (a working GTC/limit
+    // order) must not trip the account-snapshot staleness window and refuse every new order. Its
+    // lifetime is governed by reconciliation against the broker, not by a wall clock here.
     const now = new Date('2026-12-03T12:00:00.000Z')
     const old = new Date(now.getTime() - 3_600_000).toISOString()
     const r = finalRiskRefusals(base({
-      now,
-      reservations: [{ id: 'r3', orderId: 'o3', mode: 'paper', symbol: 'AAPL', side: 'buy', notional: 500, at: old }],
+      now, snapshotAsOf: now.toISOString(),
+      reservations: [{ id: 'r3', orderId: 'o3', mode: 'paper', symbol: 'AAPL', side: 'buy', notional: 1, at: old }],
     }))
-    expect(r.join(' ')).toMatch(/reservation r3 is 3600 seconds old/)
+    expect(r.join(' ')).not.toMatch(/r3 is \d+ seconds old/)
+    expect(r.join(' ')).not.toMatch(/reservation r3 .*could not be trusted/)
+  })
+
+  it('a held reservation stamped in the FUTURE is still refused — the clock moved', () => {
+    const now = new Date('2026-12-03T12:00:00.000Z')
+    const future = new Date(now.getTime() + 3_600_000).toISOString()
+    const r = finalRiskRefusals(base({
+      now, snapshotAsOf: now.toISOString(),
+      reservations: [{ id: 'r4', orderId: 'o4', mode: 'paper', symbol: 'AAPL', side: 'buy', notional: 500, at: future }],
+    }))
+    expect(r.join(' ')).toMatch(/reservation r4 is stamped in the future/)
   })
 
   it('a missing account-read time is refused, because its age cannot be checked', () => {
@@ -385,7 +399,7 @@ describe('5 — order reservations survive a restart and are reconciled with bro
     let mod: Record<string, unknown> = {}
     try { mod = await import('../risk/reservations') as unknown as Record<string, unknown> } catch { mod = {} }
     const reconcile = mod.reconcileReservations as
-      | ((store: unknown, open: unknown[], opts?: unknown) => { ok: true; released: string[]; kept: string[]; added: number } | { ok: false })
+      | ((store: unknown, open: unknown[], opts?: unknown) => Promise<{ ok: true; released: string[]; kept: string[]; added: number } | { ok: false }>)
       | undefined
     expect(typeof reconcile).toBe('function')
     const store = new RiskStateStore({ file: stateFile() })
@@ -400,9 +414,9 @@ describe('5 — order reservations survive a restart and are reconciled with bro
         { id: 'r3', orderId: 'o3', mode: 'paper', symbol: 'NVDA', side: 'sell', notional: 200, at: new Date().toISOString() },
       ],
     } as never)
-    const out = reconcile!(store, [
-      { id: 'o1', symbol: 'AAPL', side: 'buy', notional: '500', qty: null, limit_price: null, filled_avg_price: null },
-      { id: 'o9', symbol: 'TSLA', side: 'buy', notional: '700', qty: null, limit_price: null, filled_avg_price: null },
+    const out = await reconcile!(store, [
+      { id: 'o1', symbol: 'AAPL', side: 'buy', notional: '500', qty: null, limit_price: null, filled_avg_price: null, status: 'new' },
+      { id: 'o9', symbol: 'TSLA', side: 'buy', notional: '700', qty: null, limit_price: null, filled_avg_price: null, status: 'new' },
     ]) as { ok: true; released: string[]; kept: string[]; added: number }
     expect(out.released.sort()).toEqual(['r2', 'r3'])
     expect(out.kept).toEqual(['r1'])
@@ -410,6 +424,32 @@ describe('5 — order reservations survive a restart and are reconciled with bro
     const after = store.read()
     if (!after.ok) throw new Error('expected a state after reconcile')
     expect(after.state.reservations.map(r => r.orderId).sort()).toEqual(['o1', 'o9'])
+  })
+
+  it('reconcile is status-aware: a FILLED order releases its reservation (now a position), not kept', async () => {
+    const mod = await import('../risk/reservations')
+    const store = new RiskStateStore({ file: stateFile() })
+    const first = store.read()
+    if (!first.ok) throw new Error('expected a state')
+    store.commit({
+      ...first.state,
+      reservations: [
+        { id: 'r1', orderId: 'o1', mode: 'paper', symbol: 'AAPL', side: 'buy', notional: 500, at: new Date().toISOString() },
+        { id: 'r2', orderId: 'o2', mode: 'paper', symbol: 'MSFT', side: 'buy', notional: 500, at: new Date().toISOString() },
+      ],
+    } as never)
+    // The broker's FULL set: o1 filled, o2 cancelled. Both are terminal, so both reservations are
+    // released rather than retained as live 'held' commitments (Finding 1 / T-095).
+    const out = await mod.reconcileReservations(store, [
+      { id: 'o1', symbol: 'AAPL', side: 'buy', notional: '500', qty: null, limit_price: null, filled_avg_price: '100', status: 'filled' },
+      { id: 'o2', symbol: 'MSFT', side: 'buy', notional: '500', qty: null, limit_price: null, filled_avg_price: null, status: 'canceled' },
+    ])
+    if (!out.ok) throw new Error('expected ok')
+    expect(out.released.sort()).toEqual(['r1', 'r2'])
+    expect(out.added).toBe(0) // a filled/cancelled order is NOT adopted as a new reservation
+    const after = store.read()
+    if (!after.ok) throw new Error('expected a state')
+    expect(after.state.reservations).toHaveLength(0)
   })
 
   it('after a restart the reconciled reservations are what the gate counts', () => {
