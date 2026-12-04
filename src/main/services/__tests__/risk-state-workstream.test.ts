@@ -205,6 +205,7 @@ describe('D-022 an order a stale check would have allowed is refused at submissi
     state: { halted: false, haltReason: null, liveEnabled: false, lossHaltDay: null, dayLoss: null },
     stateProblem: null as string | null,
     today: '2026-12-03',
+    snapshotAsOf: new Date().toISOString(),
   }
 
   it('passes a clean order', () => {

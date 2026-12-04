@@ -89,6 +89,8 @@ function base(over: Record<string, unknown> = {}) {
     state: { halted: false, haltReason: null, liveEnabled: false, lossHaltDay: null, dayLoss: null },
     stateProblem: null as string | null,
     today: '2026-12-03',
+    // The account read is timestamped: the gate refuses an order whose account age is unknown.
+    snapshotAsOf: new Date().toISOString(),
     ...over,
   }
 }
@@ -337,13 +339,16 @@ describe('Defect 4 — every path shares one gate; a reducing exit is defined an
     expect(r.join(' ')).toMatch(/kill switch is on/)
   })
 
-  it('the daily loss limit does NOT block a reducing exit, but does block growth', () => {
+  it('the daily loss limit blocks both growth and a reducing exit (the exit exemption was revoked)', () => {
     const loss = { dayPnlPct: -5 }
     // A buy is refused at the loss limit.
     expect(finalRiskRefusals(base({ ...loss, notional: 100 })).join(' ')).toMatch(/daily loss limit/)
-    // A reducing sell is not: refusing it would lock the loss in.
+    // A reducing sell is refused too: the user approved an exemption from the GROWTH CAPS only,
+    // not from the daily loss limit. Refusing it plainly is the rule; silently exempting it was
+    // the defect.
     const exit = finalRiskRefusals(base({ ...loss, side: 'sell', notional: 500, positions: [{ symbol: 'AAPL', value: 1900 }] }))
-    expect(exit.join(' ')).not.toMatch(/daily loss limit/)
+    expect(exit.join(' ')).toMatch(/daily loss limit/)
+    expect(exit.join(' ')).toMatch(/closing order is not exempt/)
   })
 
   it('isReducingOrder is the same test the gate uses, exposed for the audit line', () => {
@@ -353,8 +358,9 @@ describe('Defect 4 — every path shares one gate; a reducing exit is defined an
 
   it('the venue path now counts unsent Goga intents on the symbol (it previously passed 0)', async () => {
     const src = fs.readFileSync(path.join(__dirname, '..', 'venues', 'alpaca.ts'), 'utf8')
-    // The venue send path builds its exposure from liveIntents(), not a hard-coded zero.
-    expect(src).toMatch(/intents: liveIntents\(\)/)
+    // The venue send path builds its exposure from liveIntents(), not a hard-coded zero. (The call
+    // is now bound to a local first, so the assertion follows the call rather than the property.)
+    expect(src).toMatch(/liveIntents\(\)/)
     expect(src).not.toMatch(/pendingIntentNotional: 0,/)
     // And it runs under the shared submission lock.
     expect(src).toMatch(/withSubmissionLock/)

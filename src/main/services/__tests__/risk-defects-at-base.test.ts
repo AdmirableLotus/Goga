@@ -74,6 +74,7 @@ function base(over: Record<string, unknown> = {}) {
     state: { halted: false, haltReason: null, liveEnabled: false, lossHaltDay: null, dayLoss: null },
     stateProblem: null as string | null,
     today: '2026-12-03',
+    snapshotAsOf: new Date().toISOString(),
     ...over,
   }
 }
