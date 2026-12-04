@@ -1,11 +1,18 @@
 import fs from 'fs'
+import { randomUUID } from 'crypto'
 import type { AlpacaKeys, MarketData } from './marketData'
 import { instrument } from './marketData'
 import { carriesPlatformSignal, platformSignalRefusal } from '../aitrader/provenance'
 import { finalRiskRefusals, type FinalRiskState } from '../risk/orders'
 import { limitSources, readStateResult, riskStateStore, tradingDay } from '../broker/risk'
 import { buildSymbolExposure } from '../risk/exposure'
-import { addReservation, attachOrderId, newReservation, readReservations, releaseReservation } from '../risk/reservations'
+import {
+  attachOrderId, describeReconcile, markReservationAmbiguous, newReservation,
+  readReservations, releaseReservation, reserveBeforeSend,
+} from '../risk/reservations'
+import { AMBIGUOUS_SETTLE_MS, classifyError, classifyResponse } from '../risk/ambiguity'
+import { captureInstant } from '../risk/clock'
+import { orderQuantityString, validateNotional, validateQuantity } from '../risk/quantities'
 import { noteSubmission, recentSubmissions } from '../risk/recentSubmissions'
 import { withSubmissionLock } from '../risk/submissionQueue'
 import { writeAtomic, type RiskSnapshot } from '../risk/state'
@@ -169,6 +176,10 @@ export class PaperTrading {
     openOrderNotional: number
     buyingPower?: number
     price?: number
+    /** The share quantity, validated as a signed whole-share number by the gate. */
+    qty?: number | null
+    /** True for stocks and ETFs: whole shares only. */
+    integerShares?: boolean
     exposure?: ReturnType<typeof buildSymbolExposure>
     reservations?: ReturnType<typeof readReservations>
   }): string[] {
@@ -191,7 +202,9 @@ export class PaperTrading {
       limits: l.merged, positionCaps: l.positionCaps, orderCaps: l.orderCaps,
       state: read.ok ? toFinalState(read.state) : null,
       stateProblem: read.ok ? null : read.problem,
-      today: tradingDay(), snapshotAsOf: new Date().toISOString(), exposure,
+      today: tradingDay(), snapshotAsOf: captureInstant(),
+      qty: input.qty ?? null, integerShares: input.integerShares ?? true,
+      exposure,
       intents, submitted, reservations,
     })
   }
@@ -285,6 +298,15 @@ export class PaperTrading {
     if (!(priceNow > 0)) priceNow = (await this.deps.data.quote(symbol)).price
     if (!(priceNow > 0)) throw new Error(`Order not placed — the price of ${symbol} could not be read at submission, so the order cannot be sized`)
     const orderValueNow = req.notional ?? (req.qty ?? 0) * priceNow
+    // The quantity, decided once: signed, whole shares where the venue requires it. The number
+    // that passes is the number sent below, with no rounding in between.
+    if (req.qty !== undefined && req.qty !== null) {
+      const q = validateQuantity({ qty: req.qty, rules: { symbol, integerShares: true } })
+      if (!q.ok) throw new Error(`Order not placed — ${q.problem}`)
+    } else {
+      const n = validateNotional(req.notional, symbol)
+      if (!n.ok) throw new Error(`Order not placed — ${n.problem}`)
+    }
     // Every buy already working or prepared on this symbol counts against the cap, and anything
     // this process just sent or reserved across a restart does too.
     const reservations = readReservations(riskStateStore(), 'paper')
@@ -304,15 +326,18 @@ export class PaperTrading {
     const finalRefusals = this.submissionRefusals({
       symbol, side: req.side, notional: orderValueNow, equity, dayPnlPct,
       positions: all.map(p => ({ symbol: p.symbol, value: Math.abs(Number(p.market_value) || 0) })),
-      openOrderNotional, buyingPower, price: priceNow, exposure, reservations,
+      openOrderNotional, buyingPower, price: priceNow,
+      qty: req.qty ?? null, integerShares: true, exposure, reservations,
     })
     if (finalRefusals.length) throw new Error(`Order not placed — ${finalRefusals.join('; ')}`)
 
     const type = req.type === 'limit' ? 'limit' : 'market'
+    const clientOrderId = randomUUID()
     const body: Record<string, unknown> = {
       symbol, side: req.side, type,
       time_in_force: crypto ? 'gtc' : (req.stopPrice || req.takeProfit) && req.side === 'buy' ? 'gtc' : 'day',
-      ...(req.qty ? { qty: String(req.qty) } : { notional: String(req.notional) }),
+      ...(req.qty ? { qty: orderQuantityString(req.qty) } : { notional: String(req.notional) }),
+      client_order_id: clientOrderId,
       ...(type === 'limit' ? { limit_price: String(req.limitPrice) } : {}),
     }
     // Stocks carry the stop and target with the order; crypto gets a separate stop order.
@@ -322,18 +347,46 @@ export class PaperTrading {
       body.stop_loss = { stop_price: String(req.stopPrice) }
       if (req.takeProfit) body.take_profit = { limit_price: String(req.takeProfit) }
     }
-    // Reserve the commitment before the send, so a crash between them still counts it. Released
-    // again if the broker does not take the order.
+    // Reserve the commitment before the send, and REQUIRE it: if the reservation cannot be
+    // recorded, nothing is sent. The reservation carries the client order id on the request, so an
+    // ambiguous answer has an exact handle and the broker cannot create the order twice.
     const store = riskStateStore()
-    const reservation = newReservation({ mode: 'paper', symbol, side: req.side, notional: orderValueNow })
-    addReservation(store, reservation)
-    let placed: { id: string; status?: string; qty?: string }
+    const reservation = newReservation({
+      mode: 'paper', symbol, side: req.side, notional: orderValueNow,
+      qty: req.qty ?? null, clientOrderId,
+    })
+    const reserved = reserveBeforeSend(store, reservation)
+    if (!reserved.ok) throw new Error(`Order not placed — ${reserved.problem}`)
+    let response: unknown
     try {
-      placed = await this.alpaca('/orders', 'POST', body)
+      response = await this.alpaca('/orders', 'POST', body)
     } catch (err) {
-      releaseReservation(store, reservation.id)
-      throw err
+      const outcome = classifyError(err)
+      if (outcome.kind === 'refused') {
+        releaseReservation(store, reservation.id)
+        throw err
+      }
+      // Unknown outcome: keep the reservation, mark it, and tell the caller plainly. It will not be
+      // retried; it is resolved by reading the broker's own order records.
+      markReservationAmbiguous(store, reservation.id, outcome.kind === 'ambiguous' ? outcome.reason : String(err))
+      throw new Error(
+        `the broker did not answer clearly about this order (${outcome.kind === 'ambiguous' ? outcome.reason : String(err)})`
+        + ' — it is held as ambiguous, will not be sent again, and will be resolved by reading the'
+        + ` broker's own order records after ${Math.round(AMBIGUOUS_SETTLE_MS / 1000)} seconds`,
+      )
     }
+    const outcome = classifyResponse(response, {
+      symbol, side: req.side, qty: req.qty ?? null, notional: req.qty ? null : Number(req.notional), clientOrderId,
+    })
+    if (outcome.kind !== 'placed') {
+      markReservationAmbiguous(store, reservation.id, outcome.reason)
+      throw new Error(
+        `the broker answered, but ${outcome.reason}`
+        + ' — it is held as ambiguous, will not be sent again, and will be resolved by reading the'
+        + ` broker's own order records after ${Math.round(AMBIGUOUS_SETTLE_MS / 1000)} seconds`,
+      )
+    }
+    const placed = outcome.order as { id: string; status?: string; qty?: string }
     attachOrderId(store, reservation.id, placed.id)
     noteSubmission(symbol, req.side, orderValueNow, Date.now(), placed.id)
     let note = ''

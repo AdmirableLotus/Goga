@@ -1,9 +1,11 @@
 import type { RiskLimitsView } from '../../../shared/broker'
+import { ageOf, captureInstant, parseInstant, type Instant } from './clock'
 import {
   bareSymbol, buildSymbolExposure, committedBefore, committedSymbols, describeExposure, isReducing,
   projectedExposure, sellableRemaining, sellsCommitted, type ExposureOrder, type ExposurePosition,
   type SymbolExposure,
 } from './exposure'
+import { validateQuantity } from './quantities'
 import type { OrderReservation, PersistedIntent } from './state'
 
 /**
@@ -100,10 +102,29 @@ export interface FinalCheckInput {
   buyingPower?: number
   /** The mark/last price used to value this order. A zero or negative price is refused by name. */
   price?: number
-  /** When the account/positions read that produced this input was taken. Required by the gate. */
-  snapshotAsOf?: string
+  /**
+   * When the account/positions read that produced this input was taken. Required by the gate.
+   * A full ISO-8601 UTC instant, or an `Instant` from `captureInstant` (which carries a monotonic
+   * reading so a wall-clock jump cannot change its age).
+   */
+  snapshotAsOf?: string | Instant
   /** The clock to measure staleness against. Defaults to now. */
   now?: Date
+  /** The monotonic reading for `now`, when the caller took one. Defaults to `monotonicMs()`. */
+  nowMono?: number
+  /**
+   * The share quantity this order carries, when it is a share order. Validated here as a signed,
+   * whole-share quantity, so a negative, zero or fractional size cannot reach the send.
+   */
+  qty?: number | null
+  /** True when the venue only accepts whole shares. Defaults to true for stocks. */
+  integerShares?: boolean
+  /**
+   * The id of the intent being submitted, when there is one. A reservation already holding this
+   * intent means the order was already submitted (or its outcome is unknown) and this is a
+   * duplicate — refused by name.
+   */
+  intentId?: string | null
   /**
    * What is already committed on this symbol. When given, it is the authority for the per-symbol
    * cap. When absent, it is built from `positions` + `openOrders` + `intents` + `pendingIntentNotional`.
@@ -155,20 +176,42 @@ export function exposureFor(input: FinalCheckInput): SymbolExposure {
 export function validateRiskInputs(input: FinalCheckInput): string[] {
   const out: string[] = []
   const now = input.now ?? new Date()
+  const nowInstant = captureInstant(now, input.nowMono)
 
   // The snapshot's age. An account read from a minute ago is not the account.
-  if (input.snapshotAsOf === undefined || input.snapshotAsOf === null || String(input.snapshotAsOf).trim() === '') {
+  //
+  // Measured through `ageOf`, which uses the monotonic clock when the caller supplied an
+  // `Instant` and refuses a timestamp from the future outright. A wall clock that jumped
+  // backwards used to make `now - at` negative; a negative age is not greater than the staleness
+  // bound, so a stale snapshot read as fresh and the order went out against it.
+  if (input.snapshotAsOf === undefined || input.snapshotAsOf === null
+    || (typeof input.snapshotAsOf === 'string' && input.snapshotAsOf.trim() === '')) {
     out.push('no time is given for the account read, so its age cannot be checked and the figures cannot be trusted')
   } else {
-    const at = Date.parse(String(input.snapshotAsOf))
-    if (!Number.isFinite(at)) {
-      out.push(`the time of the account read could not be read ("${String(input.snapshotAsOf)}"), so the figures cannot be trusted`)
-    } else {
-      const age = now.getTime() - at
-      if (age > SNAPSHOT_STALE_MS) {
-        out.push(`the account figures are ${Math.round(age / 1000)} seconds old, past the ${Math.round(SNAPSHOT_STALE_MS / 1000)}-second limit, so they are too old to judge an order against — read the account again`)
+    const age = ageOf(input.snapshotAsOf, { now: nowInstant, staleMs: SNAPSHOT_STALE_MS, what: 'the account read' })
+    if (!age.ok) {
+      if (age.problem === 'unreadable') {
+        const shown = typeof input.snapshotAsOf === 'string' ? input.snapshotAsOf : input.snapshotAsOf.iso
+        out.push(`the time of the account read could not be read ("${shown}"), so the figures cannot be trusted`)
+      } else if (age.problem === 'future') {
+        out.push(
+          `the account read is stamped ${Math.round(-age.ageMs / 1000)} seconds in the future, which means the clock moved backwards`
+          + ' or the stamp is wrong — the figures cannot be trusted against it',
+        )
+      } else {
+        out.push(`the account figures are ${Math.round(age.ageMs / 1000)} seconds old, past the ${Math.round(SNAPSHOT_STALE_MS / 1000)}-second limit, so they are too old to judge an order against — read the account again`)
       }
     }
+  }
+
+  // The share quantity, validated once as a signed, whole-share number. The number that passes
+  // here is the number the send path writes into the order body; nothing rounds it afterwards.
+  if (input.qty !== undefined && input.qty !== null) {
+    const q = validateQuantity({
+      qty: input.qty,
+      rules: { symbol: bareSymbol(input.symbol), integerShares: input.integerShares ?? true },
+    })
+    if (!q.ok) out.push(q.problem)
   }
 
   // Equity.
@@ -246,14 +289,35 @@ export function validateRiskInputs(input: FinalCheckInput): string[] {
     if (!r) continue
     const v = Number(r.notional)
     if (!finite(v) || v <= 0) out.push(`the reservation ${r.id || '(no id)'} has no usable dollar value, so it cannot be counted against the limit`)
-    const at = Date.parse(String(r.at ?? ''))
-    if (!Number.isFinite(at)) {
-      out.push(`the reservation ${r.id || '(no id)'} has a time that could not be read, so its age is unknown`)
-      continue
+    // An ambiguous reservation is deliberately held past the staleness bound: it is waiting on the
+    // broker's records, not on a wall clock. It is still COUNTED (conservatively) and is still
+    // refused as a duplicate if its intent is resubmitted; the age bound would only block the whole
+    // account for a reason that reading the broker fixes.
+    if (r.state === 'ambiguous') continue
+    const age = ageOf(r.at, { now: nowInstant, staleMs: SNAPSHOT_STALE_MS, what: `the reservation ${r.id || '(no id)'}` })
+    if (!age.ok) {
+      if (age.problem === 'unreadable') {
+        out.push(`the reservation ${r.id || '(no id)'} has a time that could not be read, so its age is unknown`)
+      } else if (age.problem === 'future') {
+        out.push(
+          `the reservation ${r.id || '(no id)'} is stamped in the future, so the clock moved backwards`
+          + ' or its time is wrong and it cannot be trusted',
+        )
+      } else {
+        out.push(`the reservation ${r.id || '(no id)'} is ${Math.round(age.ageMs / 1000)} seconds old, past the ${Math.round(SNAPSHOT_STALE_MS / 1000)}-second limit, so it cannot be trusted to describe what is committed`)
+      }
     }
-    const age = now.getTime() - at
-    if (age > SNAPSHOT_STALE_MS) {
-      out.push(`the reservation ${r.id || '(no id)'} is ${Math.round(age / 1000)} seconds old, past the ${Math.round(SNAPSHOT_STALE_MS / 1000)}-second limit, so it cannot be trusted to describe what is committed`)
+  }
+
+  // A duplicate of the same intent. A reservation already holding this intent means the order was
+  // submitted once, or its outcome is UNKNOWN — either way a second submission is refused by name
+  // rather than sent as a second order.
+  if (input.intentId) {
+    const held = (input.reservations ?? []).find(r => r && r.intentId === input.intentId)
+    if (held) {
+      out.push(held.state === 'ambiguous'
+        ? `this order's earlier submission is still unknown (${held.ambiguousReason ?? 'no answer from the broker'}), so it must not be sent again — it will be resolved by reading the broker's own order records`
+        : `this order was already submitted (reservation ${held.id}), so sending it again would place a duplicate`)
     }
   }
 
@@ -353,7 +417,12 @@ export function finalRiskRefusals(input: FinalCheckInput): string[] {
     }
 
     // Per-symbol exposure: everything already committed on this symbol plus this order.
-    for (const cap of [...new Set(input.positionCaps)].sort((a, b) => a - b)) {
+    //
+    // The merged per-position limit is included alongside every individual source cap, so a caller
+    // that passes only a LOOSER cap cannot widen the limit: the merged value is the smallest of all
+    // sources, so adding it can only tighten. This is what stops a new path from bypassing the cap
+    // by supplying its own.
+    for (const cap of [...new Set([...input.positionCaps, input.limits.maxPositionPct])].sort((a, b) => a - b)) {
       const capValue = halfUp(input.equity * cap / 100)
       if (after > capValue) {
         out.push(
@@ -446,7 +515,11 @@ export function finalRiskPasses(input: FinalCheckInput): string[] {
   out.push(`${input.symbol} committed ${money(committedBefore(exposure))} (${describeExposure(exposure)})`)
   if (input.reservations?.length) out.push(`${input.reservations.length} reservation(s) counted`)
   out.push(`${input.positions.length} of ${input.limits.maxOpenPositions} position slots used`)
-  if (input.snapshotAsOf) out.push(`account read ${Math.max(0, Math.round(((input.now ?? new Date()).getTime() - Date.parse(input.snapshotAsOf)) / 1000))}s before submission`)
+  if (input.snapshotAsOf) {
+    const what = typeof input.snapshotAsOf === 'string' ? input.snapshotAsOf : input.snapshotAsOf.iso
+    const age = ageOf(input.snapshotAsOf, { now: captureInstant(input.now ?? new Date(), input.nowMono), what: 'the account read' })
+    out.push(`account read ${age.ok ? Math.max(0, Math.round(age.ageMs / 1000)) : '?'}s before submission${age.ok ? '' : ` (${what})`}`)
+  }
   return out
 }
 

@@ -62,6 +62,12 @@ export interface OrderBody {
   type: 'market' | 'limit'
   time_in_force: 'day' | 'gtc'
   limit_price?: string
+  /**
+   * The client order id. Alpaca de-duplicates on it for 24 hours, so sending the same id twice
+   * cannot create two orders — the second is answered with the first order's record. It is also
+   * the exact handle for resolving an ambiguous response.
+   */
+  client_order_id?: string
 }
 
 export class AlpacaError extends Error {

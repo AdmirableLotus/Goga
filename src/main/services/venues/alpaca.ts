@@ -10,10 +10,13 @@ import { readStateResult, riskStateStore, tradingDay } from '../broker/risk'
 import { finalRiskRefusals, finalRiskPasses, type FinalRiskState } from '../risk/orders'
 import { buildSymbolExposure } from '../risk/exposure'
 import { liveIntents } from '../risk/intents'
-import { addReservation, attachOrderId, newReservation, readReservations, releaseReservation } from '../risk/reservations'
+import { attachOrderId, describeReconcile, markReservationAmbiguous, newReservation, readReservations, releaseReservation, reserveBeforeSend } from '../risk/reservations'
 import { noteSubmission, recentSubmissions } from '../risk/recentSubmissions'
 import { withSubmissionLock } from '../risk/submissionQueue'
-import type { RiskSnapshot } from '../risk/state'
+import type { OrderReservation, RiskSnapshot } from '../risk/state'
+import { AMBIGUOUS_SETTLE_MS, classifyError, classifyResponse } from '../risk/ambiguity'
+import { captureInstant } from '../risk/clock'
+import { orderQuantityString } from '../risk/quantities'
 import { LogService } from '../logs'
 import crypto from 'crypto'
 
@@ -335,9 +338,10 @@ async function sendAlpacaOrderLocked(ticketId: string): Promise<{ ok: boolean; m
   // halt, a loss limit or a filled position is refused. The risk state and the limits are read
   // AFTER the account reads, so a halt or a tightened limit that landed during them is applied.
   let notionalAtSubmit = Math.abs(ticket.estimatedNotional)
-  let snapshotAsOf = new Date().toISOString()
+  let snapshotAt = captureInstant()
   let check: Record<string, unknown> | null = null
-  let reservation: ReturnType<typeof newReservation> | null = null
+  let reservation: OrderReservation | null = null
+  let clientOrderId = ''
   try {
     const [account, positions, openOrders] = await Promise.all([
       client().account(PAPER), client().positions(PAPER), client().orders(PAPER, 'open', 100),
@@ -358,7 +362,7 @@ async function sendAlpacaOrderLocked(ticketId: string): Promise<{ ok: boolean; m
       }
       notionalAtSubmit = Math.abs(ticket.size) * price
     }
-    snapshotAsOf = new Date().toISOString()
+    snapshotAt = captureInstant()
 
     // Read at the last instant, after the account reads, with no await before the decision.
     const read = readStateResult()
@@ -386,7 +390,7 @@ async function sendAlpacaOrderLocked(ticketId: string): Promise<{ ok: boolean; m
       limits: l, positionCaps: [l.maxPositionPct], orderCaps: [l.maxOrderNotional],
       state: read.ok ? toFinalState(read.state) : null,
       stateProblem: read.ok ? null : read.problem,
-      today: tradingDay(), snapshotAsOf,
+      today: tradingDay(), snapshotAsOf: snapshotAt,
       openOrders: openOrderViews, intents: intentsNow, reservations, submitted: submittedNow,
     }
     const refusals = finalRiskRefusals(checkInput)
@@ -397,9 +401,20 @@ async function sendAlpacaOrderLocked(ticketId: string): Promise<{ ok: boolean; m
       log().warn(`Alpaca paper: ${message}`)
       return { ok: false, message, venueOrderId: null, refusedByGate: false }
     }
-    // Reserve before the send, so a crash between the send and its journal line still counts it.
-    reservation = newReservation({ mode: 'paper', symbol: ticket.symbol, side: ticket.side, notional: notionalAtSubmit })
-    addReservation(riskStateStore(), reservation)
+    // Reserve before the send, and REQUIRE it: if the reservation cannot be recorded, nothing is
+    // sent. The reservation carries the client order id on the request, so an ambiguous answer has
+    // an exact handle and the broker cannot create the order twice.
+    clientOrderId = crypto.randomUUID()
+    reservation = newReservation({
+      mode: 'paper', symbol: ticket.symbol, side: ticket.side, notional: notionalAtSubmit,
+      qty: ticket.sizeUnit === 'shares' ? ticket.size : null, clientOrderId,
+    })
+    const reserved = reserveBeforeSend(riskStateStore(), reservation)
+    if (!reserved.ok) {
+      const message = `Refused before sending — ${reserved.problem}`
+      recordVenueEvent('alpaca-paper', 'refused', message)
+      return { ok: false, message, venueOrderId: null, refusedByGate: false }
+    }
     recordVenueEvent('alpaca-paper', 'note', `final revalidation passed: ${finalRiskPasses(checkInput as never).join('; ')}`)
   } catch (err) {
     const message = `the paper account could not be re-read at submission, so nothing was sent (${err instanceof Error ? err.message : String(err)})`
@@ -409,16 +424,55 @@ async function sendAlpacaOrderLocked(ticketId: string): Promise<{ ok: boolean; m
 
   // No await between the validation above and this call: nothing can change in the window.
   const store = riskStateStore()
+  let response: unknown
   try {
-    const placed = await client().placeOrder(PAPER, {
+    response = await client().placeOrder(PAPER, {
       symbol: ticket.symbol,
       side: ticket.side,
       type: ticket.orderType,
       time_in_force: 'day',
-      ...(ticket.sizeUnit === 'notional' ? { notional: String(ticket.size) } : { qty: String(ticket.size) }),
+      ...(ticket.sizeUnit === 'notional' ? { notional: String(ticket.size) } : { qty: orderQuantityString(ticket.size) }),
+      client_order_id: clientOrderId,
       ...(ticket.orderType === 'limit' && ticket.limitPrice !== null ? { limit_price: String(ticket.limitPrice) } : {}),
     })
-    if (reservation) attachOrderId(store, reservation.id, placed.id)
+  } catch (err) {
+    const outcome = classifyError(err)
+    const message = err instanceof AlpacaError ? err.message : err instanceof Error ? err.message : String(err)
+    if (outcome.kind === 'refused') {
+      // The broker definitely did not take it: release the reservation.
+      releaseReservation(store, reservation.id)
+      recordVenueEvent('alpaca-paper', 'error', message)
+      log().warn(`Alpaca paper: send failed — ${message}`)
+      return { ok: false, message, venueOrderId: null, refusedByGate: false }
+    }
+    // Unknown: keep the reservation, mark it, and refuse a resend until the broker's records settle it.
+    markReservationAmbiguous(store, reservation.id, outcome.kind === 'ambiguous' ? outcome.reason : message)
+    const ambiguous = `the broker did not answer clearly about this order (${outcome.kind === 'ambiguous' ? outcome.reason : message})`
+      + ' — it is held as ambiguous, will not be sent again, and will be resolved by reading the'
+      + ` broker's own order records after ${Math.round(AMBIGUOUS_SETTLE_MS / 1000)} seconds`
+    recordVenueEvent('alpaca-paper', 'error', ambiguous)
+    log().warn(`Alpaca paper: order AMBIGUOUS — ${ambiguous}`)
+    return { ok: false, message: ambiguous, venueOrderId: null, refusedByGate: false }
+  }
+
+  const outcome = classifyResponse(response, {
+    symbol: ticket.symbol, side: ticket.side,
+    qty: ticket.sizeUnit === 'shares' ? ticket.size : null,
+    notional: ticket.sizeUnit === 'notional' ? ticket.size : null,
+    clientOrderId,
+  })
+  if (outcome.kind !== 'placed') {
+    markReservationAmbiguous(store, reservation.id, outcome.reason)
+    const ambiguous = `the broker answered, but ${outcome.reason}`
+      + ' — it is held as ambiguous, will not be sent again, and will be resolved by reading the'
+      + ` broker's own order records after ${Math.round(AMBIGUOUS_SETTLE_MS / 1000)} seconds`
+    recordVenueEvent('alpaca-paper', 'error', ambiguous)
+    log().warn(`Alpaca paper: order AMBIGUOUS — ${ambiguous}`)
+    return { ok: false, message: ambiguous, venueOrderId: null, refusedByGate: false }
+  }
+  const placed = outcome.order as { id: string; status?: string; qty?: string | null; notional?: string | null; symbol?: string; side?: string }
+  try {
+    attachOrderId(store, reservation.id, placed.id)
     noteSubmission(ticket.symbol, ticket.side, notionalAtSubmit, Date.now(), placed.id)
     openTrade(ticket, placed.id, ticket.estimatedPrice)
     recordVenueEvent('alpaca-paper', 'sent', `${ticket.confirmation} → order ${placed.id} ${placed.status}`)
@@ -429,11 +483,10 @@ async function sendAlpacaOrderLocked(ticketId: string): Promise<{ ok: boolean; m
       venueOrderId: placed.id, refusedByGate: false,
     }
   } catch (err) {
-    // The broker did not take the order: release the reservation so it does not shrink the limits.
-    if (reservation) releaseReservation(store, reservation.id)
     const message = err instanceof AlpacaError ? err.message : err instanceof Error ? err.message : String(err)
     recordVenueEvent('alpaca-paper', 'error', message)
-    log().warn(`Alpaca paper: send failed — ${message}`)
-    return { ok: false, message, venueOrderId: null, refusedByGate: false }
+    log().warn(`Alpaca paper: post-send bookkeeping failed — ${message}`)
+    return { ok: false, message: `the order was sent (${placed.id}) but the local record could not be updated (${message})`, venueOrderId: placed.id, refusedByGate: false }
   }
 }
+

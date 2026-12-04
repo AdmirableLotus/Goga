@@ -65,6 +65,7 @@ const { BrokerService } = await import('../broker/service')
 const { useRiskStateFile, readState, riskStateStore } = await import('../broker/risk')
 const { SignalJournalStore, outcomeFromPrices } = await import('../aitrader/platform')
 const { parseUnit } = await import('../trading/paperTrading')
+const { reserveBeforeSend, newReservation, readReservations } = await import('../risk/reservations')
 
 let store: InstanceType<typeof RiskStateStore>
 
@@ -270,7 +271,12 @@ describe('D-022 the broker refuses at submission, through the real send path, wi
       const p = new URL(url).pathname
       const method = init?.method ?? 'GET'
       const json = (v: unknown) => new Response(JSON.stringify(v), { status: 200, headers: { 'content-type': 'application/json' } })
-      if (method === 'POST' && p.endsWith('/orders')) { sent.push(JSON.parse(String(init?.body ?? '{}'))); return json({ id: `ord-${sent.length}`, status: 'accepted', symbol: 'AAPL', side: 'buy', qty: '10' }) }
+      if (method === 'POST' && p.endsWith('/orders')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        sent.push(body)
+        // Echo the request the way Alpaca does, so the response describes the order that was sent.
+        return json({ id: `ord-${sent.length}`, status: 'accepted', symbol: body.symbol, side: body.side, qty: body.qty ?? null, notional: body.notional ?? null })
+      }
       if (p.endsWith('/account')) return json({ status: 'ACTIVE', currency: 'USD', equity: String(world.equity), cash: String(world.equity), buying_power: String(world.equity), last_equity: String(world.lastEquity) })
       if (p.endsWith('/positions')) return json(world.positions)
       if (p.endsWith('/orders')) return json([])
@@ -581,6 +587,84 @@ describe('D-025 a measurement only a price read at each side can produce', () =>
     const e = new SignalJournalStore(journalFile()).entry('ai-trader-7001')!
     const rejudged = outcomeFromPrices({ side: 'short' } as never, e.outcome!.priceAtSignal, e.outcome!.priceAtCheck, e.outcome!.checkedAt)
     expect(rejudged).toEqual(e.outcome)
+  })
+})
+
+// ── W-01 item 3: an ambiguous send keeps the reservation and never sends twice ───────────────
+
+describe('W-01 item 3 an ambiguous broker answer is held, counted, and never re-sent', () => {
+  /** A fake Alpaca whose POST returns a 200 with NO order id — the classic ambiguous answer. */
+  function ambiguousAlpaca() {
+    const sent: Record<string, unknown>[] = []
+    const http = (async (url: string, init?: { method?: string; body?: string }) => {
+      const p = new URL(url).pathname
+      const method = init?.method ?? 'GET'
+      const json = (v: unknown) => new Response(JSON.stringify(v), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && p.endsWith('/orders')) {
+        sent.push(JSON.parse(String(init?.body ?? '{}')))
+        // Answered, but nothing names the order: it is UNKNOWN whether it was created.
+        return json({ status: 'accepted' })
+      }
+      if (p.endsWith('/account')) return json({ status: 'ACTIVE', currency: 'USD', equity: '100000', cash: '100000', buying_power: '100000', last_equity: '100000' })
+      if (p.endsWith('/positions')) return json([])
+      if (p.endsWith('/orders')) return json([])
+      if (p.includes('/bars')) return json({ bars: [{ t: '2026-12-01', o: 100, h: 100, l: 100, c: 100, v: 1000 }] })
+      return json({})
+    }) as unknown as typeof fetch
+    return { http, sent }
+  }
+
+  it('an id-less 200 is held ambiguous (not placed, not released), and a retry sends nothing more', async () => {
+    const { http, sent } = ambiguousAlpaca()
+    const svc = new BrokerService(http)
+    const intent = await svc.prepareOrder({ mode: 'paper', symbol: 'AAPL', side: 'buy', qty: 1, reason: 'a one share order the broker answers for without an id' })
+    svc.approveIntent(intent.id, true)
+
+    const result = await svc.sendOrder(intent.id)
+    expect(result.ok).toBe(false)
+    expect(result.status).toBe('ambiguous')
+    expect(result.message).toMatch(/not known whether the order was placed|held as ambiguous/i)
+    expect(sent).toHaveLength(1)
+
+    // The reservation is KEPT and marked ambiguous — the account stays committed, so the exposure
+    // still counts it and the limits are not quietly freed.
+    const held = readReservations(riskStateStore())
+    expect(held).toHaveLength(1)
+    expect(held[0].state).toBe('ambiguous')
+
+    // A second send of the same intent is refused by the spent-approval guard, and crucially the
+    // broker is NOT hit again: this is the exact path that used to double a position.
+    const again = await svc.sendOrder(intent.id)
+    expect(again.ok).toBe(false)
+    expect(sent).toHaveLength(1)
+  })
+})
+
+// ── W-01 item 2: a reservation that cannot be written fails closed ────────────────────────────
+
+describe('W-01 item 2 a reservation that cannot be recorded means nothing is sent', () => {
+  it('reserveBeforeSend fails closed when the commit throws, and never reports success', () => {
+    const read = store.read()
+    if (!read.ok) throw new Error('expected a fresh state')
+    // A store whose read is fine but whose commit fails (a full disk, a read-only file). There is no
+    // path from "could not record the commitment" to "the order was sent".
+    const failing = {
+      read: () => read,
+      commit: () => { throw new Error('ENOSPC: no space left on device') },
+    } as unknown as typeof store
+    const res = reserveBeforeSend(failing, newReservation({ mode: 'paper', symbol: 'AAPL', side: 'buy', notional: 1000 }))
+    expect(res.ok).toBe(false)
+    if (!res.ok) expect(res.problem).toMatch(/could not be written/i)
+  })
+
+  it('reserveBeforeSend fails closed when the risk state cannot even be read', () => {
+    const failing = {
+      read: () => ({ ok: false as const, code: 'corrupt' as const, problem: 'the file is corrupt' }),
+      commit: () => { throw new Error('should never be reached') },
+    } as unknown as typeof store
+    const res = reserveBeforeSend(failing, newReservation({ mode: 'paper', symbol: 'AAPL', side: 'buy', notional: 1000 }))
+    expect(res.ok).toBe(false)
+    if (!res.ok) expect(res.problem).toMatch(/could not be read/i)
   })
 })
 

@@ -14,7 +14,13 @@ import { finalRiskPasses, finalRiskRefusals, type FinalRiskState } from '../risk
 import { persistIntent, markIntentSpent, liveIntents } from '../risk/intents'
 import { buildSymbolExposure, committedBefore } from '../risk/exposure'
 import { noteSubmission, recentSubmissions } from '../risk/recentSubmissions'
-import { addReservation, attachOrderId, newReservation, readReservations, reconcileReservations, releaseReservation } from '../risk/reservations'
+import {
+  addReservation, attachOrderId, describeReconcile, markReservationAmbiguous, newReservation,
+  readReservations, reconcileReservations, releaseReservation, reserveBeforeSend,
+} from '../risk/reservations'
+import { AMBIGUOUS_SETTLE_MS, classifyError, classifyResponse } from '../risk/ambiguity'
+import { captureInstant } from '../risk/clock'
+import { orderQuantityString, validateQuantity } from '../risk/quantities'
 import { withSubmissionLock } from '../risk/submissionQueue'
 import type { RiskSnapshot } from '../risk/state'
 import { IntentBook, intentFingerprint } from './intents'
@@ -336,7 +342,7 @@ export class BrokerService {
 
   private async sendOrderLocked(intentId: string): Promise<BrokerOrderResult> {
     const claimed = book.take(intentId)
-    const refuse = (detail: string, stage: 'error' | 'refused' = 'error'): BrokerOrderResult => {
+    const refuse = (detail: string, stage: 'error' | 'refused' = 'error', orderId: string | null = null): BrokerOrderResult => {
       const intent = claimed.intent
       const audit = recordAudit({
         stage, mode: intent?.mode ?? 'paper', symbol: intent?.symbol, side: intent?.side,
@@ -344,7 +350,7 @@ export class BrokerService {
         price: intent?.estimatedPrice, detail,
       })
       log().warn(`Broker: refused to send ${intentId}: ${detail}`)
-      return { ok: false, orderId: null, status: null, message: detail, audit }
+      return { ok: false, orderId, status: null, message: detail, audit }
     }
     if (!claimed.ok || !claimed.intent) return refuse(claimed.message)
 
@@ -352,6 +358,16 @@ export class BrokerService {
     // The gate has already spent the approval. That is the desired order: nothing below can send
     // the same intent twice even if this method throws part way through.
     markIntentSpent(i.id)
+
+    // ── THE QUANTITY, DECIDED ONCE ──────────────────────────────────────────────────────────
+    // Validated here, as a signed whole-share quantity, and the number that passes is the number
+    // written into the order body below. A negative, zero or fractional quantity is refused by
+    // name; nothing rounds it afterwards.
+    if (i.qty !== null && i.qty !== undefined) {
+      const quantityCheck = validateQuantity({ qty: i.qty, rules: { symbol: i.symbol, integerShares: true } })
+      if (!quantityCheck.ok) return refuse(`Refused at final revalidation — ${quantityCheck.problem}`, 'refused')
+    }
+    const sentQty = i.qty !== null && i.qty !== undefined ? i.qty : null
 
     // ── FINAL REVALIDATION ────────────────────────────────────────────────────────────────
     // NOTE the order of the next two blocks. The account is read FIRST and the risk state and the
@@ -369,7 +385,7 @@ export class BrokerService {
     let openOrders: { symbol: string; side: string; notional: number | null; qty: number | null; limit_price: number | null; filled_avg_price: number | null }[] = []
     let openOrderNotional = 0
     let priceNow = Number.NaN
-    let snapshotAsOf = new Date().toISOString()
+    const snapshotAt = captureInstant()
     try {
       const [account, held, working] = await Promise.all([
         this.client(i.mode).account(i.mode), this.client(i.mode).positions(i.mode), this.client(i.mode).orders(i.mode, 'open', 100),
@@ -407,8 +423,8 @@ export class BrokerService {
           priceNow = Number(raw?.current_price ?? 0) || Number.NaN
         }
       }
-      // The clock for every staleness bound below starts when the figures were read.
-      snapshotAsOf = new Date().toISOString()
+      // The clock for every staleness bound below starts when the figures were read. It carries a
+      // monotonic reading, so a wall-clock jump after this point cannot make it look fresh or stale.
     } catch (err) {
       return refuse(`the account could not be re-read at submission time, so nothing was sent (${err instanceof Error ? err.message : String(err)})`)
     }
@@ -446,7 +462,9 @@ export class BrokerService {
       limits: l.merged, positionCaps: l.positionCaps, orderCaps: l.orderCaps,
       state: stateRead.ok ? toFinalState(stateRead.state) : null,
       stateProblem: stateRead.ok ? null : stateRead.problem,
-      today: tradingDay(), snapshotAsOf, exposure,
+      today: tradingDay(), snapshotAsOf: snapshotAt, qty: sentQty, integerShares: true,
+      intentId: i.id,
+      exposure,
       openOrders, intents: liveIntents().filter(x => x.id !== i.id), reservations,
     }
     const refusals = finalRiskRefusals(check)
@@ -456,14 +474,21 @@ export class BrokerService {
       return refuse(`Refused at final revalidation — ${refusals.join('; ')}`, 'refused')
     }
 
-    // Everything still holds. Reserve the commitment BEFORE the send, in the persisted state, so a
-    // crash between the send and its audit line still leaves the money counted. A refused or
-    // failed send releases it again below.
+    // Everything still holds. Reserve the commitment BEFORE the send, in the persisted state, and
+    // REQUIRE the write: if the reservation cannot be recorded, nothing is sent. The reservation
+    // carries the client order id that goes on the request, so an ambiguous answer has an exact
+    // handle and the broker itself cannot create the order twice.
     const store = riskStateStore()
+    const clientOrderId = crypto.randomUUID()
     const reservation = newReservation({
       mode: i.mode, symbol: i.symbol, side: i.side, notional: notionalAtSubmit,
+      qty: sentQty, clientOrderId, intentId: i.id,
     })
-    addReservation(store, reservation)
+    const reserved = reserveBeforeSend(store, reservation)
+    if (!reserved.ok) {
+      if (stateRead.ok && /daily loss limit/.test(reserved.problem)) noteLossBreach()
+      return refuse(`Refused before sending — ${reserved.problem}`, 'refused')
+    }
 
     // Record what was checked at submission, then send.
     persistExposure(equity, positions)
@@ -479,11 +504,14 @@ export class BrokerService {
       side: i.side,
       type: i.orderType,
       time_in_force: (i.stopPrice !== null || i.takeProfit !== null) ? 'gtc' as const : 'day' as const,
-      ...(i.qty !== null ? { qty: String(i.qty) } : { notional: String(i.notional) }),
+      // The validated quantity, verbatim: `sentQty` is the number validateQuantity passed, and
+      // nothing between the check and here rounds or re-derives it.
+      ...(sentQty !== null ? { qty: orderQuantityString(sentQty) } : { notional: String(i.notional) }),
+      client_order_id: clientOrderId,
       ...(i.orderType === 'limit' && i.limitPrice !== null ? { limit_price: String(i.limitPrice) } : {}),
       // Stocks carry the stop and target with the order. Alpaca rejects a bracket on a
       // notional order, so protection is only attached when a share quantity was given.
-      ...(i.qty !== null && i.side === 'buy' && i.stopPrice !== null
+      ...(sentQty !== null && i.side === 'buy' && i.stopPrice !== null
         ? {
             order_class: i.takeProfit !== null ? 'bracket' : 'oto',
             stop_loss: { stop_price: String(i.stopPrice) },
@@ -491,30 +519,64 @@ export class BrokerService {
           }
         : {}),
     }
+    let response: unknown
     try {
-      const placed = await this.client(i.mode).placeOrder(i.mode, body)
-      // Attach the broker's id to the reservation, and record the submission for the short window
-      // before the broker lists the order.
-      attachOrderId(store, reservation.id, placed.id)
-      noteSubmission(i.symbol, i.side, notionalAtSubmit, Date.now(), placed.id)
-      const audit = recordAudit({
-        stage: 'sent', mode: i.mode, symbol: i.symbol, side: i.side, qty: i.qty, notional: notionalAtSubmit,
-        orderType: i.orderType, price: priceNow,
-        orderId: placed.id, detail: `${placed.status} ${placed.side} ${placed.qty ?? `$${placed.notional}`} ${placed.symbol}`,
-      })
-      log().info(`Broker: order SENT ${placed.id} (${i.mode}) ${placed.side} ${placed.qty ?? placed.notional} ${placed.symbol}`)
-      return {
-        ok: true, orderId: placed.id, status: placed.status ?? null,
-        message: `Order ${placed.id} ${placed.status}: ${placed.side} ${placed.qty ?? `$${placed.notional}`} ${placed.symbol} (${i.mode === 'live' ? 'REAL MONEY' : 'paper'}).`,
-        audit,
-      }
+      response = await this.client(i.mode).placeOrder(i.mode, body)
     } catch (err) {
-      // The broker did not take the order, so the money is not committed: release the reservation.
-      releaseReservation(store, reservation.id)
+      // A definite refusal releases the reservation. ANYTHING ELSE is ambiguous: the order may well
+      // be at the broker, so the reservation is KEPT and marked, a duplicate is refused, and only a
+      // read of the broker's own order records may resolve it. Releasing on a timeout is exactly
+      // how a retry doubled an order.
+      const outcome = classifyError(err)
       const detail = err instanceof AlpacaError ? err.message : err instanceof Error ? err.message : String(err)
-      const audit = recordAudit({ stage: 'error', mode: i.mode, symbol: i.symbol, side: i.side, qty: i.qty, notional: notionalAtSubmit, orderType: i.orderType, price: priceNow, detail })
-      log().warn(`Broker: order failed: ${detail}`)
-      return { ok: false, orderId: null, status: null, message: detail, audit }
+      if (outcome.kind === 'refused') {
+        releaseReservation(store, reservation.id)
+        const audit = recordAudit({ stage: 'error', mode: i.mode, symbol: i.symbol, side: i.side, qty: i.qty, notional: notionalAtSubmit, orderType: i.orderType, price: priceNow, detail })
+        log().warn(`Broker: order refused by the broker: ${detail}`)
+        return { ok: false, orderId: null, status: null, message: detail, audit }
+      }
+      markReservationAmbiguous(store, reservation.id, outcome.kind === 'ambiguous' ? outcome.reason : detail)
+      const message = `the broker did not answer clearly about this order (${outcome.kind === 'ambiguous' ? outcome.reason : detail})`
+        + ' — it is NOT known whether the order was placed, so it is held as ambiguous. It will not be sent again.'
+        + ' Goga will resolve it by reading the broker\'s own order records once the settle window has passed'
+        + ` (${Math.round(AMBIGUOUS_SETTLE_MS / 1000)} seconds).`
+      const audit = recordAudit({ stage: 'error', mode: i.mode, symbol: i.symbol, side: i.side, qty: i.qty, notional: notionalAtSubmit, orderType: i.orderType, price: priceNow, detail: message })
+      log().warn(`Broker: order AMBIGUOUS ${reservation.id}: ${message}`)
+      return { ok: false, orderId: null, status: 'ambiguous', message, audit }
+    }
+
+    // A 200 is not success on its own. The body must name this order.
+    const outcome = classifyResponse(response, {
+      symbol: i.symbol, side: i.side, qty: sentQty, notional: sentQty === null ? Math.abs(Number(i.notional)) : null,
+      clientOrderId,
+    })
+    if (outcome.kind !== 'placed') {
+      markReservationAmbiguous(store, reservation.id, outcome.reason)
+      const message = `the broker answered, but ${outcome.reason}`
+        + ' — it is held as ambiguous and will not be sent again. Goga will resolve it by reading the'
+        + ` broker's own order records after the ${Math.round(AMBIGUOUS_SETTLE_MS / 1000)}-second settle window.`
+      const audit = recordAudit({ stage: 'error', mode: i.mode, symbol: i.symbol, side: i.side, qty: i.qty, notional: notionalAtSubmit, orderType: i.orderType, price: priceNow, detail: message })
+      log().warn(`Broker: order AMBIGUOUS ${reservation.id}: ${message}`)
+      return { ok: false, orderId: null, status: 'ambiguous', message, audit }
+    }
+
+    const placed = outcome.order as {
+      id: string; status?: string; side?: string; qty?: string | null; notional?: string | null; symbol?: string
+    }
+    // Attach the broker's id to the reservation, and record the submission for the short window
+    // before the broker lists the order.
+    attachOrderId(store, reservation.id, placed.id)
+    noteSubmission(i.symbol, i.side, notionalAtSubmit, Date.now(), placed.id)
+    const audit = recordAudit({
+      stage: 'sent', mode: i.mode, symbol: i.symbol, side: i.side, qty: i.qty, notional: notionalAtSubmit,
+      orderType: i.orderType, price: priceNow,
+      orderId: placed.id, detail: `${placed.status} ${placed.side} ${placed.qty ?? `$${placed.notional}`} ${placed.symbol}`,
+    })
+    log().info(`Broker: order SENT ${placed.id} (${i.mode}) ${placed.side} ${placed.qty ?? placed.notional} ${placed.symbol}`)
+    return {
+      ok: true, orderId: placed.id, status: placed.status ?? null,
+      message: `Order ${placed.id} ${placed.status}: ${placed.side} ${placed.qty ?? `$${placed.notional}`} ${placed.symbol} (${i.mode === 'live' ? 'REAL MONEY' : 'paper'}).`,
+      audit,
     }
   }
 
@@ -529,10 +591,18 @@ export class BrokerService {
   async reconcileOrderReservations(mode: BrokerMode = 'paper'): Promise<{ ok: boolean; message: string }> {
     if (!modeKeys(mode)) return { ok: false, message: `no ${mode} key is stored, so the reservations were left as they were` }
     try {
-      const open = await this.client(mode).orders(mode, 'open', 200)
-      const out = reconcileReservations(riskStateStore(), open)
+      // Both the open orders and the full recent history: an ambiguous order may already have
+      // filled, and a filled order is not in the open list. Reading only 'open' would call a
+      // filled order "not placed" and release a commitment that was real.
+      const [open, all] = await Promise.all([
+        this.client(mode).orders(mode, 'open', 200),
+        this.client(mode).orders(mode, 'all', 200),
+      ])
+      const seen = new Map<string, (typeof all)[number]>()
+      for (const o of [...all, ...open]) if (o?.id) seen.set(o.id, o)
+      const out = reconcileReservations(riskStateStore(), [...seen.values()])
       if (!out.ok) return { ok: false, message: `the risk state could not be read (${out.problem}), so the reservations were left as they were` }
-      const message = `reservations reconciled: ${out.kept.length} still open, ${out.released.length} released, ${out.added} broker order(s) newly counted`
+      const message = describeReconcile(out)
       log().info(`Broker: ${message}`)
       return { ok: true, message }
     } catch (err) {

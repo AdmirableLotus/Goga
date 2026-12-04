@@ -56,15 +56,40 @@ export interface PersistedExposure {
 export interface OrderReservation {
   /** Stable id for the reservation itself. */
   id: string
-  /** The broker's order id, once a response came back. Null while the send is in flight. */
+  /** The broker's order id, once a response came back. Null while the send is in flight or unknown. */
   orderId: string | null
   mode: 'paper' | 'live'
   symbol: string
   side: 'buy' | 'sell'
   /** The dollar value committed, as computed at submission. */
   notional: number
+  /**
+   * The exact share quantity sent, or null for a dollar-amount order. Stored so an ambiguous
+   * response can be matched against the broker's own records on symbol, side and size.
+   */
+  qty?: number | null
+  /**
+   * The client order id sent with the request. The broker echoes it, and de-duplicates on it, so it
+   * is the exact handle for "was this order created?" after an ambiguous answer.
+   */
+  clientOrderId?: string | null
+  /**
+   * The intent this reservation belongs to, so a second submission of the same intent can be
+   * refused by name rather than treated as a new order.
+   */
+  intentId?: string | null
   /** When the reservation was taken. */
   at: string
+  /**
+   * 'held' is the normal state. 'ambiguous' means the send's outcome is UNKNOWN — the order may
+   * exist. An ambiguous reservation is never released on a guess; it is resolved by reading the
+   * broker's order records (see services/risk/ambiguity.ts).
+   */
+  state?: 'held' | 'ambiguous'
+  /** When the send became ambiguous. The settle window is measured from here. */
+  ambiguousAt?: string | null
+  /** The broker answer that made it ambiguous, in one sentence, for the user and the audit log. */
+  ambiguousReason?: string | null
 }
 
 export interface ExposureSnapshot {
@@ -221,6 +246,12 @@ function normalise(s: RiskSnapshot): RiskSnapshot {
       mode: r.mode === 'live' ? 'live' as const : 'paper' as const,
       symbol: String(r.symbol ?? ''), side: r.side === 'sell' ? 'sell' as const : 'buy' as const,
       notional: Number(r.notional), at: String(r.at ?? ''),
+      qty: r.qty === null || r.qty === undefined ? null : Number(r.qty),
+      clientOrderId: r.clientOrderId === null || r.clientOrderId === undefined ? null : String(r.clientOrderId),
+      intentId: r.intentId === null || r.intentId === undefined ? null : String(r.intentId),
+      state: r.state === 'ambiguous' ? 'ambiguous' as const : 'held' as const,
+      ambiguousAt: r.ambiguousAt === null || r.ambiguousAt === undefined ? null : String(r.ambiguousAt),
+      ambiguousReason: r.ambiguousReason === null || r.ambiguousReason === undefined ? null : String(r.ambiguousReason),
     })) : [],
   }
 }
