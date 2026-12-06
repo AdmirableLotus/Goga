@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import type { Bar, BacktestConfig } from '../../../shared/strategy'
 import { ProvenanceLedger, orderDerivationRefusal, carriesPlatformSignal } from '../aitrader/provenance'
-import { recordDecision, incompleteReasons, isComplete, summariseDecisions } from '../aitrader/decisionRecord'
-import { researchRecord, reproduceResearch, fingerprintBars, resultHash, RESEARCH_ENGINE_VERSION } from '../strategy/research'
+import { recordDecision, incompleteReasons, isComplete, summariseDecisions, learnFromRejections } from '../aitrader/decisionRecord'
+import { researchRecord, reproduceResearch, fingerprintBars, resultHash, inputsFingerprint, compareStrategies, RESEARCH_ENGINE_VERSION } from '../strategy/research'
 
 /**
  * W-02 acceptance (secondary workstream): structured signal provenance, complete decision records,
@@ -51,6 +51,42 @@ describe('W-02 — structured signal provenance (ID/record-based, not prose)', (
     expect(restored.isPlatform('x1')).toBe(true)
     expect(restored.mintPlatform('1', 'a').provenanceId).toBe('x1')   // dedup survived the round-trip
   })
+
+  it('mints IMMUTABLE records — a minted record cannot be mutated', () => {
+    const l = new ProvenanceLedger()
+    const rec = l.mintPlatform(9, 'a', { id: 'im1' })
+    expect(Object.isFrozen(rec)).toBe(true)
+    expect(() => { (rec as { origin: string }).origin = 'local' }).toThrow()
+    expect(l.get('im1')?.origin).toBe('platform')   // unchanged
+  })
+
+  it('prevents duplicate ids and origin reassignment', () => {
+    const l = new ProvenanceLedger()
+    l.mintPlatform(1, 'a', { id: 'dup' })
+    expect(() => l.mintLocal({ id: 'dup' })).toThrow(/duplicate/i)                 // same id, different record
+    expect(() => l.mintPlatform('1', 'a', { id: 'other' })).toThrow(/reassign|new id/i)  // re-mint same signal under a new id
+    l.mintLocal({ id: 'loc' })
+    expect(() => l.mintPlatform(2, 'a', { id: 'loc' })).toThrow(/duplicate/i)      // local id reused for platform
+  })
+
+  it('refuses malformed deserialization instead of silently dropping it', () => {
+    expect(() => ProvenanceLedger.fromJSON('not an array' as unknown)).toThrow(/array/)
+    expect(() => ProvenanceLedger.fromJSON([{ origin: 'platform', platformSignalId: '1', mintedAt: new Date().toISOString() }] as unknown)).toThrow(/provenanceId/)
+    expect(() => ProvenanceLedger.fromJSON([{ provenanceId: 'p', origin: 'weird', mintedAt: new Date().toISOString() }] as unknown)).toThrow(/origin/)
+    expect(() => ProvenanceLedger.fromJSON([{ provenanceId: 'p', origin: 'platform', platformSignalId: null, mintedAt: new Date().toISOString() }] as unknown)).toThrow(/platformSignalId/)
+    expect(() => ProvenanceLedger.fromJSON([{ provenanceId: 'p', origin: 'platform', platformSignalId: '1', mintedAt: 'nonsense' }] as unknown)).toThrow(/timestamp/)
+    // Two records reassigning the same platform signal are refused.
+    const bad = [
+      { provenanceId: 'a', origin: 'platform', platformSignalId: '1', agentId: null, mintedAt: new Date().toISOString() },
+      { provenanceId: 'b', origin: 'platform', platformSignalId: '1', agentId: null, mintedAt: new Date().toISOString() },
+    ]
+    expect(() => ProvenanceLedger.fromJSON(bad as unknown)).toThrow(/reassign|already minted/i)
+  })
+
+  it('makes provenance mandatory: an order citing no lineage is refused', () => {
+    const l = new ProvenanceLedger()
+    expect(orderDerivationRefusal({ provenanceIds: [], reason: 'SMA crossed, clean reason' }, l, 'broker.prepareOrder')).toMatch(/no provenance|lineage/i)
+  })
 })
 
 // ── Complete decision records ────────────────────────────────────────────────
@@ -96,6 +132,29 @@ describe('W-02 — complete decision records (rejected opportunities included)',
     const s = summariseDecisions(recs)
     expect(s).toMatchObject({ total: 5, acted: 1, rejected: 3, deferred: 1, platformDerived: 1 })
     expect(s.rejectionsByGate[0]).toEqual({ gate: 'risk:max-exposure', count: 2 })
+  })
+
+  it('strictly validates the timestamp and data sources — never silently replacing invalid evidence', () => {
+    expect(() => recordDecision({ ...base, at: 'not-a-date' })).toThrow(/timestamp/)
+    expect(() => recordDecision({ ...base, dataSources: ['ok', '  '] })).toThrow(/non-empty/)
+    // A valid provided timestamp is kept exactly.
+    const r = recordDecision({ ...base, at: '2026-03-04T10:00:00.000Z' })
+    expect(r.at).toBe('2026-03-04T10:00:00.000Z')
+  })
+
+  it('learns from rejected opportunities (offline, descriptive only)', () => {
+    const recs = [
+      recordDecision({ ...base, action: 'rejected', reasoning: 'r', rejectedBy: 'risk:max-exposure', symbol: 'AAPL' }),
+      recordDecision({ ...base, action: 'rejected', reasoning: 'r', rejectedBy: 'risk:max-exposure', symbol: 'MSFT' }),
+      recordDecision({ ...base, action: 'rejected', reasoning: 'r', rejectedBy: 'provenance:platform', symbol: 'BTC' }),
+      recordDecision(base),   // an acted decision is ignored by the lesson extractor
+    ]
+    const lessons = learnFromRejections(recs)
+    expect(lessons[0].gate).toBe('risk:max-exposure')
+    expect(lessons[0].count).toBe(2)
+    expect(lessons[0].symbols).toEqual(['AAPL', 'MSFT'])
+    expect(lessons[0].share).toBeCloseTo(2 / 3)
+    expect(lessons[0].lesson).toMatch(/not advice/i)   // descriptive, never an instruction
   })
 })
 
@@ -157,5 +216,38 @@ describe('W-02 — reproducible offline backtest research', () => {
     // A different close changes the fingerprint.
     const other = wave(); other[10] = { ...other[10], c: other[10].c + 1 }
     expect(fingerprintBars(other)).not.toBe(fingerprintBars(wave()))
+  })
+
+  it('fingerprints complete, exact inputs — a config change breaks reproduction', () => {
+    const bars = wave()
+    const { record } = researchRecord(bars, CONFIG, 'TEST')
+    expect(record.inputsFingerprint).toBe(inputsFingerprint({
+      strategyId: record.strategyId, params: record.params, config: record.config, symbol: 'TEST', barCount: bars.length, dataFingerprint: record.dataFingerprint,
+    }))
+    // Tamper the record's config: reproduction must catch the inputs mismatch.
+    const tampered = { ...record, config: { ...record.config, riskPct: record.config.riskPct + 1 } }
+    const check = reproduceResearch(tampered, bars)
+    expect(check.reproducible).toBe(false)
+    expect(check.reasons.join(' ')).toMatch(/inputs fingerprint|result hash/)
+  })
+
+  it('rejects an invalid provided research timestamp rather than substituting now()', () => {
+    expect(() => researchRecord(wave(), CONFIG, 'TEST', { at: 'nope' })).toThrow(/timestamp/)
+  })
+
+  it('compares strategies offline and ranks them, each row independently reproducible', () => {
+    const bars = wave()
+    const configs: BacktestConfig[] = [
+      { ...CONFIG, strategyId: 'sma-cross', params: { fast: 5, slow: 10 } },
+      { ...CONFIG, strategyId: 'breakout', params: { lookback: 10, exitLookback: 5 } },
+      { ...CONFIG, strategyId: 'mean-reversion', params: { rsiPeriod: 7, oversold: 30, exitLevel: 55 } },
+    ]
+    const { ranked, records } = compareStrategies(bars, configs, 'TEST')
+    expect(ranked).toHaveLength(3)
+    // Sorted by total return descending.
+    expect(ranked[0].totalReturn).toBeGreaterThanOrEqual(ranked[1].totalReturn)
+    expect(ranked[1].totalReturn).toBeGreaterThanOrEqual(ranked[2].totalReturn)
+    // Every candidate is a reproducible record.
+    for (const rec of records) expect(reproduceResearch(rec, bars).reproducible).toBe(true)
   })
 })

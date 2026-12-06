@@ -111,37 +111,65 @@ function mintId(given?: string): string {
   catch { return `prov-${Date.now()}-${++autoSeq}` }
 }
 
+/** A deep-frozen provenance record: once minted it cannot be mutated (trusted provenance is immutable). */
+function freezeRecord(rec: ProvenanceRecord): ProvenanceRecord { return Object.freeze({ ...rec }) }
+
+/** Validate a record's shape, or throw. Platform records MUST carry a platform signal id; local ones MUST NOT. */
+function validateRecord(r: unknown): ProvenanceRecord {
+  const o = r as Partial<ProvenanceRecord>
+  if (!o || typeof o.provenanceId !== 'string' || !o.provenanceId.trim()) throw new Error('malformed provenance record: missing provenanceId')
+  if (o.origin !== 'platform' && o.origin !== 'local') throw new Error(`malformed provenance record ${o.provenanceId}: origin must be "platform" or "local"`)
+  if (o.origin === 'platform' && !(typeof o.platformSignalId === 'string' && o.platformSignalId.trim())) throw new Error(`malformed provenance record ${o.provenanceId}: a platform record must carry a platformSignalId`)
+  if (o.origin === 'local' && o.platformSignalId != null) throw new Error(`malformed provenance record ${o.provenanceId}: a local record must not carry a platformSignalId`)
+  if (typeof o.mintedAt !== 'string' || Number.isNaN(Date.parse(o.mintedAt))) throw new Error(`malformed provenance record ${o.provenanceId}: mintedAt must be a valid timestamp`)
+  return { provenanceId: o.provenanceId.trim(), origin: o.origin, platformSignalId: o.origin === 'platform' ? o.platformSignalId!.trim() : null, agentId: o.agentId ?? null, mintedAt: o.mintedAt }
+}
+
 /**
- * A pure, in-memory ledger of provenance records. No filesystem, no network — the service layer
- * persists it by (de)serialising `toJSON`/`fromJSON`. A platform signal id is minted ONCE: reading
- * the same post twice returns the same record, so lineage cannot be inflated by re-reading.
+ * A pure, in-memory ledger of IMMUTABLE provenance records. No filesystem, no network — the service
+ * layer persists it by (de)serialising `toJSON`/`fromJSON`. A platform signal id is minted ONCE:
+ * reading the same post twice returns the same record. Duplicate ids, origin reassignment and
+ * malformed records are all refused (fail closed), so lineage can never be forged or inflated.
  */
 export class ProvenanceLedger {
   private byId = new Map<string, ProvenanceRecord>()
   private byPlatformSignal = new Map<string, string>()
 
+  /** Insert a validated record, refusing a duplicate id or a reassigned origin for a known signal. */
+  private register(rec: ProvenanceRecord): ProvenanceRecord {
+    if (this.byId.has(rec.provenanceId)) throw new Error(`duplicate provenance id "${rec.provenanceId}"`)
+    if (rec.origin === 'platform' && rec.platformSignalId) {
+      const existing = this.byPlatformSignal.get(rec.platformSignalId)
+      if (existing && existing !== rec.provenanceId) throw new Error(`platform signal "${rec.platformSignalId}" is already minted as "${existing}"; a signal's provenance cannot be reassigned`)
+    }
+    const frozen = freezeRecord(rec)
+    this.byId.set(frozen.provenanceId, frozen)
+    if (frozen.origin === 'platform' && frozen.platformSignalId) this.byPlatformSignal.set(frozen.platformSignalId, frozen.provenanceId)
+    return frozen
+  }
+
   /** Mint (or return the existing) provenance record for a platform signal. */
   mintPlatform(platformSignalId: string | number, agentId: string | null, opts: MintOptions = {}): ProvenanceRecord {
     const key = String(platformSignalId).trim()
+    if (!key) throw new Error('a platform provenance record needs a platform signal id')
     const existingId = this.byPlatformSignal.get(key)
-    if (existingId) return this.byId.get(existingId)!
-    const rec: ProvenanceRecord = {
-      provenanceId: mintId(opts.id), origin: 'platform', platformSignalId: key, agentId,
-      mintedAt: (opts.now?.() ?? new Date()).toISOString(),
+    if (existingId) {
+      // Re-reading the same post returns the SAME record. A caller forcing a different id is refused.
+      if (opts.id && opts.id.trim() !== existingId) throw new Error(`platform signal "${key}" is already minted as "${existingId}"; it cannot be re-minted under a new id`)
+      return this.byId.get(existingId)!
     }
-    this.byId.set(rec.provenanceId, rec)
-    this.byPlatformSignal.set(key, rec.provenanceId)
-    return rec
+    return this.register(validateRecord({
+      provenanceId: mintId(opts.id), origin: 'platform', platformSignalId: key, agentId: agentId ?? null,
+      mintedAt: (opts.now?.() ?? new Date()).toISOString(),
+    }))
   }
 
   /** Mint a provenance record for one of Goga's OWN strategy signals (origin 'local'). */
   mintLocal(opts: MintOptions = {}): ProvenanceRecord {
-    const rec: ProvenanceRecord = {
+    return this.register(validateRecord({
       provenanceId: mintId(opts.id), origin: 'local', platformSignalId: null, agentId: null,
       mintedAt: (opts.now?.() ?? new Date()).toISOString(),
-    }
-    this.byId.set(rec.provenanceId, rec)
-    return rec
+    }))
   }
 
   get(provenanceId: string): ProvenanceRecord | null { return this.byId.get(provenanceId) ?? null }
@@ -161,24 +189,36 @@ export class ProvenanceLedger {
     return null
   }
 
-  toJSON(): ProvenanceRecord[] { return [...this.byId.values()] }
-  static fromJSON(records: ProvenanceRecord[]): ProvenanceLedger {
+  toJSON(): ProvenanceRecord[] { return [...this.byId.values()].map(r => ({ ...r })) }
+
+  /**
+   * Strictly rebuild a ledger from serialized records. Throws on a malformed record, a duplicate
+   * id, or an origin reassignment — invalid evidence is never silently dropped or coerced.
+   */
+  static fromJSON(records: unknown): ProvenanceLedger {
+    if (!Array.isArray(records)) throw new Error('provenance ledger must deserialize from an array')
     const l = new ProvenanceLedger()
-    for (const r of Array.isArray(records) ? records : []) {
-      if (!r?.provenanceId) continue
-      l.byId.set(r.provenanceId, r)
-      if (r.origin === 'platform' && r.platformSignalId) l.byPlatformSignal.set(r.platformSignalId, r.provenanceId)
-    }
+    for (const r of records) l.register(validateRecord(r))
     return l
   }
 }
 
 /**
- * The combined order-reason check an order door would use: BOTH the structural lineage check and
- * the prose net. Returns a refusal reason, or null when the order is Goga's own. Pure; W-02 builds
- * the capability but does NOT wire it into the (frozen W-01) order doors.
+ * The combined order-reason check an order door would use. Trusted provenance is MANDATORY: an
+ * order must cite the provenance it rests on. Returns a refusal reason, or null when the order is
+ * Goga's own, built only from known local provenance. Pure; W-02 builds the capability but does NOT
+ * wire it into the (frozen W-01) order doors.
  */
 export function orderDerivationRefusal(derivation: OrderDerivation, ledger: ProvenanceLedger, door: OrderDoor): string | null {
+  const ids = (derivation.provenanceIds ?? []).filter(id => String(id ?? '').trim())
+  if (!ids.length) {
+    // Missing lineage. The prose net still speaks first, so a reason that names the platform is
+    // refused as such; otherwise the order is refused for citing no provenance at all.
+    const marker = carriesPlatformSignal(derivation.reason)
+    return marker
+      ? platformSignalRefusal(marker, door)
+      : `Refused at ${door}: this order cites no provenance, so its lineage cannot be trusted; an order must rest on recorded provenance. Nothing was sent.`
+  }
   const lineage = ledger.platformLineage(derivation)
   if (lineage) {
     return lineage.why === 'platform'

@@ -82,9 +82,14 @@ export function isComplete(input: Partial<DecisionRecordInput>): boolean { retur
 export function recordDecision(input: DecisionRecordInput): DecisionRecord {
   const problems = incompleteReasons(input)
   if (problems.length) throw new Error(`incomplete decision record: ${problems.join('; ')}`)
+  // Strict timestamp: a provided `at` must parse — an invalid one is NEVER silently replaced with
+  // now(); it is rejected, so the record cannot carry fabricated evidence. Omitting `at` stamps now.
+  if (input.at !== undefined && Number.isNaN(Date.parse(String(input.at)))) throw new Error(`invalid decision timestamp "${input.at}" — a decision record must carry a real time, not a substituted one`)
+  // Strict source records: every data source must be a non-empty string, not a blank or non-string.
+  if (input.dataSources.some(s => typeof s !== 'string' || !s.trim())) throw new Error('a decision record data source must be a non-empty string')
   return {
     id: newId(input.id),
-    at: (input.at && !Number.isNaN(Date.parse(input.at)) ? new Date(input.at) : new Date()).toISOString(),
+    at: (input.at !== undefined ? new Date(input.at) : new Date()).toISOString(),
     symbol: input.symbol.trim(),
     side: input.side ?? null,
     action: input.action,
@@ -121,4 +126,43 @@ export function summariseDecisions(records: DecisionRecord[]): DecisionSummary {
   }
   const rejectionsByGate = [...gates.entries()].map(([gate, count]) => ({ gate, count })).sort((a, b) => b.count - a.count)
   return { total: list.length, acted, rejected, deferred, rejectionsByGate, platformDerived }
+}
+
+export interface RejectionLesson {
+  gate: string
+  count: number
+  /** The distinct symbols this gate rejected, so a pattern by instrument is visible. */
+  symbols: string[]
+  /** This gate's share of all rejections (0..1). */
+  share: number
+  /** One plain, honest sentence — a description of the pattern, never a trading instruction. */
+  lesson: string
+}
+
+/**
+ * Learn from REJECTED opportunities (offline, over recorded decisions only). Groups rejections by
+ * the gate that stopped them and surfaces the pattern — which gate rejects most, and on which
+ * symbols. It is descriptive: it never proposes trading differently, only reports what was rejected
+ * and why, so the owner can decide. Nothing here touches a strategy, an order or live data.
+ */
+export function learnFromRejections(records: DecisionRecord[]): RejectionLesson[] {
+  const rejections = (Array.isArray(records) ? records : []).filter(r => r.action === 'rejected')
+  const byGate = new Map<string, { count: number; symbols: Set<string> }>()
+  for (const r of rejections) {
+    const gate = r.rejectedBy ?? 'unnamed'
+    const g = byGate.get(gate) ?? { count: 0, symbols: new Set<string>() }
+    g.count++; if (r.symbol) g.symbols.add(r.symbol)
+    byGate.set(gate, g)
+  }
+  const total = rejections.length
+  return [...byGate.entries()]
+    .map(([gate, g]) => {
+      const symbols = [...g.symbols].sort()
+      const share = total ? g.count / total : 0
+      return {
+        gate, count: g.count, symbols, share,
+        lesson: `"${gate}" accounted for ${g.count} of ${total} rejection(s) (${(share * 100).toFixed(0)}%)${symbols.length ? `, on ${symbols.join(', ')}` : ''}. This is a record of what was turned down, not advice to trade it.`,
+      }
+    })
+    .sort((a, b) => b.count - a.count)
 }
