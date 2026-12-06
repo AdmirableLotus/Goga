@@ -80,6 +80,20 @@ Further hardening on top of the second round, each covered by a test.
    `GOGA_SELFDEV_ACCEPTED=1` or an owner-written marker file). `install` re-checks acceptance and
    refuses without it. This is the default production stance.
 
+## Fourth-round corrections (this commit)
+
+1. **A runtime exception can never qualify as a reproduction.** `buildRegressionReport` now requires
+   the red failure to be a genuine assertion (`AssertionError`/`expected … to …`) and refuses it when
+   the output carries a thrown runtime exception (`TypeError`, `RangeError`, "is not a function", …).
+   `assertionFailureProven`/`runtimeExceptionInRed`/`assertionEvidence` are recorded.
+2. **Complete, consistent structured evidence required.** The report also requires complete case
+   identities (`identitiesComplete`: every executed test carries a name in the structured report),
+   matching identities and counts, and an unchanged test-file hash — all folded into `verified`,
+   which gates the loop.
+3. **Tests:** T-104c covers a TypeError red (rejected), a missing case identity (rejected), a
+   legitimate assertion (accepted), an altered test-file hash (rejected), and the passed/skipped/count
+   cases.
+
 ## The engines (no third engine was created)
 
 Two self-development engines already existed and were EXTENDED, not duplicated:

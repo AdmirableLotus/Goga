@@ -589,7 +589,16 @@ export class EvolutionLoop {
     const report = buildRegressionReport(test.file, red, green, redTestHash, greenTestHash)
     run.regressionReport = report
     run.redProven = report.assertionFailureProven && report.testHashUnchanged
-    if (!report.verified) { this.setStage('failed'); throw new Error(`the regression report is not verified: ${report.reason}${report.testHashUnchanged ? '' : '; the test file changed between runs'}${report.noSkips ? '' : '; a run skipped tests'}${report.identitiesMatch ? '' : '; the case identities differed'}${report.countsMatch ? '' : '; the case counts differed'}`) }
+    if (!report.verified) {
+      this.setStage('failed')
+      throw new Error(`the regression report is not verified: ${report.reason}`
+        + `${report.assertionFailureProven ? '' : (report.runtimeExceptionInRed ? '; the red run failed with a thrown runtime exception, not a genuine assertion' : '; no genuine assertion failure was evidenced in the red run')}`
+        + `${report.testHashUnchanged ? '' : '; the test file changed between runs'}`
+        + `${report.noSkips ? '' : '; a run skipped tests'}`
+        + `${report.identitiesComplete ? '' : '; a test case had no identity'}`
+        + `${report.identitiesMatch ? '' : '; the case identities differed'}`
+        + `${report.countsMatch ? '' : '; the case counts differed'}`)
+    }
     this.log(`red→green proven (negative test failed before the fix, passed after; identities and counts match; test hash unchanged): ${report.reason}`)
 
     // 7. Both typechecks, the full suite and a real build.

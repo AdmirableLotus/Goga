@@ -65,9 +65,16 @@ export interface RegressionReport {
   after: { exitCode: number; failed: number; passed: number; skipped: number }
   /** Case identities (full names) seen; identical across before and after when the reporter gave them. */
   caseIdentities: string[]
+  /** True only when the red failure is a genuine assertion failure (not a thrown runtime exception). */
   assertionFailureProven: boolean
+  /** The assertion-failure message captured as evidence (empty when not proven). */
+  assertionEvidence: string
+  /** True when the red run failed with a thrown runtime exception (a crash) — disqualifies it. */
+  runtimeExceptionInRed: boolean
   noSkips: boolean
   identitiesMatch: boolean
+  /** True when every executed test carried an identity (no missing case names in a structured report). */
+  identitiesComplete: boolean
   countsMatch: boolean
   verified: boolean
   reason: string

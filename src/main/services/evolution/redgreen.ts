@@ -30,6 +30,22 @@ export interface TestVerdict {
 
 const strip = (s: string) => String(s ?? '').replace(/\x1b\[[0-9;]*m/g, '')
 
+/**
+ * A thrown runtime exception (a crash), NOT a genuine assertion failure. A test that blows up with
+ * a TypeError reproduces nothing — the code never got to assert the behaviour. These must never
+ * qualify as a successful bug reproduction.
+ */
+const RUNTIME_EXCEPTION = /\b(TypeError|RangeError|ReferenceError|SyntaxError|URIError|EvalError|InternalError|AggregateError)\b|Cannot read propert(?:y|ies)|is not a function|is not defined|is not iterable|Maximum call stack|Cannot convert|undefined is not/i
+
+/** Evidence of a genuine assertion failure (expect(...) rejected a value), not a crash. */
+const ASSERTION_EVIDENCE = /AssertionError|expected[\s\S]{0,160}?(to be|to equal|to match|to contain|to throw|to have|to deep|but got|but received|instead)/i
+
+/** The first assertion-failure message in captured output, for the record. */
+function assertionMessage(text: string): string {
+  const m = strip(text).match(/(AssertionError:[^\n"]{0,200}|expected[\s\S]{0,160}?(?:to be|to equal|to match|to contain|to throw|to have)[^\n"]{0,80})/i)
+  return m ? m[0].replace(/\s+/g, ' ').trim() : ''
+}
+
 /** Output that proves the run never got as far as executing assertions. */
 const DISQUALIFY = [
   { re: /No test files? found|include: .*\n?No test files/i, why: 'no test files ran' },
@@ -116,14 +132,33 @@ export function buildRegressionReport(
   testFile: string; testHash: string; testHashUnchanged: boolean
   before: { exitCode: number; failed: number; passed: number; skipped: number }
   after: { exitCode: number; failed: number; passed: number; skipped: number }
-  caseIdentities: string[]; assertionFailureProven: boolean; noSkips: boolean
-  identitiesMatch: boolean; countsMatch: boolean; verified: boolean; reason: string
+  caseIdentities: string[]; assertionFailureProven: boolean; assertionEvidence: string
+  runtimeExceptionInRed: boolean; noSkips: boolean
+  identitiesMatch: boolean; identitiesComplete: boolean; countsMatch: boolean; verified: boolean; reason: string
 } {
   const r = classifyTestRun(red.code, red.out)
   const g = classifyTestRun(green.code, green.out)
+  const redText = strip(red.out)
   const testHashUnchanged = redTestHash === greenTestHash
-  const assertionFailureProven = r.usable && red.code !== 0 && r.failed >= 1
   const noSkips = r.skipped === 0 && g.skipped === 0
+
+  // A reproduction must be a GENUINE ASSERTION FAILURE, not a thrown runtime exception. A red run
+  // whose failure is a TypeError (or any crash) proves nothing — the test never reached its
+  // assertion — so it can never qualify, however non-zero its exit code.
+  const runtimeExceptionInRed = RUNTIME_EXCEPTION.test(redText)
+  const assertionInRed = ASSERTION_EVIDENCE.test(redText)
+  const assertionFailureProven = r.usable && red.code !== 0 && r.failed >= 1 && assertionInRed && !runtimeExceptionInRed
+  const assertionEvidence = assertionFailureProven ? assertionMessage(redText) : ''
+
+  // Complete case identities: when a structured (JSON) report is present, every executed test must
+  // carry an identity — the number of named cases must equal the reported total (a case with no
+  // name is dropped by the extractor, so a shortfall means an identity was missing).
+  const redJson = extractJsonReport(redText)
+  const greenJson = extractJsonReport(strip(green.out))
+  const complete = (j: ReturnType<typeof extractJsonReport>) =>
+    !j || j.cases.length === j.numFailedTests + j.numPassedTests + j.numPendingTests + j.numTodoTests
+  const identitiesComplete = complete(redJson) && complete(greenJson)
+
   const haveCases = r.cases.length > 0 && g.cases.length > 0
   const identitiesMatch = haveCases ? sameIdentities(r.cases, g.cases) : true
   const countsMatch = haveCases ? (r.cases.length === g.cases.length) : (r.failed + r.passedCount === g.failed + g.passedCount)
@@ -136,10 +171,13 @@ export function buildRegressionReport(
     after: { exitCode: green.code, failed: g.failed, passed: g.passedCount, skipped: g.skipped },
     caseIdentities: haveCases ? r.cases.map(c => c.name).sort() : [],
     assertionFailureProven,
+    assertionEvidence,
+    runtimeExceptionInRed,
     noSkips,
     identitiesMatch,
+    identitiesComplete,
     countsMatch,
-    verified: verdict.ok && testHashUnchanged && assertionFailureProven && noSkips && identitiesMatch && countsMatch,
+    verified: verdict.ok && testHashUnchanged && assertionFailureProven && noSkips && identitiesMatch && identitiesComplete && countsMatch,
     reason: verdict.reason,
   }
 }

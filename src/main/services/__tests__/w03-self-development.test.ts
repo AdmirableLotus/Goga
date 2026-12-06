@@ -30,7 +30,7 @@ vi.mock('../logs', () => ({ LogService: { getInstance: () => ({ info: () => {}, 
 
 import { EvolutionLoop, runCommand as rawRun, parseTestFile, sha256, planProblems, filesInPatch, selfReview } from '../evolution/loop'
 import { changeRefusals, changedPathRefusals, sandboxEnv, credentialVar, canonical, matchKey, installRefusal, resolveContainment } from '../evolution/guard'
-import { classifyTestRun, redGreenVerdict } from '../evolution/redgreen'
+import { classifyTestRun, redGreenVerdict, buildRegressionReport } from '../evolution/redgreen'
 import { safetyProblems } from '../selfImprove'
 
 const git = (args: string, cwd: string) =>
@@ -252,6 +252,49 @@ describe('T-104 — red→green evidence (CP013)', () => {
   it('parses the regression-test step and demands a real vitest file', () => {
     expect(parseTestFile(TEST).file).toMatch(/__tests__\/greet-reg\.test\.ts$/)
     expect(() => parseTestFile('{"file":"x.test.ts","content":"no runner here"}')).toThrow(/vitest/)
+  })
+})
+
+describe('T-104c — regression reports reject crashes and incomplete evidence (CP013)', () => {
+  const redWith = (msg: string, name = CASE) => JSON.stringify({ numFailedTests: 1, numPassedTests: 0, numPendingTests: 0, numTodoTests: 0, numTotalTests: 1, testResults: [{ assertionResults: [{ fullName: name, status: 'failed', failureMessages: [msg] }] }] })
+  const green = { code: 0, out: GREEN_JSON }
+
+  it('accepts a LEGITIMATE assertion failure (same test, identities complete, hash unchanged)', () => {
+    const red = { code: 1, out: redWith("AssertionError: expected 'hi a' to be 'hello a'") }
+    const report = buildRegressionReport('t.test.ts', red, green, 'h', 'h')
+    expect(report.verified).toBe(true)
+    expect(report.assertionFailureProven).toBe(true)
+    expect(report.runtimeExceptionInRed).toBe(false)
+    expect(report.assertionEvidence).toMatch(/expected/)
+    expect(report.identitiesComplete).toBe(true)
+  })
+
+  it('REJECTS a TypeError (a runtime exception is not a bug reproduction)', () => {
+    const red = { code: 1, out: redWith('TypeError: greet is not a function') }
+    const report = buildRegressionReport('t.test.ts', red, green, 'h', 'h')
+    expect(report.runtimeExceptionInRed).toBe(true)
+    expect(report.assertionFailureProven).toBe(false)
+    expect(report.verified).toBe(false)
+  })
+
+  it('REJECTS a report with a missing case identity', () => {
+    const red = { code: 1, out: redWith("AssertionError: expected 'hi' to be 'hello'", '') }   // empty fullName
+    const report = buildRegressionReport('t.test.ts', red, green, 'h', 'h')
+    expect(report.identitiesComplete).toBe(false)
+    expect(report.verified).toBe(false)
+  })
+
+  it('REJECTS an altered test-file hash between the red and green runs', () => {
+    const red = { code: 1, out: redWith("AssertionError: expected 'hi a' to be 'hello a'") }
+    const report = buildRegressionReport('t.test.ts', red, green, 'hashA', 'hashB')
+    expect(report.testHashUnchanged).toBe(false)
+    expect(report.verified).toBe(false)
+  })
+
+  it('REJECTS a red run that merely passed or that skipped, and requires consistent counts', () => {
+    expect(buildRegressionReport('t.test.ts', { code: 0, out: GREEN_JSON }, green, 'h', 'h').verified).toBe(false)   // red passed
+    const skip = JSON.stringify({ numFailedTests: 0, numPassedTests: 0, numPendingTests: 1, numTodoTests: 0, numTotalTests: 1, testResults: [{ assertionResults: [{ fullName: CASE, status: 'pending' }] }] })
+    expect(buildRegressionReport('t.test.ts', { code: 1, out: skip }, green, 'h', 'h').noSkips).toBe(false)
   })
 })
 
