@@ -67,7 +67,7 @@ function seedProject(): string {
   return root
 }
 
-interface Opts { buildFails?: boolean; mainBuildFails?: boolean; regressionAlwaysPasses?: boolean; noContainment?: boolean }
+interface Opts { buildFails?: boolean; mainBuildFails?: boolean; regressionAlwaysPasses?: boolean; noContainment?: boolean; notAccepted?: boolean }
 
 function makeLoop(root: string, opts: Opts = {}) {
   let reg = 0
@@ -96,6 +96,7 @@ function makeLoop(root: string, opts: Opts = {}) {
     ask: async () => answers[Math.min(ai++, answers.length - 1)],
     askText: async () => REVIEW,
     status: () => {}, publish: () => {}, hostRun: router, containment,
+    isAccepted: () => !opts.notAccepted,   // the owner's independent acceptance of the self-dev demonstration
   })
   return { loop, workRoot }
 }
@@ -325,6 +326,19 @@ describe('T-105 — the loop proves red first and does not fake the build (CP013
       if (prev === undefined) delete process.env.GOGA_SELFDEV_SANDBOX_CMD; else process.env.GOGA_SELFDEV_SANDBOX_CMD = prev
     }
   }, 60_000)
+
+  it('stays PROPOSAL-ONLY even when fully proved, until the self-dev demonstration is independently accepted', async () => {
+    const { loop } = makeLoop(seedProject(), { notAccepted: true })
+    const run = await loop.run(GOAL)
+    // Executed and proved under containment…
+    expect(run.verified).toBe(true)
+    expect(run.redProven).toBe(true)
+    expect(run.regressionReport?.verified).toBe(true)
+    // …but held proposal-only and NOT installable until acceptance is recorded.
+    expect(run.stage).toBe('proposal-only')
+    expect(loop.approvalToken()).toBeNull()
+    expect(run.installNote).toMatch(/independently accepted|proposal-only/i)
+  }, 90_000)
 })
 
 describe('T-091 — the full self-development workflow on a seeded defect (CP014)', () => {
@@ -340,6 +354,15 @@ describe('T-091 — the full self-development workflow on a seeded defect (CP014
     expect(run.buildPassed).toBe(true)
     expect(run.testsPassed).toBe(true)
     expect(run.selfReview?.blocked).toBe(false)
+    // The structured regression report proves a negative test before and after (same test, no skips).
+    expect(run.regressionReport?.verified).toBe(true)
+    expect(run.regressionReport?.testHashUnchanged).toBe(true)
+    expect(run.regressionReport?.before.exitCode).not.toBe(0)
+    expect(run.regressionReport?.before.failed).toBeGreaterThanOrEqual(1)
+    expect(run.regressionReport?.after.failed).toBe(0)
+    expect(run.regressionReport?.noSkips).toBe(true)
+    expect(run.regressionReport?.identitiesMatch).toBe(true)
+    expect(run.regressionReport?.countsMatch).toBe(true)
     expect(run.evidence?.regressionTest).toMatch(/greet-reg\.test\.ts$/)
     expect(run.evidence?.citations.length).toBeGreaterThan(0)
     expect(run.evidence?.baselineCommit).toBeTruthy()
@@ -385,6 +408,9 @@ describe('T-106 — approval integrity and verified rollback (CP014)', () => {
     expect(installRefusal({ ...base, onDiskHash: 'tampered' }, { runId: 'r1', patchHash: 'h1', baselineCommit: 'b1' })).toMatch(/no longer matches/)
     expect(installRefusal({ ...base, currentHead: 'moved' }, { runId: 'r1', patchHash: 'h1', baselineCommit: 'b1' })).toMatch(/changed since/)
     expect(installRefusal({ ...base, consumed: true }, { runId: 'r1', patchHash: 'h1', baselineCommit: 'b1' })).toMatch(/already used/)
+    // Missing/unreadable baseline or HEAD invalidates the approval (fail closed).
+    expect(installRefusal({ ...base, baselineCommit: null }, { runId: 'r1', patchHash: 'h1', baselineCommit: null })).toMatch(/baseline.*missing|unreadable/)
+    expect(installRefusal({ ...base, currentHead: null }, { runId: 'r1', patchHash: 'h1', baselineCommit: 'b1' })).toMatch(/HEAD cannot be read/)
     expect(installRefusal(base, { runId: 'r1', patchHash: 'h1', baselineCommit: 'b1' })).toBeNull()
   })
 

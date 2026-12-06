@@ -99,6 +99,51 @@ export function classifyTestRun(code: number, out: string): TestVerdict {
   return { usable: true, passed: code === 0 && failed === 0 && skipped === 0 && passedCount > 0, failed, passedCount, skipped, cases: [], reason: '' }
 }
 
+/**
+ * Build the structured regression report from the two runs and the test-file hashes. It records
+ * the before (negative test on the unfixed code) and after (same test on the fixed code) runs and
+ * proves: a genuine assertion failure with a non-zero exit before, no skips either side, identical
+ * case identities and counts, an unchanged test-file hash, and a clean pass after. `verified` is
+ * true only when all hold. Returned shape matches shared RegressionReport.
+ */
+export function buildRegressionReport(
+  testFile: string,
+  red: { code: number; out: string },
+  green: { code: number; out: string },
+  redTestHash: string,
+  greenTestHash: string,
+): {
+  testFile: string; testHash: string; testHashUnchanged: boolean
+  before: { exitCode: number; failed: number; passed: number; skipped: number }
+  after: { exitCode: number; failed: number; passed: number; skipped: number }
+  caseIdentities: string[]; assertionFailureProven: boolean; noSkips: boolean
+  identitiesMatch: boolean; countsMatch: boolean; verified: boolean; reason: string
+} {
+  const r = classifyTestRun(red.code, red.out)
+  const g = classifyTestRun(green.code, green.out)
+  const testHashUnchanged = redTestHash === greenTestHash
+  const assertionFailureProven = r.usable && red.code !== 0 && r.failed >= 1
+  const noSkips = r.skipped === 0 && g.skipped === 0
+  const haveCases = r.cases.length > 0 && g.cases.length > 0
+  const identitiesMatch = haveCases ? sameIdentities(r.cases, g.cases) : true
+  const countsMatch = haveCases ? (r.cases.length === g.cases.length) : (r.failed + r.passedCount === g.failed + g.passedCount)
+  const verdict = redGreenVerdict(red, green, { redTestHash, greenTestHash })
+  return {
+    testFile,
+    testHash: redTestHash,
+    testHashUnchanged,
+    before: { exitCode: red.code, failed: r.failed, passed: r.passedCount, skipped: r.skipped },
+    after: { exitCode: green.code, failed: g.failed, passed: g.passedCount, skipped: g.skipped },
+    caseIdentities: haveCases ? r.cases.map(c => c.name).sort() : [],
+    assertionFailureProven,
+    noSkips,
+    identitiesMatch,
+    countsMatch,
+    verified: verdict.ok && testHashUnchanged && assertionFailureProven && noSkips && identitiesMatch && countsMatch,
+    reason: verdict.reason,
+  }
+}
+
 const sortedNames = (cases: TestCase[]) => cases.map(c => c.name).sort()
 const sameIdentities = (a: TestCase[], b: TestCase[]) => {
   const x = sortedNames(a), y = sortedNames(b)

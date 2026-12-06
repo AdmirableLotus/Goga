@@ -57,6 +57,29 @@ six corrections were made in response; each is covered by a test.
    must end up absent), handles a partial-apply fallback, and runs **without the install's signal**
    so cancelling the install cannot leave the change half-applied.
 
+## Third-round corrections (this commit)
+
+Further hardening on top of the second round, each covered by a test.
+
+1. **Containment covers installation verification too.** `install` now re-resolves containment and
+   **refuses if none is enforced**; the real-tree `npm run build` and `npx vitest run` run INSIDE
+   containment (`execCode`), not on the host. The `git apply`/rollback remain host patch operations
+   (they move no code).
+2. **Missing/unreadable Git HEAD or baseline invalidates the approval.** `installRefusal` fails
+   closed when `baselineCommit` is missing or `currentHead` is unreadable, instead of skipping the
+   match — a change whose baseline cannot be confirmed can never install.
+3. **A structured regression report is required.** `buildRegressionReport` records the SAME test (by
+   hash) run as a negative test BEFORE the correction (genuine assertion failure, non-zero exit, no
+   skips) and AFTER it (clean pass), with identical case identities and counts. `verified` must be
+   true, and it is recorded on the run (`run.regressionReport`) and required before install.
+4. **Negative test before and after.** The red run is the negative test on the unfixed code; the
+   green run is the same test after the correction — both executed, both captured in the report.
+5. **Held proposal-only until independently accepted.** Even a fully proved change stays
+   proposal-only and non-installable until a genuine local-model demonstration in a disposable,
+   credential-free sandbox is independently accepted (`selfDevelopmentAccepted`: env
+   `GOGA_SELFDEV_ACCEPTED=1` or an owner-written marker file). `install` re-checks acceptance and
+   refuses without it. This is the default production stance.
+
 ## The engines (no third engine was created)
 
 Two self-development engines already existed and were EXTENDED, not duplicated:

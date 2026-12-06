@@ -263,9 +263,12 @@ export function installRefusal(pending: PendingBinding | null, approval: Approva
   if (!approval) return "installing a self-change needs the owner's one-time approval token; it cannot be installed without explicit approval"
   if (approval.runId !== pending.runId) return 'that approval was for a different change'
   if (approval.patchHash !== pending.patchHash) return 'that approval was for an earlier version of the change; it has changed since'
-  if ((approval.baselineCommit ?? null) !== (pending.baselineCommit ?? null)) return 'that approval was given against a different baseline; the code moved since'
+  // Missing or unreadable baseline/HEAD INVALIDATES the approval — fail closed, never skip the check.
+  if (!pending.baselineCommit) return 'the baseline this change was proved against is missing or unreadable; the approval cannot be trusted — re-run so it can be proved against a known baseline'
+  if (!pending.currentHead) return 'the current Git HEAD cannot be read, so it cannot be confirmed to match the proved baseline; refusing to install'
+  if ((approval.baselineCommit ?? null) !== pending.baselineCommit) return 'that approval was given against a different baseline; the code moved since'
   if (pending.onDiskHash !== pending.patchHash) return 'the proved change on disk no longer matches what was approved; refusing to install it'
-  if (pending.currentHead && pending.baselineCommit && pending.currentHead !== pending.baselineCommit) return 'the code has changed since this was proved; re-run so it can be proved again against the current code'
+  if (pending.currentHead !== pending.baselineCommit) return 'the code has changed since this was proved; re-run so it can be proved again against the current code'
   return null
 }
 

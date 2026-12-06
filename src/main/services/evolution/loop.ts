@@ -3,10 +3,10 @@ import path from 'path'
 import crypto from 'crypto'
 import { execFileSync, spawn } from 'child_process'
 import { app } from 'electron'
-import type { ApprovalToken, EvolutionEvent, EvolutionRun, RunStage, SelfReview, SelfReviewFinding, Weakness } from '../../../shared/evolution'
+import type { ApprovalToken, EvolutionEvent, EvolutionRun, RegressionReport, RunStage, SelfReview, SelfReviewFinding, Weakness } from '../../../shared/evolution'
 import type { Containment, PendingBinding, Runner } from './guard'
 import { changeRefusals, changedPathRefusals, contentProblems, guardHits, inside, installRefusal, matchKey, normalise, resolveContainment, sandboxEnv } from './guard'
-import { classifyTestRun, redGreenVerdict } from './redgreen'
+import { buildRegressionReport, classifyTestRun, redGreenVerdict } from './redgreen'
 import { remember } from './learning'
 import { LogService } from '../logs'
 
@@ -50,6 +50,25 @@ export interface LoopDeps {
    * proposal-only.
    */
   containment?: Containment | null
+  /**
+   * Whether a genuine local-model self-development demonstration — run in a disposable,
+   * credential-free sandbox — has been independently ACCEPTED. Until it returns true, the loop
+   * stays proposal-only even for a fully verified change: it never produces an installable change.
+   * Defaults to `selfDevelopmentAccepted(workRoot)` (env GOGA_SELFDEV_ACCEPTED=1 or an owner-written
+   * marker file); injectable for tests.
+   */
+  isAccepted?: () => boolean
+}
+
+/**
+ * Has the owner independently accepted a genuine local-model self-development demonstration (run
+ * in a disposable, credential-free sandbox)? True only on an explicit, durable owner signal:
+ * GOGA_SELFDEV_ACCEPTED=1, or a marker file `<workRoot>/self-development-accepted` the owner wrote.
+ * Absent either, false — the capability stays proposal-only, by default, fail-closed.
+ */
+export function selfDevelopmentAccepted(workRoot: string): boolean {
+  if ((process.env.GOGA_SELFDEV_ACCEPTED ?? '').trim() === '1') return true
+  try { return fs.existsSync(path.join(workRoot, 'self-development-accepted')) } catch { return false }
 }
 
 export interface Plan { summary: string; edits: { file: string; find: string; replace: string }[] }
@@ -312,6 +331,11 @@ export class EvolutionLoop {
     try { return this.git('rev-parse HEAD', this.deps.projectRoot) } catch { return null }
   }
 
+  /** Whether a genuine local-model self-development demonstration has been independently accepted. */
+  private accepted(): boolean {
+    return (this.deps.isAccepted ?? (() => selfDevelopmentAccepted(this.deps.workRoot)))()
+  }
+
   /** sha256 of the content on disk of each given repo-relative file (absent files map to ''). */
   private fileHashes(files: string[]): Record<string, string> {
     const out: Record<string, string> = {}
@@ -384,7 +408,7 @@ export class EvolutionLoop {
       stage: 'review', weaknesses: [], summary: '', files: [], diff: '', snapshotRef: null, guardHits: [],
       buildPassed: null, testsPassed: null, redProven: null, patchHash: null, baselineCommit,
       approvalConsumed: false, restoreVerified: null, verified: null, containment: this.contained?.name ?? null,
-      selfReview: null, evidence: { baselineCommit, citations: [], regressionTest: null, note: '' },
+      selfReview: null, regressionReport: null, evidence: { baselineCommit, citations: [], regressionTest: null, note: '' },
       installNote: null, error: null, events: [],
     }
     this.current = run
@@ -472,25 +496,38 @@ export class EvolutionLoop {
         throw new Error(`self-review blocked the change: ${review2.findings.filter(f => f.severity === 'block').map(f => f.text).join('; ')}`)
       }
 
-      // Produce / keep the pending patch. Only a VERIFIED change becomes installable.
+      // Produce / keep the pending patch. A change becomes INSTALLABLE only when ALL hold:
+      //   - it was executed and proved under containment (verified), with a verified regression report;
+      //   - its baseline commit is known (a missing baseline can never be confirmed at install);
+      //   - AND a genuine local-model demonstration has been independently ACCEPTED. Until then the
+      //     capability stays proposal-only even for a fully proved change — the strongest fail-closed
+      //     stance the owner asked for.
       fs.mkdirSync(this.workDir, { recursive: true })
-      if (run.verified === true) {
+      const fullyProved = run.verified === true && run.regressionReport?.verified === true && !!run.baselineCommit
+      const accepted = this.accepted()
+      if (fullyProved && accepted) {
         fs.writeFileSync(path.join(this.workDir, 'pending.patch'), run.diff)
         this.pendingPatch = path.join(this.workDir, 'pending.patch')
         this.pendingSnapshot = this.snapshotRealTree()
         run.snapshotRef = this.pendingSnapshot
-        run.evidence!.note = `Proved against ${run.baselineCommit?.slice(0, 10) ?? 'HEAD'} under ${run.containment}: regression ${test.file} failed then passed; typechecks, suite and build green.`
+        run.evidence!.note = `Proved against ${run.baselineCommit?.slice(0, 10) ?? 'HEAD'} under ${run.containment}: regression ${test.file} failed then passed; typechecks, suite and build green; self-development demonstration accepted.`
         this.setStage('awaiting')
         this.log('the change reproduces the defect, is fixed, passes both typechecks, the full suite and the build, and is waiting for your approval. Nothing in the running code has changed.')
         remember('worked', `A change for "${clean}" was proved red→green under containment and passed typechecks, suite and build: ${plan.summary}`, run.id)
       } else {
         this.pendingPatch = null
         this.pendingSnapshot = null
-        run.installNote = 'Proposal only: no OS-enforced sandbox is configured, so the change was NOT executed, proved or made installable. Configure containment (GOGA_SELFDEV_SANDBOX_CMD or an enforced Containment) and re-run to verify, then approve.'
-        run.evidence!.note = `Diff produced against ${run.baselineCommit?.slice(0, 10) ?? 'HEAD'} but NOT executed — no containment.`
+        if (run.verified === true && fullyProved && !accepted) {
+          run.installNote = 'Proposal only: the change was executed and proved under containment, but self-development is held proposal-only until a genuine local-model demonstration in a disposable, credential-free sandbox is independently accepted. It is NOT installable yet.'
+          run.evidence!.note = `Proved against ${run.baselineCommit?.slice(0, 10) ?? 'HEAD'} under ${run.containment}, but held proposal-only pending independent acceptance.`
+          this.log('the change was proved under containment, but the self-development capability is held proposal-only until an independent acceptance is recorded. It is not installable.')
+        } else {
+          run.installNote = 'Proposal only: no OS-enforced sandbox is configured, so the change was NOT executed, proved or made installable. Configure containment (GOGA_SELFDEV_SANDBOX_CMD or an enforced Containment) and re-run to verify.'
+          run.evidence!.note = `Diff produced against ${run.baselineCommit?.slice(0, 10) ?? 'HEAD'} but NOT executed — no containment.`
+          this.log('a reviewable diff was produced, but execution was withheld (no OS-enforced containment). The change cannot be installed until it is verified under a sandbox.')
+        }
         this.setStage('proposal-only')
-        this.log('a reviewable diff was produced, but execution was withheld (no OS-enforced containment). The change cannot be installed until it is verified under a sandbox.')
-        remember('failed', `A change for "${clean}" could not be verified: no OS-enforced containment, so the loop stayed proposal-only.`, run.id)
+        remember('failed', `A change for "${clean}" stayed proposal-only (verified=${run.verified}, accepted=${accepted}).`, run.id)
       }
       return run
     } catch (err) {
@@ -546,10 +583,14 @@ export class EvolutionLoop {
     applyEdits(this.copyDir, plan.edits)
     const greenTestHash = sha256(fs.readFileSync(inside(this.copyDir, test.file), 'utf8'))
     const green = await this.execCode(`npx vitest run ${test.file} --reporter=json`, this.copyDir, 300_000, signal)
-    const verdict = redGreenVerdict(red, green, { redTestHash, greenTestHash })
-    run.redProven = verdict.ok
-    if (!verdict.ok) { this.setStage('failed'); throw new Error(`red→green failed: ${verdict.reason}`) }
-    this.log(`red→green proven: ${verdict.reason}`)
+    // The structured regression report: the SAME test (by hash) run as a negative test BEFORE the
+    // correction (a genuine assertion failure, non-zero exit, no skips) and AFTER it (a clean pass),
+    // with identical case identities and counts. `verified` must be true to go on.
+    const report = buildRegressionReport(test.file, red, green, redTestHash, greenTestHash)
+    run.regressionReport = report
+    run.redProven = report.assertionFailureProven && report.testHashUnchanged
+    if (!report.verified) { this.setStage('failed'); throw new Error(`the regression report is not verified: ${report.reason}${report.testHashUnchanged ? '' : '; the test file changed between runs'}${report.noSkips ? '' : '; a run skipped tests'}${report.identitiesMatch ? '' : '; the case identities differed'}${report.countsMatch ? '' : '; the case counts differed'}`) }
+    this.log(`red→green proven (negative test failed before the fix, passed after; identities and counts match; test hash unchanged): ${report.reason}`)
 
     // 7. Both typechecks, the full suite and a real build.
     this.deps.status('Typechecking the change on the private copy…')
@@ -603,8 +644,14 @@ export class EvolutionLoop {
     if (refusal) throw new Error(refusal)
     if (!run || !this.pendingPatch) throw new Error('there is no proved change waiting for approval')
     if (this.running) throw new Error('a run is already in progress')
-    if (run.verified !== true) throw new Error('this change was not verified under containment, so it cannot be installed; re-run with a sandbox configured')
+    if (run.verified !== true || run.regressionReport?.verified !== true) throw new Error('this change was not fully verified (containment + a verified regression report), so it cannot be installed; re-run with a sandbox configured')
+    if (!this.accepted()) throw new Error('self-development is held proposal-only until a genuine local-model demonstration in a disposable, credential-free sandbox is independently accepted; installation is refused')
     if (signal?.aborted) throw new Error('installation was cancelled before it began')
+
+    // Installation verification runs model code against the real tree, so it too requires enforced
+    // OS containment — fail closed if none is available right now.
+    this.contained = resolveContainment(this.deps.containment, (cmd, cwd, ms, sig) => this.execHost(cmd, cwd, ms, sig))
+    if (!this.contained) throw new Error('installation verification needs OS-enforced containment to run the build and tests, and none is configured; refusing to install')
 
     // Consume up front: a failed or rolled-back install cannot be retried with the same approval.
     run.approvalConsumed = true
@@ -625,11 +672,14 @@ export class EvolutionLoop {
       if (check.code !== 0) throw new Error(`the change no longer fits the code: ${check.out.slice(0, 300)}`)
       const applied = await this.execHost(`git -c core.autocrlf=false apply --whitespace=nowarn "${patch}"`, root, 60_000, signal)
       if (applied.code !== 0) throw new Error(`could not apply the change: ${applied.out.slice(0, 300)}`)
-      const build = await this.execHost('npm run build', root, 900_000, signal)
+      // The build and tests execute model-generated code, so they run INSIDE containment (git apply
+      // above moves no code — it is a host patch operation). Installation verification is contained.
+      this.deps.status('Building the approved change inside containment…')
+      const build = await this.execCode('npm run build', root, 900_000, signal)
       run.buildPassed = build.code === 0
       if (build.code !== 0) throw new Error(`the change applied but the app did not build: ${shortFailure(build.out, 700)}`)
-      this.deps.status('Running the tests against the real tree…')
-      const tests = await this.execHost('npx vitest run', root, 900_000, signal)
+      this.deps.status('Running the tests against the real tree, inside containment…')
+      const tests = await this.execCode('npx vitest run', root, 900_000, signal)
       run.testsPassed = tests.code === 0
       if (tests.code !== 0) throw new Error(`the change built but broke tests: ${shortFailure(tests.out, 700)}`)
       this.setStage('done')

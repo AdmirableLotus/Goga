@@ -48,6 +48,31 @@ export interface SourceEvidence {
   note: string
 }
 
+/**
+ * A structured regression report proving the red→green was genuine: the same test (by hash), run
+ * before the fix (a real assertion failure, non-zero exit, no skips) and again after (a clean
+ * pass), with identical case identities and counts. `verified` is true only when every condition
+ * held. This is recorded on the run and is required before a change can be installed.
+ */
+export interface RegressionReport {
+  testFile: string
+  /** sha256 of the regression-test file; identical in the before and after runs. */
+  testHash: string
+  testHashUnchanged: boolean
+  /** The "negative test" before the correction. */
+  before: { exitCode: number; failed: number; passed: number; skipped: number }
+  /** The same test after the correction. */
+  after: { exitCode: number; failed: number; passed: number; skipped: number }
+  /** Case identities (full names) seen; identical across before and after when the reporter gave them. */
+  caseIdentities: string[]
+  assertionFailureProven: boolean
+  noSkips: boolean
+  identitiesMatch: boolean
+  countsMatch: boolean
+  verified: boolean
+  reason: string
+}
+
 /** One finding of the post-diff self-review. A `block` finding stops the run before approval. */
 export interface SelfReviewFinding {
   area: 'security' | 'correctness' | 'reliability' | 'regression' | 'citations'
@@ -113,6 +138,8 @@ export interface EvolutionRun {
   containment: string | null
   /** The post-diff self-review (security, correctness, reliability, regressions, citations). */
   selfReview: SelfReview | null
+  /** The structured regression report proving the red→green; required before install. */
+  regressionReport: RegressionReport | null
   /** The source evidence behind the finding and the reproduction. */
   evidence: SourceEvidence | null
   installNote: string | null
