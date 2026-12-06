@@ -1,7 +1,7 @@
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 /**
  * The order gate, tested where it actually lives.
@@ -157,11 +157,20 @@ describe('the broker, end to end against a fake Alpaca', () => {
   let svc: InstanceType<typeof BrokerService>
   let sent: { path: string; body: Record<string, unknown> }[]
 
+  // A CONTROLLED TEST CLOCK. The fake Alpaca bar is stamped `DAY` (2026-11-30); the real
+  // market-data freshness window (MARKET_DATA_MAX_AGE_MS) is a W-01 production safeguard and is
+  // left exactly as it is. Pinning the clock to a fixed instant on the SAME day as the fixture
+  // makes the bar deterministically fresh, so this test no longer depends on the real calendar
+  // date. Only the system clock is faked (not timers), and it is restored after each test.
+  const FIXED_NOW = Date.parse(`${DAY}T15:00:00Z`)
   beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(FIXED_NOW)
     const fake = fakeAlpaca()
     sent = fake.sent
     svc = new BrokerService(fake.http)
   })
+  afterEach(() => { vi.useRealTimers() })
 
   async function prepare(over: Partial<Record<string, unknown>> = {}) {
     return svc.prepareOrder({
