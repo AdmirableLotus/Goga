@@ -136,6 +136,46 @@ small pure helpers both use: `src/main/services/evolution/guard.ts` and
 > are mocked, and the mock STANDS IN for the OS-enforced sandbox. A genuine end-to-end run with the
 > live model and a real sandbox is an owner-supervised step, deliberately left to the owner.
 
+## T-091 LIVE — genuine demonstration with the real local model (run 2026-12-06)
+
+`src/main/services/__tests__/selfdev-lab.live.test.ts` runs the ACTUAL `EvolutionLoop` against a
+disposable, credential-free, seeded defect (`greet()` returns `hi` instead of `hello`) using the
+REAL local coding model — Ollama `qwen2.5-coder:14b`, **no mocked model responses** — and real git.
+Gated on `GOGA_SELFDEV_LAB=1` and a reachable Ollama, so it is skipped in the normal suite/CI. Run:
+
+```
+GOGA_SELFDEV_LAB=1 node_modules/.bin/vitest run src/main/services/__tests__/selfdev-lab.live.test.ts
+```
+
+Actual result (4/4 passed, ~80s): the real model inspected the source, proposed the correct fix and
+wrote a regression test; the loop produced this exact diff:
+
+```
+--- a/src/main/services/greet.ts
++++ b/src/main/services/greet.ts
+@@ -1,3 +1,3 @@
+ export function greet(name: string): string {
+-  return `hi ${name}`
++  return `hello ${name}`
+ }
+```
+
+plus a new `greet.test.ts`. The model's self-review ran (a real security/correctness/reliability/
+regressions critique). **Crucially, this host has no OS-enforced containment (no Docker, no Windows
+Sandbox, no `GOGA_SELFDEV_SANDBOX_CMD`), so the loop REFUSED to execute the model's code and stopped
+at `proposal-only`: `verified=false`, `approvalToken()` null, and `install` fails closed.** The run
+also demonstrated: denied access outside the lab (the boundary refuses `broker/client.ts`,
+`risk/orders.ts`, and out-of-lab paths), cancellation (abort → run stopped, nothing installable),
+and verified rollback on disposable fixtures (a failed install reverts only its change, keeps an
+unrelated edit, `restoreVerified=true`).
+
+> Honest observation: on this run the model's regression-test file was truncated by the token limit —
+> incomplete code. That is exactly why execution, red→green verification, and independent acceptance
+> must gate trust: a real verified run (under containment) would have failed red→green on that test
+> and refused it. `GOGA_SELFDEV_ACCEPTED` was NOT set; self-installation stays disabled. A genuine
+> end-to-end VERIFIED run (real model + a real OS sandbox) remains the owner-supervised acceptance
+> step, not yet performed.
+
 ## Evidence (local run, exact commands and results — run 2026-12-05)
 
 - `npx tsc -p tsconfig.main.json --noEmit` → exit 0.
