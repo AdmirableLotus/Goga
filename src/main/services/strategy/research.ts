@@ -21,7 +21,34 @@ import { DEFAULT_BACKTEST, resolveParams, runBacktest } from './engine'
 export const RESEARCH_ENGINE_VERSION = '1'
 
 const sha256 = (s: string) => crypto.createHash('sha256').update(s).digest('hex')
-const round = (n: number) => (Number.isFinite(n) ? Number(n.toFixed(10)) : (n === Infinity ? 'inf' : n === -Infinity ? '-inf' : 'nan'))
+
+/**
+ * The EXACT, lossless encoding of a number: its IEEE-754 double bit pattern as 16 hex digits. No
+ * rounding — two values that differ by a single representable step (one ULP), and +0 vs −0, hash
+ * differently; NaN and ±Infinity are encoded deterministically rather than coerced to null. This is
+ * what lets a fingerprint catch a tiny change in a bar, a config value or a result.
+ */
+function exact(n: number): string {
+  const b = Buffer.alloc(8)
+  b.writeDoubleBE(typeof n === 'number' ? n : Number.NaN, 0)
+  return `f${b.toString('hex')}`
+}
+
+/**
+ * Deterministic, canonical serialization: object keys are sorted recursively, every number is
+ * encoded by its exact bit pattern, and arrays keep their order. The same value always yields the
+ * same string regardless of key insertion order, so a hash over it is stable and exact.
+ */
+function canonical(value: unknown): string {
+  if (typeof value === 'number') return exact(value)
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') return JSON.stringify(value)
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`
+  if (typeof value === 'object') {
+    const o = value as Record<string, unknown>
+    return `{${Object.keys(o).sort().map(k => `${JSON.stringify(k)}:${canonical(o[k])}`).join(',')}}`
+  }
+  return JSON.stringify(String(value))
+}
 
 export interface ResearchRecord {
   id: string
@@ -59,60 +86,57 @@ export interface ResearchRecord {
   }
 }
 
-/** A stable fingerprint of the exact bar series (time, O/H/L/C/V). */
+/** A stable, EXACT fingerprint of the bar series (time, O/H/L/C/V) — no rounding; one ULP changes it. */
 export function fingerprintBars(bars: Bar[]): string {
-  const body = (Array.isArray(bars) ? bars : []).map(b => `${b.t}|${round(b.o)}|${round(b.h)}|${round(b.l)}|${round(b.c)}|${round(b.v)}`).join('\n')
-  return sha256(`${(bars ?? []).length}\n${body}`)
+  const list = (Array.isArray(bars) ? bars : [])
+  return sha256(canonical({ n: list.length, bars: list.map(b => ({ t: b.t, o: b.o, h: b.h, l: b.l, c: b.c, v: b.v })) }))
 }
 
-/** A deterministic hash of the parts of a result that a reproduction must match exactly. */
+/** A deterministic, EXACT hash of the parts of a result a reproduction must match (no rounding). */
 export function resultHash(result: BacktestResult): string {
-  const stable = {
+  return sha256(canonical({
     strategyId: result.strategyId,
     symbol: result.symbol,
     barCount: result.barCount,
     from: result.from,
     to: result.to,
-    startingCapital: round(result.startingCapital),
-    endingEquity: round(result.endingEquity),
-    totalReturn: round(result.totalReturn),
-    maxDrawdown: round(result.maxDrawdown),
-    winRate: round(result.winRate),
-    profitFactor: round(result.profitFactor),
+    startingCapital: result.startingCapital,
+    endingEquity: result.endingEquity,
+    totalReturn: result.totalReturn,
+    maxDrawdown: result.maxDrawdown,
+    winRate: result.winRate,
+    profitFactor: result.profitFactor,
     tradeCount: result.tradeCount,
-    exposure: round(result.exposure),
-    totalFees: round(result.totalFees),
-    totalSpreadCost: round(result.totalSpreadCost),
+    exposure: result.exposure,
+    totalFees: result.totalFees,
+    totalSpreadCost: result.totalSpreadCost,
     spreadBps: result.spreadBps,
-    trades: result.trades.map(t => [t.entryIndex, t.exitIndex, t.qty, round(t.entryPrice), round(t.exitPrice), round(t.pnl), round(t.pnlPct), t.barsHeld, t.exitReason]),
-    equity: result.equityCurve.map(p => [p.t, round(p.equity)]),
+    trades: result.trades.map(t => ({ e: t.entryIndex, x: t.exitIndex, q: t.qty, ep: t.entryPrice, xp: t.exitPrice, pnl: t.pnl, pct: t.pnlPct, held: t.barsHeld, why: t.exitReason })),
+    equity: result.equityCurve.map(p => ({ t: p.t, e: p.equity })),
     assumptions: result.assumptions,
     warnings: result.warnings,
     dataSource: result.dataSource,
-  }
-  return sha256(JSON.stringify(stable))
+  }))
 }
 
 /**
  * A hash over the COMPLETE, exact inputs a backtest depends on: the strategy, its resolved params,
  * the full resolved config, the symbol, the bar count and the bar-series fingerprint, and the
- * engine version. If any input differs, this differs — so the record self-certifies its inputs.
+ * engine version. No rounding — a one-ULP change in any numeric input changes this. Deterministic
+ * regardless of key order.
  */
 export function inputsFingerprint(parts: {
   strategyId: StrategyId; params: StrategyParams; config: BacktestConfig; symbol: string; barCount: number; dataFingerprint: string
 }): string {
-  const paramKeys = Object.keys(parts.params).sort()
-  const cfgKeys = Object.keys(parts.config).sort() as (keyof BacktestConfig)[]
-  const stable = {
+  return sha256(canonical({
     engineVersion: RESEARCH_ENGINE_VERSION,
     strategyId: parts.strategyId,
     symbol: parts.symbol,
     barCount: parts.barCount,
     dataFingerprint: parts.dataFingerprint,
-    params: paramKeys.map(k => [k, round(parts.params[k])]),
-    config: cfgKeys.map(k => [k, typeof parts.config[k] === 'number' ? round(parts.config[k] as number) : parts.config[k]]),
-  }
-  return sha256(JSON.stringify(stable))
+    params: parts.params,
+    config: parts.config,
+  }))
 }
 
 let seq = 0

@@ -218,6 +218,38 @@ describe('W-02 — reproducible offline backtest research', () => {
     expect(fingerprintBars(other)).not.toBe(fingerprintBars(wave()))
   })
 
+  it('uses EXACT (unrounded) fingerprints: a one-ULP change in a bar, config or result is caught', () => {
+    // The next representable double above n (the smallest possible increase).
+    const nextUp = (n: number) => { const b = Buffer.alloc(8); b.writeDoubleBE(n, 0); let hi = b.readUInt32BE(0), lo = b.readUInt32BE(4); if (lo === 0xffffffff) { hi = (hi + 1) >>> 0; lo = 0 } else lo++; b.writeUInt32BE(hi, 0); b.writeUInt32BE(lo, 4); return b.readDoubleBE(0) }
+
+    // Bars: the tiniest representable change to one close changes the data fingerprint.
+    const bars = wave(); const tiny = wave()
+    tiny[20] = { ...tiny[20], c: nextUp(tiny[20].c) }
+    expect(tiny[20].c).not.toBe(bars[20].c)
+    expect(fingerprintBars(tiny)).not.toBe(fingerprintBars(bars))
+
+    // +0 and -0 are distinguished (rounding to a Number would have merged them).
+    const zero = wave(); zero[0] = { ...zero[0], v: 0 }
+    const negZero = wave(); negZero[0] = { ...negZero[0], v: -0 }
+    expect(fingerprintBars(zero)).not.toBe(fingerprintBars(negZero))
+
+    // Config: a one-ULP change to a numeric input changes the inputs fingerprint.
+    const fp = (cfg: BacktestConfig) => inputsFingerprint({ strategyId: cfg.strategyId, params: cfg.params, config: cfg, symbol: 'T', barCount: 1, dataFingerprint: 'd' })
+    expect(fp({ ...CONFIG, riskPct: nextUp(CONFIG.riskPct) })).not.toBe(fp(CONFIG))
+
+    // Result: a one-ULP change to a metric changes the result hash (no rounding swallows it).
+    const { result } = researchRecord(bars, CONFIG, 'TEST')
+    expect(resultHash({ ...result, totalReturn: nextUp(result.totalReturn) })).not.toBe(resultHash(result))
+  })
+
+  it('serialises deterministically regardless of object key order', () => {
+    const ordered: BacktestConfig = { strategyId: 'sma-cross', params: { fast: 5, slow: 10 }, startingCapital: 10_000, commissionPerShare: 0.005, slippageBps: 5, riskPct: 1, maxPositionPct: 25, stopAtrMultiple: 2, atrPeriod: 14 }
+    // Same values, keys inserted in a different order.
+    const shuffled = { atrPeriod: 14, stopAtrMultiple: 2, maxPositionPct: 25, riskPct: 1, slippageBps: 5, commissionPerShare: 0.005, startingCapital: 10_000, params: { slow: 10, fast: 5 }, strategyId: 'sma-cross' } as BacktestConfig
+    const fp = (cfg: BacktestConfig) => inputsFingerprint({ strategyId: 'sma-cross', params: cfg.params, config: cfg, symbol: 'T', barCount: 1, dataFingerprint: 'd' })
+    expect(fp(shuffled)).toBe(fp(ordered))
+  })
+
   it('fingerprints complete, exact inputs — a config change breaks reproduction', () => {
     const bars = wave()
     const { record } = researchRecord(bars, CONFIG, 'TEST')
