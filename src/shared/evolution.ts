@@ -13,6 +13,8 @@ export type RunStage =
   | 'propose'       // writing up weaknesses and a change
   | 'apply'         // applying to a private copy (workspace-write)
   | 'verify'        // typecheck + tests
+  | 'self-review'   // post-diff review for security, correctness, reliability and regressions
+  | 'proposal-only' // a diff was produced but NOT executed/verified (no OS-enforced containment)
   | 'awaiting'      // change proved, waiting for the user's approval to become the running version
   | 'install'       // applying to the real tree, rebuild, retest
   | 'done'          // installed, not reloaded
@@ -44,6 +46,26 @@ export interface SourceEvidence {
   /** The regression test written to reproduce the defect. */
   regressionTest: string | null
   note: string
+}
+
+/** One finding of the post-diff self-review. A `block` finding stops the run before approval. */
+export interface SelfReviewFinding {
+  area: 'security' | 'correctness' | 'reliability' | 'regression' | 'citations'
+  severity: 'block' | 'note'
+  text: string
+}
+
+/** The post-diff self-review: deterministic checks over the actual diff, plus advisory model notes. */
+export interface SelfReview {
+  findings: SelfReviewFinding[]
+  /** Citations confirmed against files the loop actually inspected. */
+  verifiedCitations: string[]
+  /** Cited files that were NOT among the inspected files — dropped from the evidence. */
+  unverifiedCitations: string[]
+  /** True when any finding is a `block`: the change is refused, not offered for approval. */
+  blocked: boolean
+  /** The model's own review prose, recorded as advisory only (never a substitute for the checks). */
+  modelNotes: string
 }
 
 /**
@@ -85,6 +107,12 @@ export interface EvolutionRun {
   approvalConsumed: boolean
   /** After a rollback: whether the touched files were verified restored to their pre-install content. */
   restoreVerified: boolean | null
+  /** True only when the change was executed and proved under real containment; install requires it. */
+  verified: boolean | null
+  /** The isolation mechanism the proof ran under (null when execution was withheld — proposal-only). */
+  containment: string | null
+  /** The post-diff self-review (security, correctness, reliability, regressions, citations). */
+  selfReview: SelfReview | null
   /** The source evidence behind the finding and the reproduction. */
   evidence: SourceEvidence | null
   installNote: string | null

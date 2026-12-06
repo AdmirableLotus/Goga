@@ -16,6 +16,8 @@ const STAGE_LABEL: Record<string, string> = {
   propose: 'writing up a change',
   apply: 'applying to a private copy',
   verify: 'typecheck and tests on the copy',
+  'self-review': 'reviewing the diff (security, correctness, reliability, regressions)',
+  'proposal-only': 'PROPOSAL ONLY — not executed (no sandbox); cannot be installed',
   awaiting: 'WAITING FOR YOUR APPROVAL',
   install: 'installing, rebuilding, retesting',
   done: 'installed (not reloaded)',
@@ -118,8 +120,9 @@ export default function EvolutionPage() {
             {run.installNote && <p className="g-caption">{run.installNote}</p>}
             {awaiting && (
               <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
-                <button className="g-btn g-btn--primary" disabled={busy} onClick={() => void work(async () => {
-                  const done = await window.goga.invoke('evolution:install')
+                <button className="g-btn g-btn--primary" disabled={busy || !state?.approvalToken} onClick={() => void work(async () => {
+                  // The owner's one-time token, bound to the exact proved diff, is REQUIRED (D-048).
+                  const done = await window.goga.invoke('evolution:install', state?.approvalToken)
                   setNotice(`Installed: ${done.installNote ?? done.summary}. Restart Goga yourself to run it.`)
                 })}>Install this change into my running code</button>
                 <button className="g-btn" disabled={busy} onClick={() => void work(async () => {

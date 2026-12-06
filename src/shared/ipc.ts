@@ -322,7 +322,7 @@ export interface MainHandlers {
   // Self-improvement loop and the persistent learning layer
   'evolution:state': () => Promise<import('./evolution').EvolutionState>
   'evolution:start': (goal: string) => Promise<import('./evolution').EvolutionRun>
-  'evolution:install': () => Promise<import('./evolution').EvolutionRun>
+  'evolution:install': (approval?: import('./evolution').ApprovalToken | null) => Promise<import('./evolution').EvolutionRun>
   'evolution:discard': () => Promise<unknown>
   'evolution:notes': () => Promise<import('./evolution').LearningNote[]>
   'evolution:remember': (kind: import('./evolution').LearningNote['kind'], text: string, source: string) => Promise<import('./evolution').LearningNote>

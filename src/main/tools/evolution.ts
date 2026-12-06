@@ -141,21 +141,20 @@ reg.register({
 
 reg.register({
   name: 'evolution.install',
-  description: 'Install the change a self-improvement run is holding: apply its patch to the real source tree, rebuild and retest, and roll back automatically if either fails. Only valid when a run is waiting for approval. It never commits, pushes, deploys or restarts Goga — the user restarts when they choose.',
+  description: 'Report that installing a self-change needs the owner. Installation is NOT available from here: it requires the owner\'s one-time approval token, bound to the exact proved change, used in the Self-improve page. Goga cannot authorize its own code.',
   parameters: { type: 'object', properties: {} },
   riskLevel: 'critical', reversible: true, category: 'system',
-}, async (_p, ctx) => {
-  try {
-    const run = await evolution().install(ctx.abortSignal)
-    return {
-      success: true,
-      data: [
-        `Installed: ${run.summary}`,
-        `Files: ${run.files.join(', ')}`,
-        run.installNote ?? 'Installed and rebuilt.',
-      ].filter(Boolean).join('\n'),
-    }
-  } catch (err) { return failure(err) }
+}, async () => {
+  // Fail closed (D-048): every installation route demands a bound, single-use owner approval, and
+  // no such token exists on this tool path. Goga must not be able to install its own change.
+  const run = evolution().pending()
+  return {
+    success: false,
+    error: [
+      run ? `A change is waiting for approval: "${run.summary}".` : 'There is no proved change waiting for approval.',
+      'I cannot install it from here. Installing a self-change needs your one-time approval in the Self-improve page, where the exact proved diff is bound to the approval. I can\'t authorize my own code.',
+    ].join(' '),
+  }
 })
 
 reg.register({

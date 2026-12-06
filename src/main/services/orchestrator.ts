@@ -1062,13 +1062,10 @@ export class OrchestratorService {
       return say(`Discarded the change ("${waiting.summary}"). Nothing in my real code was touched.`)
     }
     if (waiting && MERGE_REPLY.test(content)) {
-      this.post('Merging the change into my real code and rebuilding (a minute or two)…')
-      try {
-        const saved = await shop.merge(path.join(app.getPath('userData'), 'self-changes'))
-        return say(`Done — the change is in my code and the app is rebuilt. Say **"restart"** to load it.\nTo undo it later, run \`git apply -R "${saved}"\` in the project folder, then rebuild.`)
-      } catch (err) {
-        return say(`I couldn't merge it: ${err instanceof Error ? err.message : String(err)}`)
-      }
+      // The workshop is proposal-only (D-046/D-048): installing a self-change requires a one-time,
+      // owner-authorized approval bound to the exact proved diff, which a typed "merge it" is not.
+      // That gated install lives in the supervised self-improvement loop (the Self-improve page).
+      return say(`I can't install a change from chat anymore — a typed "merge it" isn't a bound, single-use approval, so it could be faked. To put a self-change into my real code it has to go through my supervised self-improvement loop on the **Self-improve page**, which reproduces the defect with a failing test, fixes it, re-proves it, and only installs when you approve the exact diff there. Say "discard it" if you want to drop this workshop proposal ("${waiting.summary}").`)
     }
     if (!IMPROVE_REQUEST.test(content) || content.length > 600) return null
 

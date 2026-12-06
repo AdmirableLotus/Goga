@@ -173,18 +173,16 @@ describe('workshop round', () => {
     expect(fs.readFileSync(path.join(project, 'node_modules/keep.txt'), 'utf8')).toBe('must survive')
   }, 60_000)
 
-  it('merges an approved change into the real code, keeping a patch that undoes it', async () => {
+  it('is proposal-only: merge is disabled and never writes to the real code (D-046/D-048)', async () => {
     const { project, shop } = setup([good, goodTest])
     await shop.improve('be more polite')
     const history = tmp('history')
-    const saved = await shop.merge(history)
+    // Installing a self-change goes through the supervised evolution loop's bound owner approval,
+    // not the legacy workshop merge; this path fails closed.
+    await expect(shop.merge(history)).rejects.toThrow(/proposal-only|disabled|bound owner approval/)
     const file = path.join(project, 'src/main/services/greet.ts')
-    expect(fs.readFileSync(file, 'utf8')).toMatch(/hello \$/)
-    expect(fs.existsSync(path.join(project, 'src/main/services/__tests__/greet.test.ts'))).toBe(true)
-    expect(shop.pending()).toBeNull()
-    expect((await runCommand(`git apply -R "${saved}"`, project, 30_000)).code).toBe(0)
-    expect(fs.readFileSync(file, 'utf8')).toMatch(/hi \$/)
-    expect(fs.readFileSync(path.join(project, 'node_modules/keep.txt'), 'utf8')).toBe('must survive')
+    expect(fs.readFileSync(file, 'utf8')).toMatch(/hi \$/)   // the real code was never touched
+    expect(shop.pending()?.summary).toBe('Greet politely.')  // the proposal is still there to review or discard
   }, 60_000)
 
   it('does not start when the untouched copy already fails its tests', async () => {

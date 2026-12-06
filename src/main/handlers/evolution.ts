@@ -14,7 +14,7 @@ import { deleteSkill, forgetNote, notes, recordSkill, remember, skills } from '.
 export function registerEvolutionHandlers(ipcMain: IpcMain) {
   ipcMain.handle('evolution:state', async () => ({ ...evolution().state(), learning: notes(), skills: skills() }))
   ipcMain.handle('evolution:start', async (_e, goal: string) => evolution().run(String(goal ?? '')))
-  ipcMain.handle('evolution:install', async (_e, approval?: import('../../shared/evolution').ApprovalToken) => evolution().install(undefined, approval))
+  ipcMain.handle('evolution:install', async (_e, approval?: import('../../shared/evolution').ApprovalToken | null) => evolution().install(undefined, approval ?? undefined))
   ipcMain.handle('evolution:discard', async () => { evolution().discard(); return evolution().state() })
   ipcMain.handle('evolution:notes', async () => notes())
   ipcMain.handle('evolution:remember', async (_e, kind: 'taught' | 'worked' | 'failed' | 'code', text: string, source: string) => remember(kind, text, source))

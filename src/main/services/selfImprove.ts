@@ -476,28 +476,15 @@ export class Workshop {
   }
 
   /**
-   * Put the approved change into the real project and rebuild. The patch is kept in
-   * `historyDir` so the change can be undone (git apply -R).
+   * The workshop is PROPOSAL-ONLY (D-046/D-048). It never installs a self-change: there is no
+   * bound, single-use owner approval on this legacy chat path (a typed "merge it" is not an
+   * authenticated token and the model itself could emit it), so routing it through the shared
+   * installation gate would have nothing valid to pass. Every self-change installs through the
+   * supervised evolution loop's bound-approval gate instead (the Self-improve page), where a
+   * one-time token bound to the exact proved diff is required. This method fails closed.
    */
-  async merge(historyDir: string, signal?: AbortSignal): Promise<string> {
-    const p = this.pending()
-    if (!p) throw new Error('there is no change waiting')
-    const patch = path.join(this.deps.workDir, 'change.patch')
-    const root = this.deps.projectRoot
-    const check = await this.run(`git apply --check --whitespace=nowarn "${patch}"`, root, 60_000, signal)
-    if (check.code !== 0) throw new Error(`the change no longer fits the code (it changed since): ${check.out.slice(0, 300)}`)
-    fs.mkdirSync(historyDir, { recursive: true })
-    const saved = path.join(historyDir, `${p.id}.patch`)
-    fs.copyFileSync(patch, saved)
-    const applied = await this.run(`git apply --whitespace=nowarn "${patch}"`, root, 60_000, signal)
-    if (applied.code !== 0) throw new Error(`could not apply the change: ${applied.out.slice(0, 300)}`)
-    const build = await this.run('npm run build', root, 600_000, signal)
-    if (build.code !== 0) {
-      await this.run(`git apply -R --whitespace=nowarn "${saved}"`, root, 60_000)
-      throw new Error(`the change applied but the app did not build, so I undid it: ${failureSummary(build.out, 600)}`)
-    }
-    this.discard()
-    return saved
+  async merge(_historyDir: string, _signal?: AbortSignal): Promise<string> {
+    throw new Error('the workshop is proposal-only: installing a self-change goes through the supervised self-improvement loop\'s bound owner approval (the Self-improve page), which requires a one-time token bound to the exact proved change. This legacy merge path is disabled.')
   }
 }
 

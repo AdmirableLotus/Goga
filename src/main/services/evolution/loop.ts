@@ -3,8 +3,9 @@ import path from 'path'
 import crypto from 'crypto'
 import { execFileSync, spawn } from 'child_process'
 import { app } from 'electron'
-import type { ApprovalToken, EvolutionEvent, EvolutionRun, RunStage, SourceEvidence, Weakness } from '../../../shared/evolution'
-import { changeRefusals, guardHits, inside, normalise, sandboxEnv } from './guard'
+import type { ApprovalToken, EvolutionEvent, EvolutionRun, RunStage, SelfReview, SelfReviewFinding, Weakness } from '../../../shared/evolution'
+import type { Containment, PendingBinding, Runner } from './guard'
+import { changeRefusals, changedPathRefusals, contentProblems, guardHits, inside, installRefusal, matchKey, normalise, resolveContainment, sandboxEnv } from './guard'
 import { classifyTestRun, redGreenVerdict } from './redgreen'
 import { remember } from './learning'
 import { LogService } from '../logs'
@@ -12,20 +13,19 @@ import { LogService } from '../logs'
 /**
  * The supervised self-improvement loop.
  *
- * It is the same shape as the older workshop, but with the guardrails made explicit and a
- * history the user can read:
+ *   review      — reads its own source read-only and names concrete weaknesses (with citations)
+ *   propose     — says which specific change it will make, plus a regression test; both guard-checked
+ *   verify      — ONLY under real containment: baseline-green → red (reproduce) → fix → green →
+ *                 typechecks → full suite → real build. Without containment the loop refuses to
+ *                 execute model code and stops proposal-only (a reviewable diff, nothing proved).
+ *   self-review — a post-diff review of the ACTUAL change: security, correctness, reliability,
+ *                 regression risk, and citations validated against the files actually inspected
+ *   await       — stops here. Nothing reaches the real code until the owner approves with a
+ *                 one-time token bound to the exact proved change.
+ *   install     — applies the patch to the real tree, rebuilds, retests; if either fails it
+ *                 reverts ONLY this change (unrelated edits kept) and verifies the restore by hash
  *
- *   review  — reads its own source read-only and names concrete weaknesses
- *   propose — says which specific change it will make, and why
- *   apply   — applies edits to a PRIVATE COPY (`git stash`-free, its own repo), never the
- *             running tree
- *   verify  — typecheck and the full test suite must pass on that copy
- *   await   — stops here. Nothing reaches the real code until the user approves.
- *   install — applies the patch to the real tree, rebuilds, retests; if either fails it
- *             restores the snapshot and reports that it did
- *
- * It never commits, pushes, deploys or reloads itself. Those four are absent from the code
- * on purpose: there is no function here that can do them.
+ * It never commits, pushes, deploys or reloads itself. Those are absent from the code on purpose.
  */
 
 const PROJECT_FILES = ['package.json', 'tsconfig.json', 'tsconfig.main.json', 'vitest.config.ts', 'vitest.config.mts', 'vite.config.ts']
@@ -37,12 +37,19 @@ export interface LoopDeps {
   workRoot: string
   /** The local coding model, answering in JSON for a plan. */
   ask: (system: string, user: string, signal?: AbortSignal) => Promise<string>
-  /** The same model, answering prose — used for the read-only review. */
+  /** The same model, answering prose — used for the read-only review and the advisory self-review. */
   askText: (system: string, user: string, signal?: AbortSignal) => Promise<string>
   status: (text: string) => void
   publish: () => void
-  /** The command runner (typecheck, tests, build). Injectable so the loop can be driven in tests. */
-  run?: (cmd: string, cwd: string, timeoutMs: number, signal?: AbortSignal) => Promise<{ code: number; out: string }>
+  /** Host commands (git, patch apply) — no model code runs here. Injectable for tests. */
+  hostRun?: Runner
+  /**
+   * Real, OS-enforced isolation for executing model-generated code (tests, typecheck, suite,
+   * build) on the private copy. Must be `enforced`. When neither this nor the
+   * GOGA_SELFDEV_SANDBOX_CMD wrapper is present, the loop never executes model code and stays
+   * proposal-only.
+   */
+  containment?: Containment | null
 }
 
 export interface Plan { summary: string; edits: { file: string; find: string; replace: string }[] }
@@ -77,7 +84,7 @@ export function planProblems(plan: { edits: { file: string; replace: string }[] 
 /** Apply edits to a copy. A "find" must occur exactly once; an empty "find" writes a new file. */
 export function applyEdits(root: string, edits: Plan['edits']): void {
   for (const e of edits) {
-    const full = inside(root, e.file)
+    const full = inside(root, e.file)   // resolves symlinks; refuses a protected or out-of-root target
     if (!e.find) {
       fs.mkdirSync(path.dirname(full), { recursive: true })
       if (fs.existsSync(full)) throw new Error(`${e.file} already exists — give exact "find" lines to change it`)
@@ -97,9 +104,9 @@ export function applyEdits(root: string, edits: Plan['edits']): void {
   }
 }
 
+/** Run a command on the HOST (git, patch apply) with credentials stripped and network broken. */
 export function runCommand(cmd: string, cwd: string, timeoutMs: number, signal?: AbortSignal): Promise<{ code: number; out: string }> {
   return new Promise(resolve => {
-    // The disposable workspace runs with credentials stripped and outbound network broken.
     const child = spawn(cmd, { cwd, shell: true, windowsHide: true, env: sandboxEnv(process.env) })
     let out = ''
     const add = (b: Buffer) => { out = (out + b.toString()).slice(-200_000) }
@@ -113,6 +120,16 @@ export function runCommand(cmd: string, cwd: string, timeoutMs: number, signal?:
 }
 
 export function sha256(text: string): string { return crypto.createHash('sha256').update(text).digest('hex') }
+
+/** The files a unified diff touches (added, removed or renamed), repo-relative. */
+export function filesInPatch(diff: string): string[] {
+  const set = new Set<string>()
+  const add = (p: string) => { if (p && p !== '/dev/null') set.add(p.replace(/^"(.*)"$/, '$1').trim()) }
+  for (const m of String(diff ?? '').matchAll(/^\+\+\+ b\/(.+)$/gm)) add(m[1])
+  for (const m of String(diff ?? '').matchAll(/^--- a\/(.+)$/gm)) add(m[1])
+  for (const m of String(diff ?? '').matchAll(/^diff --git a\/(.+?) b\/(.+)$/gm)) { add(m[1]); add(m[2]) }
+  return [...set]
+}
 
 function shortFailure(out: string, max = 1800): string {
   const lines = out.replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/)
@@ -141,7 +158,11 @@ Rules:
 - Start with: import { describe, expect, it } from 'vitest'
 - Import the EXISTING exported function under test by a relative path from src/main/services/__tests__/.
 - Assert the CORRECT behaviour. The test must COMPILE and IMPORT on the current (unfixed) code; only its assertion may fail — so it fails now and passes once the implementation is fixed.
-- No network, no Electron, no model; use os.tmpdir() for temporary files. Keep it to 1–3 focused tests.`
+- No network, no Electron, no model; use os.tmpdir() for temporary files. Keep it to 1–3 focused tests. Never use it.skip or it.todo.`
+
+export const SELF_REVIEW_SYSTEM = `You are reviewing a diff that Goga wrote to its own source, before the owner is asked to approve it.
+Reply in plain prose, four short paragraphs headed Security, Correctness, Reliability, Regressions.
+Name any concrete risk you see in the diff. This is advice for the owner — be specific and honest; do not approve or vouch for the change.`
 
 /** Read the regression-test step's JSON into a single new-file edit. */
 export function parseTestFile(text: string): { file: string; find: string; replace: string } {
@@ -154,6 +175,66 @@ export function parseTestFile(text: string): { file: string; find: string; repla
   return { file: `src/main/services/__tests__/${base}.test.ts`, find: '', replace: raw.content }
 }
 
+/**
+ * The post-diff self-review (D-048). Deterministic checks over the ACTUAL change decide whether
+ * it may be offered for approval; the model's prose is recorded as advice only. A `block` finding
+ * means the change is refused.
+ */
+export function selfReview(input: {
+  diff: string
+  /** The files the diff actually touches (from git, not the proposed edit list). */
+  changedFiles: string[]
+  citations: string[]
+  /** Files the loop actually showed the model, so citations can be validated. */
+  inspected: string[]
+  redProven: boolean | null
+  testsPassed: boolean | null
+  buildPassed: boolean | null
+  verified: boolean
+  modelNotes?: string
+}): SelfReview {
+  const findings: SelfReviewFinding[] = []
+  const block = (area: SelfReviewFinding['area'], text: string) => findings.push({ area, severity: 'block', text })
+  const note = (area: SelfReviewFinding['area'], text: string) => findings.push({ area, severity: 'note', text })
+
+  // Security: the real changed-file set must pass the shared boundary, and no blocked content may
+  // have reached the tree through an indirectly edited file the proposed list did not name.
+  for (const r of changedPathRefusals(input.changedFiles)) block('security', r)
+  const added = input.diff.split(/\r?\n/).filter(l => l.startsWith('+') && !l.startsWith('+++')).map(l => l.slice(1)).join('\n')
+  for (const r of contentProblems('(diff)', added)) block('security', r)
+
+  // Citations validated against files actually inspected.
+  const inspectedKeys = new Set(input.inspected.map(f => matchKey(f)).filter(Boolean) as string[])
+  const verifiedCitations: string[] = []
+  const unverifiedCitations: string[] = []
+  for (const c of input.citations) {
+    const key = matchKey(c.split(':')[0])
+    if (key && inspectedKeys.has(key)) verifiedCitations.push(c); else unverifiedCitations.push(c)
+  }
+  if (unverifiedCitations.length) note('citations', `dropped citations to files that were not inspected: ${unverifiedCitations.join(', ')}`)
+
+  // Correctness & regression rest on the proof — but only when the change was actually executed.
+  if (input.verified) {
+    if (input.redProven !== true) block('correctness', 'the change was not proven red→green')
+    if (input.testsPassed !== true) block('regression', 'the full test suite did not pass on the private copy')
+    if (input.buildPassed !== true) note('correctness', 'the pre-approval build was not recorded as passing')
+  } else {
+    note('correctness', 'execution was withheld (no OS-enforced containment): red→green and the suite are NOT proven; this is a proposal only')
+  }
+
+  // Reliability: advisory footgun scan over the added lines.
+  if (/\bas any\b|@ts-ignore|@ts-nocheck|eslint-disable/.test(added)) note('reliability', 'the change adds a type escape or lint suppression; review it closely')
+  if (/catch\s*(\([^)]*\))?\s*\{\s*\}/.test(added)) note('reliability', 'the change adds an empty catch that could swallow an error')
+
+  return {
+    findings,
+    verifiedCitations,
+    unverifiedCitations,
+    blocked: findings.some(f => f.severity === 'block'),
+    modelNotes: String(input.modelNotes ?? '').slice(0, 2000),
+  }
+}
+
 export class EvolutionLoop {
   private running = false
   private stage: RunStage = 'review'
@@ -162,6 +243,7 @@ export class EvolutionLoop {
   private seq = 0
   private pendingPatch: string | null = null
   private pendingSnapshot: string | null = null
+  private contained: Containment | null = null
 
   constructor(private deps: LoopDeps) { this.loadHistory() }
 
@@ -193,7 +275,7 @@ export class EvolutionLoop {
   /** The one-time token the user sends back to install the pending change (null when none). */
   approvalToken(): ApprovalToken | null {
     const run = this.current
-    if (!run || run.stage !== 'awaiting' || run.approvalConsumed || !run.patchHash) return null
+    if (!run || run.stage !== 'awaiting' || run.approvalConsumed || !run.patchHash || run.verified !== true) return null
     return { runId: run.id, patchHash: run.patchHash, baselineCommit: run.baselineCommit }
   }
 
@@ -214,8 +296,15 @@ export class EvolutionLoop {
     return execFileSync('git', ['-c', 'user.name=Goga', '-c', 'user.email=goga@localhost', '-c', 'core.autocrlf=false', ...args.split(' ')], { cwd, encoding: 'utf8', timeout: 60_000, windowsHide: true }).trim()
   }
 
-  private exec(cmd: string, cwd: string, timeoutMs: number, signal?: AbortSignal) {
-    return (this.deps.run ?? runCommand)(cmd, cwd, timeoutMs, signal)
+  /** A host command (git / patch apply). No model-generated code runs here. */
+  private execHost(cmd: string, cwd: string, timeoutMs: number, signal?: AbortSignal) {
+    return (this.deps.hostRun ?? runCommand)(cmd, cwd, timeoutMs, signal)
+  }
+
+  /** Execute model-generated code — ONLY ever inside real containment. */
+  private execCode(cmd: string, cwd: string, timeoutMs: number, signal?: AbortSignal) {
+    if (!this.contained) return Promise.reject(new Error('refusing to execute model-generated code: no OS-enforced containment is configured'))
+    return this.contained.run(cmd, cwd, timeoutMs, signal)
   }
 
   /** The real tree's current HEAD, or null if it cannot be read. */
@@ -233,7 +322,6 @@ export class EvolutionLoop {
   }
 
   private snapshotRealTree(): string {
-    // A stash object: a commit of the working tree that changes nothing else.
     const ref = execFileSync('git', ['-C', this.deps.projectRoot, 'stash', 'create'], { encoding: 'utf8', windowsHide: true, timeout: 20_000 }).trim()
     if (ref) return ref
     return execFileSync('git', ['-C', this.deps.projectRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8', windowsHide: true, timeout: 20_000 }).trim()
@@ -253,8 +341,8 @@ export class EvolutionLoop {
     this.git('init -q'); this.git('add -A'); this.git('commit -q -m baseline')
   }) }
 
-  /** The source map and the files most likely to matter, for the review step. */
-  private context(goal: string): string {
+  /** The source map and the files most likely to matter, plus the exact set shown to the model. */
+  private context(goal: string): { text: string; inspected: string[] } {
     const root = path.join(this.deps.projectRoot, 'src')
     const files: string[] = []
     const walk = (dir: string, depth = 0) => {
@@ -272,29 +360,31 @@ export class EvolutionLoop {
       const name = rel.toLowerCase()
       return { rel, score: words.reduce((n, w) => n + (name.includes(w) ? 5 : 0), 0) }
     }).sort((a, b) => b.score - a.score)
-    const map = scored.slice(0, 60).map(s => `src/${s.rel}`).join('\n')
+    const shown = scored.slice(0, 60)
+    const map = shown.map(s => `src/${s.rel}`).join('\n')
     let text = ''
     for (const s of scored.slice(0, 4)) {
       const body = fs.readFileSync(path.join(root, s.rel), 'utf8').replace(/\r\n/g, '\n')
       if (text.length + body.length > CONTEXT_CHARS) break
       text += `\n=== src/${s.rel} ===\n${body}\n`
     }
-    return `Source files:\n${map}\n${text}`
+    return { text: `Source files:\n${map}\n${text}`, inspected: shown.map(s => `src/${s.rel}`) }
   }
 
-  /** Full run: review, propose, apply to a copy, verify, then stop for approval. */
+  /** Full run: review, propose, (verify under containment OR stop proposal-only), self-review, await. */
   async run(goal: string, signal?: AbortSignal): Promise<EvolutionRun> {
     if (this.running) throw new Error('a self-improvement run is already in progress')
     const clean = String(goal ?? '').trim()
     if (clean.length < 12) throw new Error('say what should get better, specifically — "improve your planning failures" rather than "be smarter"')
     this.running = true
+    this.contained = resolveContainment(this.deps.containment, (cmd, cwd, ms, sig) => this.execHost(cmd, cwd, ms, sig))
     const baselineCommit = this.realHead()
     const run: EvolutionRun = {
       id: new Date().toISOString().replace(/[:.]/g, '-'), goal: clean, startedAt: new Date().toISOString(), finishedAt: null,
       stage: 'review', weaknesses: [], summary: '', files: [], diff: '', snapshotRef: null, guardHits: [],
       buildPassed: null, testsPassed: null, redProven: null, patchHash: null, baselineCommit,
-      approvalConsumed: false, restoreVerified: null,
-      evidence: { baselineCommit, citations: [], regressionTest: null, note: '' },
+      approvalConsumed: false, restoreVerified: null, verified: null, containment: this.contained?.name ?? null,
+      selfReview: null, evidence: { baselineCommit, citations: [], regressionTest: null, note: '' },
       installNote: null, error: null, events: [],
     }
     this.current = run
@@ -306,13 +396,12 @@ export class EvolutionLoop {
       const ctx = this.context(clean)
       let review = ''
       try {
-        review = await this.deps.askText(REVIEW_SYSTEM, `GOAL: ${clean}\n\n${ctx}`, signal)
+        review = await this.deps.askText(REVIEW_SYSTEM, `GOAL: ${clean}\n\n${ctx.text}`, signal)
       } catch (err) {
         this.log(`the review step could not run (${err instanceof Error ? err.message : String(err)}); going straight to the change`)
       }
       run.weaknesses = parseWeaknesses(review)
-      run.evidence!.citations = citationsFrom(run.weaknesses)
-      if (review) this.log(`review found ${run.weaknesses.length} weakness(es); evidence: ${run.evidence!.citations.join(', ') || 'none cited'}`)
+      if (review) this.log(`review found ${run.weaknesses.length} weakness(es)`)
       remember('code', `Self-review for "${clean}": ${review.slice(0, 600)}`, run.id)
 
       // 1. The fix (implementation only — no test) and 2. a regression test, both guard-checked.
@@ -324,9 +413,9 @@ export class EvolutionLoop {
         if (signal?.aborted) throw new Error('stopped')
         this.deps.status(`Writing the change (attempt ${attempt} of ${MAX_ATTEMPTS})…`)
         try {
-          const reply = await this.deps.ask(PLAN_SYSTEM, `WEAKNESS TO FIX: ${clean}\n${review ? `\nFindings from the review:\n${review.slice(0, 2500)}\n` : ''}\n${ctx}${feedback ? `\nYOUR LAST TRY FAILED: ${feedback}\nReply with the complete JSON again.` : ''}`, signal)
+          const reply = await this.deps.ask(PLAN_SYSTEM, `WEAKNESS TO FIX: ${clean}\n${review ? `\nFindings from the review:\n${review.slice(0, 2500)}\n` : ''}\n${ctx.text}${feedback ? `\nYOUR LAST TRY FAILED: ${feedback}\nReply with the complete JSON again.` : ''}`, signal)
           const candidate = parsePlan(reply)
-          const testReply = await this.deps.ask(TEST_SYSTEM, `DEFECT TO REPRODUCE: ${clean}\nTHE FIX ABOUT TO BE MADE: ${candidate.summary}\n\n${ctx}`, signal)
+          const testReply = await this.deps.ask(TEST_SYSTEM, `DEFECT TO REPRODUCE: ${clean}\nTHE FIX ABOUT TO BE MADE: ${candidate.summary}\n\n${ctx.text}`, signal)
           const candidateTest = parseTestFile(testReply)
           // 3. One shared policy over EVERYTHING that will touch the tree — fix edits and the test.
           const problems = planProblems({ edits: [...candidate.edits, { file: candidateTest.file, replace: candidateTest.replace }] })
@@ -345,65 +434,70 @@ export class EvolutionLoop {
       run.evidence!.regressionTest = test.file
       this.log(`proposed: ${plan.summary} (${run.files.join(', ')})`)
 
-      // 3–4. RED: write ONLY the regression test onto the unchanged code and prove it FAILS for a
-      // real reason (an assertion — not a compile error, missing import, skipped or absent test).
-      this.setStage('verify')
-      this.deps.status('Reproducing the defect: running the new regression test against the current code…')
-      applyEdits(this.copyDir, [test])
-      const red = await this.exec(`npx vitest run ${test.file}`, this.copyDir, 300_000, signal)
-      const redVerdict = classifyTestRun(red.code, red.out)
-      if (!redVerdict.usable || redVerdict.failed < 1) {
-        this.setStage('failed')
-        throw new Error(`the regression did not reproduce a defect on the current code (${redVerdict.usable ? `${redVerdict.failed} failing, ${redVerdict.passedCount} passing — it must fail` : redVerdict.reason}). A compile error, missing import or skipped test is not valid reproduction.`)
+      if (this.contained) {
+        await this.proveUnderContainment(run, plan, test, signal)
+      } else {
+        // No OS-enforced isolation: refuse to execute model code. Produce a reviewable diff only.
+        this.deps.status('No OS-enforced sandbox is configured — producing a diff WITHOUT executing it (proposal-only)…')
+        applyEdits(this.copyDir, [test])
+        applyEdits(this.copyDir, plan.edits)
+        this.git('add -A'); this.git('commit -q -m proposal')
+        const diff = this.git('diff HEAD~1 HEAD')
+        run.diff = diff.endsWith('\n') ? diff : `${diff}\n`
+        run.patchHash = sha256(run.diff)
+        run.verified = false
+        run.redProven = null
+        // The actual changed-file set must still pass the boundary even for an unexecuted proposal.
+        const actual = filesInPatch(run.diff)
+        const actualRefusals = changedPathRefusals(actual)
+        if (actualRefusals.length) { run.guardHits = guardHits(actual); this.setStage('refused'); throw new Error(`the actual change touches protected or disallowed files: ${actualRefusals.join('; ')}`) }
       }
-      this.log(`reproduced the defect: ${redVerdict.failed} failing assertion(s) on the current code`)
 
-      // 5. Apply the minimal fix on top of the test. 6. GREEN: the SAME test must now pass.
-      this.deps.status('Applying the fix and re-running the same regression…')
-      applyEdits(this.copyDir, plan.edits)
-      const green = await this.exec(`npx vitest run ${test.file}`, this.copyDir, 300_000, signal)
-      const verdict = redGreenVerdict(red, green)
-      run.redProven = verdict.ok
-      if (!verdict.ok) { this.setStage('failed'); throw new Error(`red→green failed: ${verdict.reason}`) }
-      this.log(`red→green proven: ${verdict.reason}`)
+      // Self-review the ACTUAL diff (security, correctness, reliability, regressions, citations).
+      this.setStage('self-review')
+      this.deps.status('Reviewing the diff for security, correctness, reliability and regressions…')
+      let modelNotes = ''
+      try { modelNotes = await this.deps.askText(SELF_REVIEW_SYSTEM, `GOAL: ${clean}\n\nDIFF:\n${run.diff.slice(0, 9000)}`, signal) } catch { /* advisory only */ }
+      const actualChanged = filesInPatch(run.diff)
+      const citations = citationsFrom(run.weaknesses)
+      const review2 = selfReview({
+        diff: run.diff, changedFiles: actualChanged, citations, inspected: ctx.inspected,
+        redProven: run.redProven, testsPassed: run.testsPassed, buildPassed: run.buildPassed,
+        verified: run.verified === true, modelNotes,
+      })
+      run.selfReview = review2
+      run.evidence!.citations = review2.verifiedCitations
+      if (review2.blocked) {
+        this.setStage('refused')
+        throw new Error(`self-review blocked the change: ${review2.findings.filter(f => f.severity === 'block').map(f => f.text).join('; ')}`)
+      }
 
-      // 7. Both typechecks, the full suite and a real build.
-      this.deps.status('Typechecking the change on a private copy…')
-      const tscMain = await this.exec('npx tsc -p tsconfig.main.json --noEmit', this.copyDir, 240_000, signal)
-      if (tscMain.code !== 0) { this.setStage('failed'); throw new Error(`the change did not typecheck (main): ${shortFailure(tscMain.out)}`) }
-      const tscRenderer = await this.exec('npx tsc -p tsconfig.json --noEmit', this.copyDir, 240_000, signal)
-      if (tscRenderer.code !== 0) { this.setStage('failed'); throw new Error(`the change did not typecheck (renderer): ${shortFailure(tscRenderer.out)}`) }
-      this.deps.status('Running the full test suite on the private copy (a few minutes)…')
-      const tests = await this.exec('npx vitest run', this.copyDir, 900_000, signal)
-      run.testsPassed = tests.code === 0
-      if (tests.code !== 0) { this.setStage('failed'); throw new Error(`the change broke tests: ${shortFailure(tests.out)}`) }
-      this.deps.status('Building the change (a real pre-approval build)…')
-      const build = await this.exec('npm run build:main', this.copyDir, 900_000, signal)
-      run.buildPassed = build.code === 0
-      if (build.code !== 0) { this.setStage('failed'); throw new Error(`the change did not build: ${shortFailure(build.out, 700)}`) }
-
-      this.git('add -A')
-      this.git('commit -q -m change')
-      // A patch must end with a newline; this.git trims, so restore one. The hash binds to the
-      // exact bytes written, so install's on-disk recheck matches.
-      const diff = this.git('diff HEAD~1 HEAD')
-      run.diff = diff.endsWith('\n') ? diff : `${diff}\n`
-      run.patchHash = sha256(run.diff)
+      // Produce / keep the pending patch. Only a VERIFIED change becomes installable.
       fs.mkdirSync(this.workDir, { recursive: true })
-      fs.writeFileSync(path.join(this.workDir, 'pending.patch'), run.diff)
-      this.pendingPatch = path.join(this.workDir, 'pending.patch')
-      this.pendingSnapshot = this.snapshotRealTree()
-      run.snapshotRef = this.pendingSnapshot
-      run.evidence!.note = `Proved against ${run.baselineCommit?.slice(0, 10) ?? 'HEAD'}: regression ${test.file} failed then passed; typechecks, suite and build green.`
-      this.setStage('awaiting')
-      this.log('the change reproduces the defect, is fixed, passes both typechecks, the full suite and the build, and is waiting for your approval. Nothing in the running code has changed.')
-      remember('worked', `A change for "${clean}" was proved red→green and passed typechecks, suite and build: ${plan.summary}`, run.id)
+      if (run.verified === true) {
+        fs.writeFileSync(path.join(this.workDir, 'pending.patch'), run.diff)
+        this.pendingPatch = path.join(this.workDir, 'pending.patch')
+        this.pendingSnapshot = this.snapshotRealTree()
+        run.snapshotRef = this.pendingSnapshot
+        run.evidence!.note = `Proved against ${run.baselineCommit?.slice(0, 10) ?? 'HEAD'} under ${run.containment}: regression ${test.file} failed then passed; typechecks, suite and build green.`
+        this.setStage('awaiting')
+        this.log('the change reproduces the defect, is fixed, passes both typechecks, the full suite and the build, and is waiting for your approval. Nothing in the running code has changed.')
+        remember('worked', `A change for "${clean}" was proved red→green under containment and passed typechecks, suite and build: ${plan.summary}`, run.id)
+      } else {
+        this.pendingPatch = null
+        this.pendingSnapshot = null
+        run.installNote = 'Proposal only: no OS-enforced sandbox is configured, so the change was NOT executed, proved or made installable. Configure containment (GOGA_SELFDEV_SANDBOX_CMD or an enforced Containment) and re-run to verify, then approve.'
+        run.evidence!.note = `Diff produced against ${run.baselineCommit?.slice(0, 10) ?? 'HEAD'} but NOT executed — no containment.`
+        this.setStage('proposal-only')
+        this.log('a reviewable diff was produced, but execution was withheld (no OS-enforced containment). The change cannot be installed until it is verified under a sandbox.')
+        remember('failed', `A change for "${clean}" could not be verified: no OS-enforced containment, so the loop stayed proposal-only.`, run.id)
+      }
       return run
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       run.error = message
       run.finishedAt = new Date().toISOString()
-      if (this.stage !== 'failed') this.setStage('failed')
+      if (!['failed', 'refused', 'proposal-only'].includes(this.stage)) this.setStage('failed')
       remember('failed', `A self-improvement run for "${clean}" failed: ${message.slice(0, 400)}`, run.id)
       this.log(`run failed: ${message}`)
       throw err
@@ -417,33 +511,100 @@ export class EvolutionLoop {
   }
 
   /**
+   * Execute the proposed change under real containment: baseline-green → red (reproduce) →
+   * fix → green → both typechecks → full suite → real build. Sets redProven/testsPassed/
+   * buildPassed/verified and the proved diff + patch hash on the run. Throws on any failure.
+   */
+  private async proveUnderContainment(run: EvolutionRun, plan: Plan, test: { file: string; find: string; replace: string }, signal?: AbortSignal): Promise<void> {
+    this.setStage('verify')
+
+    // 0. A GREEN BASELINE before any modification: the pristine copy's suite must pass, so a later
+    //    failure is attributable to the change and the red run reproduces a real defect, not a
+    //    broken baseline.
+    this.deps.status('Checking the pristine copy is green before changing anything…')
+    const baseline = await this.execCode('npx vitest run', this.copyDir, 900_000, signal)
+    if (classifyTestRun(baseline.code, baseline.out).passed !== true) {
+      this.setStage('failed')
+      throw new Error(`the private copy is not green before the change, so nothing can be proved against it: ${shortFailure(baseline.out, 600)}`)
+    }
+
+    // 3–4. RED: write ONLY the regression test onto the unchanged code and prove it FAILS for a
+    // real reason (a non-zero exit with an assertion failure — not compile/import/skip/infra).
+    this.deps.status('Reproducing the defect: running the new regression test against the current code…')
+    applyEdits(this.copyDir, [test])
+    const redTestHash = sha256(fs.readFileSync(inside(this.copyDir, test.file), 'utf8'))
+    const red = await this.execCode(`npx vitest run ${test.file} --reporter=json`, this.copyDir, 300_000, signal)
+    const redVerdict = classifyTestRun(red.code, red.out)
+    if (!redVerdict.usable || red.code === 0 || redVerdict.failed < 1 || redVerdict.skipped > 0) {
+      this.setStage('failed')
+      throw new Error(`the regression did not reproduce a defect on the current code (${redVerdict.usable ? `exit ${red.code}, ${redVerdict.failed} failing, ${redVerdict.skipped} skipped — it must fail non-zero with no skips` : redVerdict.reason}). A compile error, missing import, skipped or passing test is not valid reproduction.`)
+    }
+    this.log(`reproduced the defect: ${redVerdict.failed} failing assertion(s), ${redVerdict.skipped} skipped, exit ${red.code}`)
+
+    // 5. Apply the minimal fix on top of the test. 6. GREEN: the SAME test must now pass.
+    this.deps.status('Applying the fix and re-running the same regression…')
+    applyEdits(this.copyDir, plan.edits)
+    const greenTestHash = sha256(fs.readFileSync(inside(this.copyDir, test.file), 'utf8'))
+    const green = await this.execCode(`npx vitest run ${test.file} --reporter=json`, this.copyDir, 300_000, signal)
+    const verdict = redGreenVerdict(red, green, { redTestHash, greenTestHash })
+    run.redProven = verdict.ok
+    if (!verdict.ok) { this.setStage('failed'); throw new Error(`red→green failed: ${verdict.reason}`) }
+    this.log(`red→green proven: ${verdict.reason}`)
+
+    // 7. Both typechecks, the full suite and a real build.
+    this.deps.status('Typechecking the change on the private copy…')
+    const tscMain = await this.execCode('npx tsc -p tsconfig.main.json --noEmit', this.copyDir, 240_000, signal)
+    if (tscMain.code !== 0) { this.setStage('failed'); throw new Error(`the change did not typecheck (main): ${shortFailure(tscMain.out)}`) }
+    const tscRenderer = await this.execCode('npx tsc -p tsconfig.json --noEmit', this.copyDir, 240_000, signal)
+    if (tscRenderer.code !== 0) { this.setStage('failed'); throw new Error(`the change did not typecheck (renderer): ${shortFailure(tscRenderer.out)}`) }
+    this.deps.status('Running the full test suite on the private copy…')
+    const tests = await this.execCode('npx vitest run', this.copyDir, 900_000, signal)
+    run.testsPassed = tests.code === 0
+    if (tests.code !== 0) { this.setStage('failed'); throw new Error(`the change broke tests: ${shortFailure(tests.out)}`) }
+    this.deps.status('Building the change (a real pre-approval build)…')
+    const build = await this.execCode('npm run build:main', this.copyDir, 900_000, signal)
+    run.buildPassed = build.code === 0
+    if (build.code !== 0) { this.setStage('failed'); throw new Error(`the change did not build: ${shortFailure(build.out, 700)}`) }
+
+    this.git('add -A')
+    this.git('commit -q -m change')
+    // A patch must end with a newline; this.git trims, so restore one. The hash binds to the exact
+    // bytes written, so install's on-disk recheck matches.
+    const diff = this.git('diff HEAD~1 HEAD')
+    run.diff = diff.endsWith('\n') ? diff : `${diff}\n`
+    run.patchHash = sha256(run.diff)
+
+    // The ACTUAL changed-file set (indirect edits included) must pass the shared boundary.
+    const actual = filesInPatch(run.diff)
+    const actualRefusals = changedPathRefusals(actual)
+    if (actualRefusals.length) { run.guardHits = guardHits(actual); this.setStage('refused'); throw new Error(`the actual change touches protected or disallowed files: ${actualRefusals.join('; ')}`) }
+
+    run.verified = true
+  }
+
+  /**
    * Apply the awaiting patch to the real tree, rebuild, retest; roll back if either fails.
    *
-   * The install is bound to exactly the change the user saw. The one-time `approval` token is
-   * rejected when it is for a different run, when the patch hash no longer matches (the change
-   * was replaced or tampered with), when the baseline moved (the code changed since it was
-   * proved — stale), or when it was already consumed. A rollback reverts ONLY this change and
-   * verifies that every file it touched is back to its exact pre-install content, so unrelated
-   * user edits are preserved.
+   * Every installation route goes through the ONE shared gate (`installRefusal`): a one-time,
+   * owner-authorized token bound to the exact proved change is REQUIRED — a missing, stale,
+   * tampered, mismatched or already-used token fails closed. A rollback reverts ONLY this change
+   * and verifies that every file it actually touched is back to its exact pre-install content, so
+   * unrelated user edits are preserved. Rollback runs without the caller's signal, so cancelling
+   * the install cannot leave the change half-applied.
    */
   async install(signal?: AbortSignal, approval?: ApprovalToken): Promise<EvolutionRun> {
     const run = this.current
-    if (!run || run.stage !== 'awaiting' || !this.pendingPatch) throw new Error('there is no proved change waiting for approval')
-    if (this.running) throw new Error('a run is already in progress')
-    if (run.approvalConsumed) throw new Error('that approval was already used; start a fresh run for another change')
-
-    // The proved patch on disk must still be exactly what was approved (hash binding).
-    const onDisk = sha256(fs.readFileSync(this.pendingPatch, 'utf8'))
-    if (onDisk !== run.patchHash) throw new Error('the proved change on disk no longer matches what was approved; refusing to install it')
-    // The real tree must still be at the baseline the change was proved against (not stale).
     const head = this.realHead()
-    if (run.baselineCommit && head && head !== run.baselineCommit) throw new Error('the code has changed since this was proved; re-run so it can be proved again against the current code')
-    // An explicit token must match the pending change in every bound field.
-    if (approval) {
-      if (approval.runId !== run.id) throw new Error('that approval was for a different change')
-      if (approval.patchHash !== run.patchHash) throw new Error('that approval was for an earlier version of the change; it has changed since')
-      if ((approval.baselineCommit ?? null) !== (run.baselineCommit ?? null)) throw new Error('that approval was given against a different baseline; the code moved since')
-    }
+    const pending: PendingBinding | null = (run && run.stage === 'awaiting' && this.pendingPatch && run.patchHash)
+      ? { runId: run.id, patchHash: run.patchHash, baselineCommit: run.baselineCommit,
+          onDiskHash: sha256(fs.readFileSync(this.pendingPatch, 'utf8')), currentHead: head, consumed: run.approvalConsumed }
+      : null
+    const refusal = installRefusal(pending, approval)
+    if (refusal) throw new Error(refusal)
+    if (!run || !this.pendingPatch) throw new Error('there is no proved change waiting for approval')
+    if (this.running) throw new Error('a run is already in progress')
+    if (run.verified !== true) throw new Error('this change was not verified under containment, so it cannot be installed; re-run with a sandbox configured')
+    if (signal?.aborted) throw new Error('installation was cancelled before it began')
 
     // Consume up front: a failed or rolled-back install cannot be retried with the same approval.
     run.approvalConsumed = true
@@ -451,7 +612,7 @@ export class EvolutionLoop {
     this.setStage('install')
     const root = this.deps.projectRoot
     const patch = this.pendingPatch
-    const touched = run.files
+    const touched = [...new Set([...run.files, ...filesInPatch(run.diff)])]   // the ACTUAL files the patch changes
     const beforeHashes = this.fileHashes(touched)   // the user's current content of the files we will touch
     const snapshot = this.snapshotRealTree()         // a stash commit of the whole tree, taken NOW
     const backups = path.join(this.deps.workRoot, 'installed')
@@ -460,15 +621,15 @@ export class EvolutionLoop {
     fs.copyFileSync(patch, savedPatch)
     try {
       this.deps.status('Applying the approved change and rebuilding…')
-      const check = await this.exec(`git -c core.autocrlf=false apply --check --whitespace=nowarn "${patch}"`, root, 60_000, signal)
+      const check = await this.execHost(`git -c core.autocrlf=false apply --check --whitespace=nowarn "${patch}"`, root, 60_000, signal)
       if (check.code !== 0) throw new Error(`the change no longer fits the code: ${check.out.slice(0, 300)}`)
-      const applied = await this.exec(`git -c core.autocrlf=false apply --whitespace=nowarn "${patch}"`, root, 60_000, signal)
+      const applied = await this.execHost(`git -c core.autocrlf=false apply --whitespace=nowarn "${patch}"`, root, 60_000, signal)
       if (applied.code !== 0) throw new Error(`could not apply the change: ${applied.out.slice(0, 300)}`)
-      const build = await this.exec('npm run build', root, 900_000, signal)
+      const build = await this.execHost('npm run build', root, 900_000, signal)
       run.buildPassed = build.code === 0
       if (build.code !== 0) throw new Error(`the change applied but the app did not build: ${shortFailure(build.out, 700)}`)
       this.deps.status('Running the tests against the real tree…')
-      const tests = await this.exec('npx vitest run', root, 900_000, signal)
+      const tests = await this.execHost('npx vitest run', root, 900_000, signal)
       run.testsPassed = tests.code === 0
       if (tests.code !== 0) throw new Error(`the change built but broke tests: ${shortFailure(tests.out, 700)}`)
       this.setStage('done')
@@ -483,16 +644,7 @@ export class EvolutionLoop {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       this.deps.status('Rolling back — reverting only this change and keeping any unrelated edits…')
-      // Revert ONLY this change (reverse-apply the patch), so unrelated user edits are untouched.
-      let restored = (await this.exec(`git -c core.autocrlf=false apply -R --whitespace=nowarn "${patch}"`, root, 60_000, signal)).code === 0
-      if (!restored) {
-        // Reverse-apply did not fit (the change partly applied): restore just the touched files
-        // from the snapshot taken before this install, leaving every other file as it is.
-        try { this.git(`checkout ${snapshot} -- ${touched.map(f => `"${f}"`).join(' ')}`, root); restored = true } catch { restored = false }
-      }
-      // Verify the restoration by hash: every touched file is back to its pre-install content.
-      const afterHashes = this.fileHashes(touched)
-      run.restoreVerified = restored && touched.every(f => afterHashes[f] === beforeHashes[f])
+      run.restoreVerified = await this.rollback(root, patch, snapshot, touched, beforeHashes)
       this.setStage('rolled-back')
       run.error = `${message}\nRollback: ${run.restoreVerified
         ? 'reverted this change only; the touched files are verified back to their pre-install content and unrelated edits were kept'
@@ -509,9 +661,35 @@ export class EvolutionLoop {
     }
   }
 
-  /** Throw the awaiting change away. Nothing was ever in the running tree. */
+  /**
+   * Revert ONLY this change and verify the restore against the ACTUAL changed-file set, including
+   * files the patch created (which must end up absent) and partial-apply fallbacks. Runs WITHOUT
+   * the install's signal so a cancellation cannot prevent cleanup.
+   */
+  private async rollback(root: string, patch: string, snapshot: string, touched: string[], beforeHashes: Record<string, string>): Promise<boolean> {
+    let restored = (await this.execHost(`git -c core.autocrlf=false apply -R --whitespace=nowarn "${patch}"`, root, 60_000)).code === 0
+    if (!restored) {
+      // The reverse-apply did not fit (a partial apply). Restore each touched file directly: a file
+      // that did not exist before is a creation → remove it; otherwise restore it from the snapshot.
+      try {
+        for (const f of touched) {
+          if (beforeHashes[f] === '') { try { fs.rmSync(path.join(root, f), { force: true }) } catch { /* already gone */ } }
+          else await this.execHost(`git -c core.autocrlf=false checkout ${snapshot} -- "${f}"`, root, 60_000)
+        }
+        restored = true
+      } catch { restored = false }
+    } else {
+      // Even after a clean reverse-apply, make sure any file the patch created is really gone.
+      for (const f of touched) if (beforeHashes[f] === '') { try { fs.rmSync(path.join(root, f), { force: true }) } catch { /* fine */ } }
+    }
+    // Verify by hash: every touched file is back to its pre-install content (absent files stay absent).
+    const afterHashes = this.fileHashes(touched)
+    return restored && touched.every(f => afterHashes[f] === beforeHashes[f])
+  }
+
+  /** Throw the awaiting / proposed change away. Nothing was ever in the running tree. */
   discard(): void {
-    if (!this.current || this.current.stage !== 'awaiting') throw new Error('there is no change waiting')
+    if (!this.current || !['awaiting', 'proposal-only'].includes(this.current.stage)) throw new Error('there is no change waiting')
     this.current.stage = 'refused'
     this.current.finishedAt = new Date().toISOString()
     this.current.installNote = 'discarded by the user; the running code was never touched'
@@ -539,7 +717,7 @@ export function parseWeaknesses(review: string): Weakness[] {
 
 /**
  * Concrete source citations behind the findings: file paths (with a line number where the
- * review gave one). This is the evidence the finding rests on — not model prose.
+ * review gave one). Validated against the files actually inspected in the self-review step.
  */
 export function citationsFrom(weaknesses: Weakness[]): string[] {
   const cites = new Set<string>()

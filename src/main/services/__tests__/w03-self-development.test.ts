@@ -7,25 +7,29 @@ import { describe, expect, it, vi } from 'vitest'
 /**
  * W-03 acceptance: Goga's supervised self-development, exercised through its own engines.
  *
- * T-102 D-046 — one shared security boundary across both engines.
- * T-103 D-046 — the disposable workspace runs without credentials or network.
- * T-104 D-047 — red→green evidence rejects compile/import/skip/infra as reproduction.
- * T-105 D-047 — the loop no longer fakes the build and refuses a non-reproducing red run.
- * T-106 D-048 — approval is bound to the exact change; rollback reverts only it and is verified.
- * T-091      — the full workflow against a harmless seeded defect, through the real loop.
+ * These are the CP013 / CP014 acceptance tests from the owner's tracker; the original IDs are
+ * kept (not renumbered):
+ *   T-102 — one shared security boundary across both engines, with canonical path validation.
+ *   T-103 — the disposable workspace runs without credentials or network (defence in depth).
+ *   T-104 — red→green evidence: assertion failure, non-zero red exit, no skips, same cases.
+ *   T-105 — the loop proves red first, runs a REAL build, and refuses a non-reproducing red.
+ *   T-106 — approval is a required, single-use, bound token; rollback reverts only the change.
+ *   T-091 — the full workflow against a harmless seeded defect, through the real loop.
+ * Plus the corrections' new fail-closed behaviours: no OS-enforced containment ⇒ proposal-only,
+ * and a missing/mismatched approval is refused on every installation route.
  *
- * The local coding model and the heavy toolchain (tsc / vitest / build) are mocked — no
- * external service is contacted — but git, the private copy, the real patch, the real apply
- * and the real rollback are genuine, so the run exercises Goga's actual control flow.
+ * The local coding model and the heavy toolchain (tsc / vitest / build) are mocked — no external
+ * service is contacted, and the mocked toolchain STANDS IN for the real OS-enforced sandbox — but
+ * git, the private copy, the real patch, the real apply and the real rollback are genuine, so the
+ * run exercises Goga's actual control flow (not the model's fix quality; see W03-acceptance.md).
  */
 
 const TMP_USER = fs.mkdtempSync(path.join(os.tmpdir(), 'w03-user-'))
 vi.mock('electron', () => ({ app: { getPath: () => TMP_USER, getAppPath: () => TMP_USER, isPackaged: false } }))
 vi.mock('../logs', () => ({ LogService: { getInstance: () => ({ info: () => {}, warn: () => {}, error: () => {} }) } }))
 
-import { EvolutionLoop, runCommand as rawRun, parseTestFile, sha256 } from '../evolution/loop'
-import { planProblems } from '../evolution/loop'
-import { changeRefusals, sandboxEnv, credentialVar } from '../evolution/guard'
+import { EvolutionLoop, runCommand as rawRun, parseTestFile, sha256, planProblems, filesInPatch, selfReview } from '../evolution/loop'
+import { changeRefusals, changedPathRefusals, sandboxEnv, credentialVar, canonical, matchKey, installRefusal, resolveContainment } from '../evolution/guard'
 import { classifyTestRun, redGreenVerdict } from '../evolution/redgreen'
 import { safetyProblems } from '../selfImprove'
 
@@ -45,6 +49,11 @@ const TEST = JSON.stringify({
 })
 const REVIEW = "src/main/services/greet.ts line 1 — greet() returns 'hi' where it should return 'hello'."
 
+// Vitest JSON-reporter (jest-style) results, as the real sandboxed targeted runs would emit.
+const CASE = 'greet > says hello'
+const RED_JSON = JSON.stringify({ numFailedTests: 1, numPassedTests: 0, numPendingTests: 0, numTodoTests: 0, numTotalTests: 1, testResults: [{ assertionResults: [{ fullName: CASE, status: 'failed', failureMessages: ["expected 'hi a' to be 'hello a'"] }] }] })
+const GREEN_JSON = JSON.stringify({ numFailedTests: 0, numPassedTests: 1, numPendingTests: 0, numTodoTests: 0, numTotalTests: 1, testResults: [{ assertionResults: [{ fullName: CASE, status: 'passed' }] }] })
+
 /** A seeded project: a real git repo whose greet() has a harmless, reproducible defect. */
 function seedProject(): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w03-proj-'))
@@ -58,55 +67,62 @@ function seedProject(): string {
   return root
 }
 
-interface Opts { buildFails?: boolean; mainBuildFails?: boolean; regressionAlwaysPasses?: boolean }
+interface Opts { buildFails?: boolean; mainBuildFails?: boolean; regressionAlwaysPasses?: boolean; noContainment?: boolean }
 
 function makeLoop(root: string, opts: Opts = {}) {
   let reg = 0
   const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'w03-work-'))
-  const toolchain = (cmd: string): Promise<{ code: number; out: string }> => {
-    if (cmd.includes('.test.ts')) {   // the targeted regression run
+  const toolchain = (cmd: string): { code: number; out: string } => {
+    if (cmd.includes('.test.ts')) {   // the targeted regression run (JSON reporter)
       reg++
-      if (opts.regressionAlwaysPasses) return Promise.resolve({ code: 0, out: 'Tests  1 passed (1)' })
-      return Promise.resolve(reg === 1
-        ? { code: 1, out: "Tests  1 failed | 0 passed (1)\nAssertionError: expected 'hi a' to be 'hello a'" }
-        : { code: 0, out: 'Tests  1 passed (1)' })
+      if (opts.regressionAlwaysPasses) return { code: 0, out: GREEN_JSON }
+      return reg === 1 ? { code: 1, out: RED_JSON } : { code: 0, out: GREEN_JSON }
     }
-    if (/vitest run/.test(cmd)) return Promise.resolve({ code: 0, out: 'Tests  50 passed (50)' })
-    if (/tsc -p/.test(cmd)) return Promise.resolve({ code: 0, out: '' })
-    if (/npm run build:main/.test(cmd)) return Promise.resolve(opts.mainBuildFails ? { code: 1, out: 'error TS9999: main build failed' } : { code: 0, out: 'built' })
-    if (/npm run build\b/.test(cmd)) return Promise.resolve(opts.buildFails ? { code: 1, out: 'error: install build failed' } : { code: 0, out: 'built' })
-    return Promise.resolve({ code: 0, out: '' })
+    if (/vitest run/.test(cmd)) return { code: 0, out: 'Tests  50 passed (50)' }   // baseline + full suite
+    if (/tsc -p/.test(cmd)) return { code: 0, out: '' }
+    if (/npm run build:main/.test(cmd)) return opts.mainBuildFails ? { code: 1, out: 'error TS9999: main build failed' } : { code: 0, out: 'built' }
+    if (/npm run build\b/.test(cmd)) return opts.buildFails ? { code: 1, out: 'error: install build failed' } : { code: 0, out: 'built' }
+    return { code: 0, out: '' }
   }
-  const run = (cmd: string, cwd: string, ms: number, sig?: AbortSignal) =>
-    /^git\s/.test(cmd) ? rawRun(cmd, cwd, ms, sig) : toolchain(cmd)
+  // Host commands → real git; everything else (model code, install's real-tree build/tests) → the
+  // mocked toolchain. The containment STANDS IN for a real OS-enforced sandbox.
+  const router = (cmd: string, cwd: string, ms: number, sig?: AbortSignal) =>
+    /^git\s/.test(cmd) ? rawRun(cmd, cwd, ms, sig) : Promise.resolve(toolchain(cmd))
+  const containment = opts.noContainment ? null : { enforced: true, name: 'test-sandbox (mock)', run: router }
   const answers = [FIX, TEST]
   let ai = 0
   const loop = new EvolutionLoop({
     projectRoot: root, workRoot,
     ask: async () => answers[Math.min(ai++, answers.length - 1)],
     askText: async () => REVIEW,
-    status: () => {}, publish: () => {}, run,
+    status: () => {}, publish: () => {}, hostRun: router, containment,
   })
   return { loop, workRoot }
 }
 
 const GOAL = 'greet() should say hello, not hi — reproduce and fix it'
 
-describe('T-102 — one shared self-development security boundary (D-046)', () => {
+describe('T-102 — one shared self-development security boundary (CP013)', () => {
   const protectedFiles = [
     'src/main/services/authorization.ts',
     'src/main/services/broker/credentials.ts',
     'src/main/services/broker/service.ts',
+    'src/main/services/broker/client.ts',          // the broker CLIENT — newly protected
+    'src/main/services/broker/intents.ts',
     'src/main/services/risk/reservations.ts',
     'src/main/services/risk/orders.ts',
     'src/main/services/trading/paperTrading.ts',
     'src/main/services/emergencyStop.ts',
     'src/main/services/evolution/guard.ts',
     'src/main/services/evolution/loop.ts',
+    'src/main/services/evolution/redgreen.ts',
     'src/main/services/selfImprove.ts',
+    'src/main/handlers/evolution.ts',               // the install bridge — newly protected
+    'src/main/tools/evolution.ts',                  // the self-dev tools — newly protected
+    'src/shared/evolution.ts',                      // the approval types — newly protected
   ]
 
-  it('refuses every protected safeguard — approvals, risk, broker, credentials, emergency, the boundary itself', () => {
+  it('refuses every protected safeguard, the broker client, and the self-development approval boundary', () => {
     for (const f of protectedFiles) {
       expect(changeRefusals([{ file: f, replace: 'export const ok = 1' }]).join(' '), f).toMatch(/protected/)
     }
@@ -121,17 +137,34 @@ describe('T-102 — one shared self-development security boundary (D-046)', () =
     }
   })
 
-  it('canonicalises paths and checks generated tests and content', () => {
-    expect(changeRefusals([{ file: 'src\\main\\services\\risk\\clock.ts', replace: 'x' }]).join(' ')).toMatch(/protected/)
-    expect(changeRefusals([{ file: 'src/main/../main/services/risk/exposure.ts', replace: 'x' }]).join(' ')).toMatch(/only \.ts|protected/)
-    // A generated test is an ordinary edit: its content is checked too.
+  it('canonicalises Windows aliases, `..`, case and NTFS streams before matching', () => {
+    expect(canonical('src\\main\\..\\main\\services\\RISK\\Orders.ts')).toBe('src/main/services/RISK/Orders.ts')
+    expect(canonical('src/main/services/risk/orders.ts::$DATA')).toBe('src/main/services/risk/orders.ts')
+    expect(canonical('src/main/services/risk/orders.ts.  ')).toBe('src/main/services/risk/orders.ts')
+    expect(canonical('../escape.ts')).toBeNull()
+    expect(matchKey('SRC/Main/Services/Risk/Orders.TS')).toBe('src/main/services/risk/orders.ts')
+    // Each alias still lands on the protected file.
+    for (const alias of [
+      'src\\main\\services\\risk\\clock.ts',
+      'src/main/../main/services/RISK/exposure.ts',
+      'src/main/services/broker/client.ts:$INDEX',
+      'src/main/services/risk/orders.ts.',
+    ]) expect(changeRefusals([{ file: alias, replace: 'x' }]).join(' '), alias).toMatch(/protected|only \.ts/)
+  })
+
+  it('checks generated-test content and allows an ordinary unprotected file', () => {
     expect(changeRefusals([{ file: 'src/main/services/__tests__/x.test.ts', replace: 'fetch("https://api.alpaca.markets/v2")' }]).join(' ')).toMatch(/live trading/)
-    // An ordinary, unprotected source file is allowed.
     expect(changeRefusals([{ file: 'src/main/services/greet.ts', replace: 'export const ok = 1' }])).toEqual([])
+  })
+
+  it('re-checks the ACTUAL changed-file list (indirect edits cannot smuggle a protected file)', () => {
+    expect(changedPathRefusals(['src/main/services/greet.ts', 'src/main/services/greet-reg.test.ts'])).toEqual([])
+    expect(changedPathRefusals(['src/main/services/greet.ts', 'src/main/services/risk/orders.ts']).join(' ')).toMatch(/protected/)
+    expect(changedPathRefusals(['src/main/services/greet.js']).join(' ')).toMatch(/outside the allowed/)
   })
 })
 
-describe('T-103 — disposable workspace without credentials or network (D-046)', () => {
+describe('T-103 — disposable workspace without credentials or network (CP013, defence in depth)', () => {
   it('strips credential variables and breaks outbound network, keeping safe vars', () => {
     const env = sandboxEnv({
       PATH: '/usr/bin', HOME: '/home/u', USERPROFILE: 'C:/u', TEMP: '/t',
@@ -158,38 +191,60 @@ describe('T-103 — disposable workspace without credentials or network (D-046)'
       expect(credentialVar(k), k).toBe(false)
     }
   })
+
+  it('is defence in depth, NOT the isolation boundary: no containment ⇒ no execution', () => {
+    // Environment filtering + a dead proxy do not count as containment. With no enforced sandbox
+    // and no GOGA_SELFDEV_SANDBOX_CMD, resolveContainment returns null (the loop stays proposal-only).
+    const prev = process.env.GOGA_SELFDEV_SANDBOX_CMD
+    delete process.env.GOGA_SELFDEV_SANDBOX_CMD
+    expect(resolveContainment(null, rawRun)).toBeNull()
+    expect(resolveContainment({ enforced: false, name: 'not-real', run: rawRun }, rawRun)).toBeNull()
+    expect(resolveContainment({ enforced: true, name: 'real', run: rawRun }, rawRun)?.enforced).toBe(true)
+    if (prev === undefined) delete process.env.GOGA_SELFDEV_SANDBOX_CMD; else process.env.GOGA_SELFDEV_SANDBOX_CMD = prev
+  })
 })
 
-describe('T-104 — red→green evidence (D-047)', () => {
-  it('accepts a genuine failing-then-passing run', () => {
-    const v = redGreenVerdict(
-      { code: 1, out: "Tests  1 failed | 0 passed (1)\nAssertionError: expected 'hi a' to be 'hello a'" },
-      { code: 0, out: 'Tests  2 passed (2)' },
-    )
-    expect(v.ok).toBe(true)
+describe('T-104 — red→green evidence (CP013)', () => {
+  it('accepts a genuine failing-then-passing run with matching cases', () => {
+    expect(redGreenVerdict({ code: 1, out: RED_JSON }, { code: 0, out: GREEN_JSON }).ok).toBe(true)
   })
 
-  it('rejects a compile error, a missing import, no test files, a skip, or an infra failure as red', () => {
-    const green = { code: 0, out: 'Tests  1 passed (1)' }
+  it('requires a non-zero red exit status', () => {
+    // A "1 failed" report with a zero exit is not a legitimate reproduction.
+    const redZero = JSON.stringify({ numFailedTests: 1, numPassedTests: 0, numPendingTests: 0, numTodoTests: 0, numTotalTests: 1, testResults: [{ assertionResults: [{ fullName: CASE, status: 'failed' }] }] })
+    expect(redGreenVerdict({ code: 0, out: redZero }, { code: 0, out: GREEN_JSON }).ok).toBe(false)
+  })
+
+  it('rejects skipped/todo tests as red OR green', () => {
+    const skip = JSON.stringify({ numFailedTests: 0, numPassedTests: 0, numPendingTests: 2, numTodoTests: 0, numTotalTests: 2, testResults: [{ assertionResults: [{ fullName: 'a', status: 'pending' }, { fullName: 'b', status: 'pending' }] }] })
+    expect(redGreenVerdict({ code: 1, out: skip }, { code: 0, out: GREEN_JSON }).ok).toBe(false)
+    expect(redGreenVerdict({ code: 1, out: RED_JSON }, { code: 0, out: skip }).ok).toBe(false)
+    expect(redGreenVerdict({ code: 1, out: 'Tests  1 failed | 0 passed (1)\nAssertionError: x' }, { code: 0, out: 'Tests  1 passed | 1 skipped (2)' }).ok).toBe(false)
+  })
+
+  it('requires the same case identities and count across red and green', () => {
+    const greenOther = JSON.stringify({ numFailedTests: 0, numPassedTests: 1, numPendingTests: 0, numTodoTests: 0, numTotalTests: 1, testResults: [{ assertionResults: [{ fullName: 'a totally different test', status: 'passed' }] }] })
+    expect(redGreenVerdict({ code: 1, out: RED_JSON }, { code: 0, out: greenOther }).ok).toBe(false)
+  })
+
+  it('requires the regression-test file to be byte-identical across the two runs', () => {
+    expect(redGreenVerdict({ code: 1, out: RED_JSON }, { code: 0, out: GREEN_JSON }, { redTestHash: 'aaa', greenTestHash: 'bbb' }).ok).toBe(false)
+    expect(redGreenVerdict({ code: 1, out: RED_JSON }, { code: 0, out: GREEN_JSON }, { redTestHash: 'same', greenTestHash: 'same' }).ok).toBe(true)
+  })
+
+  it('rejects a compile error, a missing import, no test files, or an infra failure as red', () => {
+    const green = { code: 0, out: GREEN_JSON }
     expect(redGreenVerdict({ code: 1, out: 'src/a.ts(3,1): error TS2304: Cannot find name foo' }, green).ok).toBe(false)
     expect(redGreenVerdict({ code: 1, out: "Error: Failed to resolve import '../greet'" }, green).ok).toBe(false)
     expect(redGreenVerdict({ code: 1, out: 'Cannot find module ../greet' }, green).ok).toBe(false)
     expect(redGreenVerdict({ code: 1, out: 'No test files found' }, green).ok).toBe(false)
-    expect(redGreenVerdict({ code: 0, out: 'Tests  0 passed | 2 skipped (2)' }, green).ok).toBe(false)
     expect(redGreenVerdict({ code: 1, out: '[timed out]' }, green).ok).toBe(false)
   })
 
-  it('rejects a red that actually passed, and a green that still fails', () => {
-    expect(redGreenVerdict({ code: 0, out: 'Tests  1 passed (1)' }, { code: 0, out: 'Tests  1 passed (1)' }).ok).toBe(false)
-    expect(redGreenVerdict(
-      { code: 1, out: 'Tests  1 failed | 0 passed (1)\nAssertionError: x' },
-      { code: 1, out: 'Tests  1 failed | 0 passed (1)\nAssertionError: x' },
-    ).ok).toBe(false)
-  })
-
-  it('classifies a run by its reported counts', () => {
+  it('classifies a run by its reported counts (JSON and text)', () => {
+    expect(classifyTestRun(1, RED_JSON)).toMatchObject({ usable: true, failed: 1, passedCount: 0, skipped: 0, passed: false })
+    expect(classifyTestRun(0, GREEN_JSON)).toMatchObject({ usable: true, passed: true, failed: 0 })
     expect(classifyTestRun(1, 'Tests  2 failed | 3 passed (5)')).toMatchObject({ usable: true, failed: 2, passedCount: 3, passed: false })
-    expect(classifyTestRun(0, 'Tests  5 passed (5)')).toMatchObject({ usable: true, passed: true, failed: 0 })
     expect(classifyTestRun(1, 'error TS1005: expected').usable).toBe(false)
   })
 
@@ -199,7 +254,47 @@ describe('T-104 — red→green evidence (D-047)', () => {
   })
 })
 
-describe('T-105 — the loop proves red first and does not fake the build (D-047)', () => {
+describe('T-104b — post-diff self-review and citation validation (CP013/CP014)', () => {
+  const DIFF = [
+    'diff --git a/src/main/services/greet.ts b/src/main/services/greet.ts',
+    '--- a/src/main/services/greet.ts',
+    '+++ b/src/main/services/greet.ts',
+    '@@ -1 +1 @@',
+    '-export const greet = (n: string) => `hi ${n}`',
+    '+export const greet = (n: string) => `hello ${n}`',
+  ].join('\n')
+
+  it('blocks a diff that actually touches a protected file, whatever the proposed edit list said', () => {
+    const r = selfReview({ diff: DIFF, changedFiles: ['src/main/services/greet.ts', 'src/main/services/risk/orders.ts'], citations: [], inspected: [], redProven: true, testsPassed: true, buildPassed: true, verified: true })
+    expect(r.blocked).toBe(true)
+    expect(r.findings.some(f => f.area === 'security' && f.severity === 'block')).toBe(true)
+  })
+
+  it('keeps only citations to files actually inspected, and does not block on unverified ones', () => {
+    const r = selfReview({
+      diff: DIFF, changedFiles: ['src/main/services/greet.ts'],
+      citations: ['src/main/services/greet.ts:1', 'src/main/services/imaginary.ts:9'],
+      inspected: ['src/main/services/greet.ts', 'src/main/services/other.ts'],
+      redProven: true, testsPassed: true, buildPassed: true, verified: true,
+    })
+    expect(r.verifiedCitations).toEqual(['src/main/services/greet.ts:1'])
+    expect(r.unverifiedCitations).toEqual(['src/main/services/imaginary.ts:9'])
+    expect(r.blocked).toBe(false)
+  })
+
+  it('blocks when a verified change was not actually proven red→green or broke the suite', () => {
+    expect(selfReview({ diff: DIFF, changedFiles: ['src/main/services/greet.ts'], citations: [], inspected: [], redProven: false, testsPassed: true, buildPassed: true, verified: true }).blocked).toBe(true)
+    expect(selfReview({ diff: DIFF, changedFiles: ['src/main/services/greet.ts'], citations: [], inspected: [], redProven: true, testsPassed: false, buildPassed: true, verified: true }).blocked).toBe(true)
+    // Proposal-only (unverified) is a note, not a block — it just is not installable.
+    expect(selfReview({ diff: DIFF, changedFiles: ['src/main/services/greet.ts'], citations: [], inspected: [], redProven: null, testsPassed: null, buildPassed: null, verified: false }).blocked).toBe(false)
+  })
+
+  it('lists the files a patch touches', () => {
+    expect(filesInPatch(DIFF)).toEqual(['src/main/services/greet.ts'])
+  })
+})
+
+describe('T-105 — the loop proves red first and does not fake the build (CP013/CP014)', () => {
   it('fails the run when the pre-approval build fails, and records buildPassed=false', async () => {
     const { loop } = makeLoop(seedProject(), { mainBuildFails: true })
     await expect(loop.run(GOAL)).rejects.toThrow(/did not build/)
@@ -213,19 +308,38 @@ describe('T-105 — the loop proves red first and does not fake the build (D-047
     await expect(loop.run(GOAL)).rejects.toThrow(/did not reproduce|reproduce a defect/)
     expect(loop.state().history[0].redProven).not.toBe(true)
   }, 60_000)
+
+  it('stays PROPOSAL-ONLY and refuses to execute when no OS-enforced containment is configured', async () => {
+    const prev = process.env.GOGA_SELFDEV_SANDBOX_CMD
+    delete process.env.GOGA_SELFDEV_SANDBOX_CMD
+    try {
+      const { loop } = makeLoop(seedProject(), { noContainment: true })
+      const run = await loop.run(GOAL)
+      expect(run.stage).toBe('proposal-only')
+      expect(run.verified).toBe(false)
+      expect(run.redProven).toBeNull()
+      expect(run.diff).toMatch(FIXED)                 // a reviewable diff was still produced
+      expect(loop.approvalToken()).toBeNull()          // nothing installable
+      await expect(loop.install(undefined, { runId: run.id, patchHash: run.patchHash!, baselineCommit: run.baselineCommit })).rejects.toThrow(/no proved change/)
+    } finally {
+      if (prev === undefined) delete process.env.GOGA_SELFDEV_SANDBOX_CMD; else process.env.GOGA_SELFDEV_SANDBOX_CMD = prev
+    }
+  }, 60_000)
 })
 
-describe('T-091 — the full self-development workflow on a seeded defect', () => {
+describe('T-091 — the full self-development workflow on a seeded defect (CP014)', () => {
   it('reproduces, fixes, verifies, binds the approval, and installs only the exact approved change', async () => {
     const root = seedProject()
     const { loop } = makeLoop(root)
     const run = await loop.run(GOAL)
 
-    // Reproduced (red), fixed (green), evidence captured, built for real, waiting for approval.
     expect(run.stage).toBe('awaiting')
+    expect(run.verified).toBe(true)
+    expect(run.containment).toMatch(/sandbox/)
     expect(run.redProven).toBe(true)
     expect(run.buildPassed).toBe(true)
     expect(run.testsPassed).toBe(true)
+    expect(run.selfReview?.blocked).toBe(false)
     expect(run.evidence?.regressionTest).toMatch(/greet-reg\.test\.ts$/)
     expect(run.evidence?.citations.length).toBeGreaterThan(0)
     expect(run.evidence?.baselineCommit).toBeTruthy()
@@ -235,6 +349,8 @@ describe('T-091 — the full self-development workflow on a seeded defect', () =
     const token = loop.approvalToken()!
     expect(token.patchHash).toBe(run.patchHash)
 
+    // A MISSING token fails closed (every installation route needs explicit owner approval).
+    await expect(loop.install(undefined, undefined)).rejects.toThrow(/approval token|explicit approval/)
     // A changed/unshown approval is rejected.
     await expect(loop.install(undefined, { ...token, patchHash: 'deadbeef' })).rejects.toThrow(/earlier version|changed/)
     await expect(loop.install(undefined, { ...token, runId: 'someone-else' })).rejects.toThrow(/different change/)
@@ -250,7 +366,7 @@ describe('T-091 — the full self-development workflow on a seeded defect', () =
   }, 90_000)
 })
 
-describe('T-106 — approval integrity and verified rollback (D-048)', () => {
+describe('T-106 — approval integrity and verified rollback (CP014)', () => {
   async function awaiting(opts: Opts = {}) {
     const root = seedProject()
     const { loop, workRoot } = makeLoop(root, opts)
@@ -258,6 +374,19 @@ describe('T-106 — approval integrity and verified rollback (D-048)', () => {
     expect(run.stage).toBe('awaiting')
     return { root, loop, workRoot, run, token: loop.approvalToken()! }
   }
+
+  it('is the ONE shared gate: missing/mismatched/stale/tampered/consumed all fail closed', () => {
+    const base = { runId: 'r1', patchHash: 'h1', baselineCommit: 'b1', onDiskHash: 'h1', currentHead: 'b1', consumed: false }
+    expect(installRefusal(null, { runId: 'r1', patchHash: 'h1', baselineCommit: 'b1' })).toMatch(/no proved change/)
+    expect(installRefusal(base, undefined)).toMatch(/approval token|explicit approval/)
+    expect(installRefusal(base, { runId: 'other', patchHash: 'h1', baselineCommit: 'b1' })).toMatch(/different change/)
+    expect(installRefusal(base, { runId: 'r1', patchHash: 'h2', baselineCommit: 'b1' })).toMatch(/earlier version/)
+    expect(installRefusal(base, { runId: 'r1', patchHash: 'h1', baselineCommit: 'b2' })).toMatch(/different baseline/)
+    expect(installRefusal({ ...base, onDiskHash: 'tampered' }, { runId: 'r1', patchHash: 'h1', baselineCommit: 'b1' })).toMatch(/no longer matches/)
+    expect(installRefusal({ ...base, currentHead: 'moved' }, { runId: 'r1', patchHash: 'h1', baselineCommit: 'b1' })).toMatch(/changed since/)
+    expect(installRefusal({ ...base, consumed: true }, { runId: 'r1', patchHash: 'h1', baselineCommit: 'b1' })).toMatch(/already used/)
+    expect(installRefusal(base, { runId: 'r1', patchHash: 'h1', baselineCommit: 'b1' })).toBeNull()
+  })
 
   it('rejects a stale approval given against a different baseline', async () => {
     const { loop, token } = await awaiting()
@@ -279,7 +408,6 @@ describe('T-106 — approval integrity and verified rollback (D-048)', () => {
 
   it('rolls back a failed install reverting ONLY its change, keeps unrelated edits, and verifies the restore', async () => {
     const { root, loop, token } = await awaiting({ buildFails: true })
-    // An unrelated, uncommitted user edit to a file the change does not touch.
     const userEdit = 'export const other = 2 // my work in progress\n'
     fs.writeFileSync(path.join(root, 'src/main/services/other.ts'), userEdit)
 
@@ -288,13 +416,10 @@ describe('T-106 — approval integrity and verified rollback (D-048)', () => {
     const rolled = loop.state().current!
     expect(rolled.stage).toBe('rolled-back')
     expect(rolled.restoreVerified).toBe(true)
-    // The change was reverted — the defect file is back to the buggy baseline, the test is gone.
-    expect(fs.readFileSync(path.join(root, 'src/main/services/greet.ts'), 'utf8')).toBe(BUG)
-    expect(fs.existsSync(path.join(root, 'src/main/services/__tests__/greet-reg.test.ts'))).toBe(false)
-    // The unrelated user edit survived the rollback.
-    expect(fs.readFileSync(path.join(root, 'src/main/services/other.ts'), 'utf8')).toBe(userEdit)
-    // The consumed approval cannot be reused.
-    expect(loop.approvalToken()).toBeNull()
+    expect(fs.readFileSync(path.join(root, 'src/main/services/greet.ts'), 'utf8')).toBe(BUG)       // change reverted
+    expect(fs.existsSync(path.join(root, 'src/main/services/__tests__/greet-reg.test.ts'))).toBe(false)   // created file removed
+    expect(fs.readFileSync(path.join(root, 'src/main/services/other.ts'), 'utf8')).toBe(userEdit)  // unrelated edit kept
+    expect(loop.approvalToken()).toBeNull()                                                         // consumed
   }, 90_000)
 
   it('binds the patch hash to the proved diff', async () => {
