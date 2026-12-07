@@ -8,3 +8,4 @@
 export * from './units'
 export * from './circuits'
 export * from './lab'
+export * from './digital'

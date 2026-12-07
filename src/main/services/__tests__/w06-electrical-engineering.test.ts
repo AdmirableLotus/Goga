@@ -141,3 +141,125 @@ describe('W-06 the lab — trusted, reproducible, tamper-evident (reuses the W-0
     }
   })
 })
+
+import {
+  simulateRcStep as rcStep, simulateRcDischarge, simulateRlcStep, resistorNetwork, seriesKirchhoff,
+  rcStepConvergence, MAX_STEPS,
+} from '../eelab/circuits'
+import {
+  gates, truthTable, halfAdder, fullAdder, rippleAdd, binaryAdd, bitsToUint, uintToBits,
+  MAX_TT_INPUTS, MAX_BITS, type Bit,
+} from '../eelab/digital'
+
+// ── CP-021 circuit robustness (defects 1–5) ───────────────────────────────────────────────────────
+describe('W-06 CP-021 circuit robustness', () => {
+  it('enforces a maximum step count (resource limit)', () => {
+    // tau = 1e6 s (so dt is stable), tEnd/dt = 1e9 steps > MAX_STEPS → refused.
+    expect(() => rcStep({ vin: 5, r: 1e6, c: 1, tEnd: 1, dt: 1e-9 })).toThrow(/over the limit/)
+    expect(MAX_STEPS).toBeGreaterThan(0)
+  })
+
+  it('refuses an unstable forward-Euler step (dt >= 2·RC)', () => {
+    // tau = 1e-3; dt = 3e-3 >= 2·tau and < tEnd → unstable → refused.
+    expect(() => rcStep({ vin: 5, r: 1_000, c: 1e-6, tEnd: 1e-2, dt: 3e-3 })).toThrow(/unstable/)
+  })
+
+  it('reaches the EXACT requested endpoint even when tEnd is not a multiple of dt', () => {
+    const r = rcStep({ vin: 5, r: 1e4, c: 1e-6, tEnd: 1e-2, dt: 3e-3 })   // tau=1e-2, stable; 1e-2/3e-3 not integer
+    expect(r.samples[r.samples.length - 1].t).toBeCloseTo(1e-2, 15)
+    expect(r.finalNumeric).toBe(r.samples[r.samples.length - 1].vNumeric)
+  })
+
+  it('validates derived values (all finite)', () => {
+    const r = rcStep({ vin: 5, r: 1_000, c: 1e-6, tEnd: 5e-3, dt: 1e-5 })
+    expect(Number.isFinite(r.tau)).toBe(true)
+    expect(r.samples.every(s => Number.isFinite(s.vNumeric) && Number.isFinite(s.vAnalytic))).toBe(true)
+    expect(Number.isFinite(r.maxError)).toBe(true)
+  })
+
+  it('converges as the time step decreases', () => {
+    const conv = rcStepConvergence({ vin: 5, r: 1_000, c: 1e-6, tEnd: 5e-3 }, [1e-3, 5e-4, 1e-4, 1e-5])
+    for (let i = 1; i < conv.length; i++) expect(conv[i].maxError).toBeLessThan(conv[i - 1].maxError)
+  })
+})
+
+// ── CP-021 new circuits (defects 6–7) vs analytical references ────────────────────────────────────
+describe('W-06 CP-021 resistor networks, Kirchhoff, RC discharge, RLC', () => {
+  it('resistor networks (series & parallel) match the analytical reference', () => {
+    const s = resistorNetwork({ mode: 'series', resistors: [100, 220, 330] })
+    expect(s.equivalent).toBeCloseTo(650, 9)
+    expect(s.error).toBeLessThan(1e-9)
+    const p = resistorNetwork({ mode: 'parallel', resistors: [1_000, 1_000] })
+    expect(p.equivalent).toBeCloseTo(500, 9)
+    expect(p.error).toBeLessThan(1e-9)
+  })
+
+  it("Kirchhoff's voltage law holds for a series loop (KVL residual ~ 0)", () => {
+    const k = seriesKirchhoff({ vin: 12, resistors: [1_000, 2_000, 3_000] })
+    expect(k.current).toBeCloseTo(12 / 6_000, 15)
+    expect(Math.abs(k.kvlResidual)).toBeLessThan(1e-9)
+    expect(k.drops.reduce((a, d) => a + d, 0)).toBeCloseTo(12, 9)
+  })
+
+  it('RC discharge decays toward 0 and matches the analytical exponential', () => {
+    const d = simulateRcDischarge({ v0: 5, r: 1_000, c: 1e-6, tEnd: 5e-3, dt: 1e-6 })   // tau=1ms
+    expect(d.finalAnalytic).toBeCloseTo(5 * Math.exp(-5), 6)
+    expect(d.finalNumeric).toBeCloseTo(d.finalAnalytic, 2)
+    expect(d.maxError).toBeLessThan(0.02)
+  })
+
+  it('series RLC step (underdamped & overdamped) matches the analytical reference', () => {
+    const under = simulateRlcStep({ vin: 1, r: 20, l: 1e-3, c: 1e-6, tEnd: 5e-4, dt: 1e-7 })
+    expect(under.damping).toBe('underdamped')
+    expect(under.maxError).toBeLessThan(0.1)
+    // Overdamped: the fast pole ≈ 2α is large, so a small, eigenvalue-stable dt is required.
+    const over = simulateRlcStep({ vin: 1, r: 5_000, l: 1e-3, c: 1e-6, tEnd: 5e-3, dt: 2e-8 })
+    expect(over.damping).toBe('overdamped')
+    expect(over.maxError).toBeLessThan(0.1)
+    // An eigenvalue-unstable dt for the same overdamped circuit is refused.
+    expect(() => simulateRlcStep({ vin: 1, r: 5_000, l: 1e-3, c: 1e-6, tEnd: 5e-3, dt: 1e-6 })).toThrow(/stable RLC/)
+  })
+})
+
+// ── Bounded digital-logic laboratory ──────────────────────────────────────────────────────────────
+describe('W-06 digital logic — gates, truth tables, adders, binary arithmetic', () => {
+  it('Boolean gates compute correctly', () => {
+    expect([gates.and(1, 1), gates.and(1, 0)]).toEqual([1, 0])
+    expect([gates.or(0, 0), gates.or(0, 1)]).toEqual([0, 1])
+    expect([gates.xor(1, 1), gates.xor(1, 0)]).toEqual([0, 1])
+    expect([gates.nand(1, 1), gates.nor(0, 0), gates.xnor(1, 1), gates.not(0)]).toEqual([0, 1, 1, 1])
+  })
+
+  it('truth tables enumerate all input combinations and are bounded', () => {
+    const tt = truthTable((a, b) => gates.and(a, b), 2)
+    expect(tt).toHaveLength(4)
+    expect(tt.find(r => r.inputs.join('') === '11')!.output).toBe(1)
+    expect(tt.filter(r => r.output === 1)).toHaveLength(1)
+    expect(() => truthTable(a => a, MAX_TT_INPUTS + 1)).toThrow(/arity/)
+  })
+
+  it('half and full adders are correct', () => {
+    expect(halfAdder(1, 1)).toEqual({ sum: 0, carry: 1 })
+    expect(halfAdder(1, 0)).toEqual({ sum: 1, carry: 0 })
+    expect(fullAdder(1, 1, 1)).toEqual({ sum: 1, carry: 1 })
+    expect(fullAdder(1, 0, 1)).toEqual({ sum: 0, carry: 1 })
+  })
+
+  it('ripple-carry / binary addition matches integer arithmetic, with overflow and bounds', () => {
+    const r = binaryAdd(5, 6, 4)   // 0101 + 0110 = 1011 = 11
+    expect(r.sum).toBe(11)
+    expect(r.analyticalSum).toBe(11)
+    expect(r.error).toBe(0)
+    expect(r.overflow).toBe(false)
+    const ov = binaryAdd(15, 1, 4)  // 1111 + 0001 → wraps to 0, carry out
+    expect(ov.sum).toBe(0)
+    expect(ov.overflow).toBe(true)
+    expect(ov.analyticalSum).toBe(0)
+    // bits round-trip and bounds.
+    const bits: Bit[] = uintToBits(13, 4)
+    expect(bitsToUint(bits)).toBe(13)
+    expect(rippleAdd(uintToBits(3, 4), uintToBits(4, 4)).sum).toEqual(uintToBits(7, 4))
+    expect(() => uintToBits(16, 4)).toThrow(/does not fit/)
+    expect(() => uintToBits(1, MAX_BITS + 1)).toThrow(/width/)
+  })
+})

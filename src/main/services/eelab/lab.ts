@@ -1,6 +1,11 @@
 import crypto from 'crypto'
 import { exactHash } from '../seclab/evidence'
-import { resistorDivider, simulateRcStep, type ResistorDividerInput, type ResistorDividerResult, type RcStepInput, type RcStepResult } from './circuits'
+import {
+  resistorDivider, simulateRcStep, simulateRcDischarge, simulateRlcStep, resistorNetwork, seriesKirchhoff,
+  type ResistorDividerInput, type ResistorDividerResult, type RcStepInput, type RcResult,
+  type RcDischargeInput, type RlcStepInput, type RlcStepResult, type ResistorNetworkInput, type ResistorNetworkResult,
+  type SeriesKirchhoffInput, type SeriesKirchhoffResult,
+} from './circuits'
 
 /**
  * W-06: the electrical-engineering laboratory — the same trusted, offline, reproducible evidence
@@ -128,12 +133,42 @@ export const resistorDividerModule: SimModule<ResistorDividerInput, ResistorDivi
   simulate: (input: ResistorDividerInput) => { const payload = resistorDivider(input); return { payload, error: payload.error } },
 })
 
-export const rcStepModule: SimModule<RcStepInput, RcStepResult> = registerSimModule({
+export const rcStepModule: SimModule<RcStepInput, RcResult> = registerSimModule({
   kind: 'rc-step',
   title: 'RC step response',
   tolerance: 0.05,   // forward-Euler vs analytical, in volts — tighten by using a smaller dt
   simulate: (input: RcStepInput) => { const payload = simulateRcStep(input); return { payload, error: payload.maxError } },
 })
 
+export const rcDischargeModule: SimModule<RcDischargeInput, RcResult> = registerSimModule({
+  kind: 'rc-discharge',
+  title: 'RC discharge response',
+  tolerance: 0.05,
+  simulate: (input: RcDischargeInput) => { const payload = simulateRcDischarge(input); return { payload, error: payload.maxError } },
+})
+
+export const rlcStepModule: SimModule<RlcStepInput, RlcStepResult> = registerSimModule({
+  kind: 'rlc-step',
+  title: 'Series RLC step response',
+  tolerance: 0.1,
+  simulate: (input: RlcStepInput) => { const payload = simulateRlcStep(input); return { payload, error: payload.maxError } },
+})
+
+export const resistorNetworkModule: SimModule<ResistorNetworkInput, ResistorNetworkResult> = registerSimModule({
+  kind: 'resistor-network',
+  title: 'Resistor network (series/parallel)',
+  tolerance: 1e-9,
+  simulate: (input: ResistorNetworkInput) => { const payload = resistorNetwork(input); return { payload, error: payload.error } },
+})
+
+export const seriesKirchhoffModule: SimModule<SeriesKirchhoffInput, SeriesKirchhoffResult> = registerSimModule({
+  kind: 'series-kirchhoff',
+  title: "Kirchhoff's laws (series loop)",
+  tolerance: 1e-9,
+  simulate: (input: SeriesKirchhoffInput) => { const payload = seriesKirchhoff(input); return { payload, error: Math.max(payload.error, Math.abs(payload.kvlResidual)) } },
+})
+
 /** The simulation modules available in the EE lab today. */
-export const EE_MODULES: SimModule<any, any>[] = [resistorDividerModule, rcStepModule]
+export const EE_MODULES: SimModule<any, any>[] = [
+  resistorDividerModule, rcStepModule, rcDischargeModule, rlcStepModule, resistorNetworkModule, seriesKirchhoffModule,
+]
