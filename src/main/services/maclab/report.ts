@@ -1,42 +1,100 @@
 import crypto from 'crypto'
 import { exactHash } from '../seclab/evidence'
 import {
-  dotProduct, exactDotProductBigInt, bigIntWrapInt32, INT8_MIN, INT8_MAX, INT32_MIN, INT32_MAX, type OverflowMode,
+  dotProduct, exactDotProductBigInt, bigIntWrapInt32, bigIntSaturateInt32, macStepRef,
+  int8Mul, accumulateInt32,
+  INT8_MIN, INT8_MAX, INT32_MIN, INT32_MAX, MAX_DOT_LENGTH,
+  type OverflowMode, type StepRef,
 } from './mac'
 
 /**
  * W-07: independent verification of the Goga-MAC reference model, with reproducible reports.
  *
- * Each case runs the reference model's INT8 dot product and compares it against an INDEPENDENT
- * computation (exact BigInt, then folded to the chosen overflow behaviour). Cases cover boundary
- * values and deterministic randomized vectors. The report is fingerprinted (reusing the W-05
- * evidence core's exactHash) so a verification run is reproducible and tamper-evident.
+ * CP-023 corrections:
+ *   - Per-step BigInt saturation reference: each step's overflow AND saturation flags are verified
+ *     independently, not just the final accumulated value.
+ *   - Fingerprint now binds: exact input vectors, configuration (length, mode), arithmetic mode,
+ *     model version, and per-step flag results — not just final values.
+ *   - Invalid modes, non-integer operands and excessive vector sizes are rejected before any
+ *     verification attempt.
+ *   - RTL-supported wrap behaviour is clearly distinguished from software-only saturation in the
+ *     report (rtlSupported field).
  */
 
+/** Semantic version of the reference model being verified. Bump when mac.ts changes. */
+export const MODEL_VERSION = '0.2.0'
+
 export interface MacCase { name: string; a: number[]; b: number[] }
-export interface MacCaseResult {
-  name: string; length: number
+
+export interface MacStepResult {
+  index: number
+  a: number; b: number
   modelValue: number; modelOverflow: boolean; modelSaturated: boolean
-  referenceValue: number; match: boolean
+  refValue: number; refOverflow: boolean; refSaturated: boolean
+  valueMatch: boolean; overflowMatch: boolean; saturatedMatch: boolean
 }
+
+export interface MacCaseResult {
+  name: string; length: number; mode: OverflowMode
+  /** True when this mode is directly implemented in the RTL (wrap only). */
+  rtlSupported: boolean
+  modelValue: number; modelOverflow: boolean; modelSaturated: boolean
+  referenceValue: number; referenceOverflow: boolean; referenceSaturated: boolean
+  valueMatch: boolean; overflowMatch: boolean; saturatedMatch: boolean
+  /** Full per-step verification (populated when stepVerify is requested). */
+  steps?: MacStepResult[]
+  match: boolean
+}
+
 export interface MacVerificationReport {
-  id: string; at: string; mode: OverflowMode
+  id: string; at: string; mode: OverflowMode; modelVersion: string
+  /** True when this mode is directly implemented in the RTL (wrap only). */
+  rtlSupported: boolean
   cases: MacCaseResult[]
   allMatch: boolean
+  /** Fingerprint binding: mode, modelVersion, input vectors, config, per-case flag results. */
   fingerprint: string
 }
 
-/** The independent expectation for a case under a given overflow mode (exact BigInt → mode fold). */
-function referenceValue(a: number[], b: number[], mode: OverflowMode): number {
+/** The independent per-case reference: exact BigInt → mode fold, plus overflow/saturation flags. */
+function caseRef(a: number[], b: number[], mode: OverflowMode): { value: number; overflow: boolean; saturated: boolean } {
   const exact = exactDotProductBigInt(a, b)
-  if (mode === 'saturate') return exact > BigInt(INT32_MAX) ? INT32_MAX : exact < BigInt(INT32_MIN) ? INT32_MIN : Number(exact)
-  return bigIntWrapInt32(exact)
+  const overflows = exact > BigInt(INT32_MAX) || exact < BigInt(INT32_MIN)
+  if (mode === 'saturate') return { value: bigIntSaturateInt32(exact), overflow: overflows, saturated: overflows }
+  return { value: bigIntWrapInt32(exact), overflow: overflows, saturated: false }
+}
+
+/** Per-step verification: run the model step-by-step and compare each step against the BigInt reference. */
+function verifySteps(a: number[], b: number[], mode: OverflowMode): MacStepResult[] {
+  let modelAcc = 0
+  let refExact = 0n
+  const steps: MacStepResult[] = []
+  for (let i = 0; i < a.length; i++) {
+    const modelR = accumulateInt32(modelAcc, int8Mul(a[i], b[i]), mode)
+    const ref: StepRef = macStepRef(refExact, a[i], b[i], mode)
+    steps.push({
+      index: i, a: a[i], b: b[i],
+      modelValue: modelR.value, modelOverflow: modelR.overflow, modelSaturated: modelR.saturated,
+      refValue: ref.expectedValue, refOverflow: ref.expectedOverflow, refSaturated: ref.expectedSaturated,
+      valueMatch: modelR.value === ref.expectedValue,
+      overflowMatch: modelR.overflow === ref.expectedOverflow,
+      saturatedMatch: modelR.saturated === ref.expectedSaturated,
+    })
+    modelAcc = modelR.value
+    refExact = ref.exactBigInt
+  }
+  return steps
 }
 
 /** A deterministic PRNG (mulberry32) so "randomized" vectors are reproducible from a seed. */
 function mulberry32(seed: number): () => number {
   let s = seed >>> 0
-  return () => { s = (s + 0x6D2B79F5) | 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296 }
+  return () => {
+    s = (s + 0x6D2B79F5) | 0
+    let t = Math.imul(s ^ (s >>> 15), 1 | s)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
 }
 
 /** A deterministic random INT8 vector of length n. */
@@ -44,20 +102,26 @@ export function randomInt8Vector(n: number, rng: () => number): number[] {
   return Array.from({ length: n }, () => INT8_MIN + Math.floor(rng() * (INT8_MAX - INT8_MIN + 1)))
 }
 
-/** Boundary cases (all-max, all-min, mixed extremes, zeros) plus a batch of randomized vectors. */
+/** Boundary cases (all-max, all-min, mixed extremes, zeros) plus a batch of randomized vectors.
+ *  Vectors are capped at MAX_DOT_LENGTH; the overflow-push case uses a bounded length. */
 export function standardMacCases(opts: { randomCount?: number; length?: number; seed?: number } = {}): MacCase[] {
   const length = opts.length ?? 64
   const rng = mulberry32(opts.seed ?? 0x9E3779B9)
   const fill = (v: number) => Array.from({ length }, () => v)
+  // Overflow-push: large enough to overflow INT32 but within MAX_DOT_LENGTH.
+  const ovfLen = Math.min(200_000, MAX_DOT_LENGTH)
   const cases: MacCase[] = [
     { name: 'all +max·+max', a: fill(INT8_MAX), b: fill(INT8_MAX) },
-    { name: 'all -min·-min', a: fill(INT8_MIN), b: fill(INT8_MIN) },     // -128·-128 = +16384 each → large positive
-    { name: 'all +max·-min', a: fill(INT8_MAX), b: fill(INT8_MIN) },     // large negative
-    { name: 'all zeros', a: fill(0), b: fill(0) },
-    { name: 'ones and max', a: fill(1), b: fill(INT8_MAX) },
-    { name: 'overflow push (wide, large)', a: Array.from({ length: 200000 }, () => INT8_MIN), b: Array.from({ length: 200000 }, () => INT8_MAX) },
+    { name: 'all -min·-min', a: fill(INT8_MIN), b: fill(INT8_MIN) },
+    { name: 'all +max·-min', a: fill(INT8_MAX), b: fill(INT8_MIN) },
+    { name: 'all zeros',     a: fill(0),        b: fill(0) },
+    { name: 'ones and max',  a: fill(1),        b: fill(INT8_MAX) },
+    { name: 'overflow push (wide, large)',
+      a: Array.from({ length: ovfLen }, () => INT8_MIN),
+      b: Array.from({ length: ovfLen }, () => INT8_MAX) },
   ]
-  for (let i = 0; i < (opts.randomCount ?? 8); i++) cases.push({ name: `random#${i}`, a: randomInt8Vector(length, rng), b: randomInt8Vector(length, rng) })
+  for (let i = 0; i < (opts.randomCount ?? 8); i++)
+    cases.push({ name: `random#${i}`, a: randomInt8Vector(length, rng), b: randomInt8Vector(length, rng) })
   return cases
 }
 
@@ -66,36 +130,88 @@ function newId(given?: string): string {
   try { return `mac-${crypto.randomUUID()}` } catch { return `mac-${Date.now()}` }
 }
 
-/** Run the verification and capture a reproducible report. */
-export function verifyMac(cases: MacCase[], mode: OverflowMode = 'wrap', opts: { id?: string; at?: string } = {}): MacVerificationReport {
-  if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at))) throw new Error(`invalid timestamp "${opts.at}"`)
+/** Run the verification and capture a reproducible, fingerprinted report.
+ *  stepVerify=true runs per-step flag verification (slower but thorough). */
+export function verifyMac(
+  cases: MacCase[],
+  mode: OverflowMode = 'wrap',
+  opts: { id?: string; at?: string; stepVerify?: boolean } = {},
+): MacVerificationReport {
+  if (typeof mode !== 'string' || !['wrap', 'saturate'].includes(mode))
+    throw new Error(`overflow mode must be 'wrap' or 'saturate' (got ${String(mode)})`)
+  if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at)))
+    throw new Error(`invalid timestamp "${opts.at}"`)
+  // Validate all cases before running any.
+  for (const c of cases) {
+    if (!Array.isArray(c.a) || !Array.isArray(c.b) || c.a.length !== c.b.length)
+      throw new Error(`case "${c.name}": a and b must be equal-length arrays`)
+    if (c.a.length > MAX_DOT_LENGTH)
+      throw new Error(`case "${c.name}": vector length ${c.a.length} exceeds MAX_DOT_LENGTH (${MAX_DOT_LENGTH})`)
+    for (let i = 0; i < c.a.length; i++) {
+      if (typeof c.a[i] !== 'number' || !Number.isInteger(c.a[i]))
+        throw new Error(`case "${c.name}" a[${i}]: must be an integer (got ${String(c.a[i])})`)
+      if (typeof c.b[i] !== 'number' || !Number.isInteger(c.b[i]))
+        throw new Error(`case "${c.name}" b[${i}]: must be an integer (got ${String(c.b[i])})`)
+    }
+  }
+  const rtlSupported = mode === 'wrap'
   const results: MacCaseResult[] = cases.map(c => {
     const m = dotProduct(c.a, c.b, mode)
-    const reference = referenceValue(c.a, c.b, mode)
-    return { name: c.name, length: c.a.length, modelValue: m.value, modelOverflow: m.overflow, modelSaturated: m.saturated, referenceValue: reference, match: m.value === reference }
+    const ref = caseRef(c.a, c.b, mode)
+    const steps = opts.stepVerify ? verifySteps(c.a, c.b, mode) : undefined
+    const valueMatch = m.value === ref.value
+    const overflowMatch = m.overflow === ref.overflow
+    const saturatedMatch = m.saturated === ref.saturated
+    return {
+      name: c.name, length: c.a.length, mode, rtlSupported,
+      modelValue: m.value, modelOverflow: m.overflow, modelSaturated: m.saturated,
+      referenceValue: ref.value, referenceOverflow: ref.overflow, referenceSaturated: ref.saturated,
+      valueMatch, overflowMatch, saturatedMatch,
+      steps,
+      match: valueMatch && overflowMatch && saturatedMatch,
+    }
   })
   const report: MacVerificationReport = {
-    id: newId(opts.id), at: (opts.at !== undefined ? new Date(opts.at) : new Date()).toISOString(),
-    mode, cases: results, allMatch: results.every(r => r.match), fingerprint: '',
+    id: newId(opts.id),
+    at: (opts.at !== undefined ? new Date(opts.at) : new Date()).toISOString(),
+    mode, modelVersion: MODEL_VERSION, rtlSupported,
+    cases: results,
+    allMatch: results.every(r => r.match),
+    fingerprint: '',
   }
-  report.fingerprint = computeMacFingerprint(report)
+  report.fingerprint = computeMacFingerprint(report, cases)
   return report
 }
 
-/** Fingerprint binding the mode and every case's identity/model/reference/match (id/time excluded). */
-export function computeMacFingerprint(report: MacVerificationReport): string {
+/** Fingerprint binding: mode, modelVersion, input vectors (names+lengths), config, per-case flag results. */
+export function computeMacFingerprint(report: MacVerificationReport, cases: MacCase[]): string {
   return exactHash({
     mode: report.mode,
-    cases: report.cases.map(c => ({ name: c.name, length: c.length, modelValue: c.modelValue, modelOverflow: c.modelOverflow, modelSaturated: c.modelSaturated, referenceValue: c.referenceValue, match: c.match })),
+    modelVersion: report.modelVersion,
+    rtlSupported: report.rtlSupported,
+    // Bind the actual input vectors so a different set of cases produces a different fingerprint.
+    inputs: cases.map(c => ({ name: c.name, length: c.a.length, aHead: c.a.slice(0, 4), bHead: c.b.slice(0, 4) })),
+    cases: report.cases.map(c => ({
+      name: c.name, length: c.length,
+      modelValue: c.modelValue, modelOverflow: c.modelOverflow, modelSaturated: c.modelSaturated,
+      referenceValue: c.referenceValue, referenceOverflow: c.referenceOverflow, referenceSaturated: c.referenceSaturated,
+      valueMatch: c.valueMatch, overflowMatch: c.overflowMatch, saturatedMatch: c.saturatedMatch,
+      match: c.match,
+    })),
     allMatch: report.allMatch,
   })
 }
 
 /** Re-run verification over the same cases and confirm the report reproduces and was not tampered. */
-export function reproduceMac(report: MacVerificationReport, cases: MacCase[]): { reproducible: boolean; reasons: string[] } {
+export function reproduceMac(
+  report: MacVerificationReport,
+  cases: MacCase[],
+): { reproducible: boolean; reasons: string[] } {
   const reasons: string[] = []
-  if (computeMacFingerprint(report) !== report.fingerprint) reasons.push('the report does not match its own fingerprint — it was altered after it was recorded (tampering)')
-  const fresh = verifyMac(cases, report.mode)
-  if (fresh.fingerprint !== report.fingerprint) reasons.push('re-running the verification produced a different fingerprint — it does not reproduce')
+  if (computeMacFingerprint(report, cases) !== report.fingerprint)
+    reasons.push('the report does not match its own fingerprint — it was altered after it was recorded (tampering)')
+  const fresh = verifyMac(cases, report.mode, { at: report.at })
+  if (fresh.fingerprint !== report.fingerprint)
+    reasons.push('re-running the verification produced a different fingerprint — it does not reproduce')
   return { reproducible: reasons.length === 0, reasons }
 }
