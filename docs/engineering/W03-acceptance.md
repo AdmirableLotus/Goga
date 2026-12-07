@@ -176,6 +176,99 @@ unrelated edit, `restoreVerified=true`).
 > end-to-end VERIFIED run (real model + a real OS sandbox) remains the owner-supervised acceptance
 > step, not yet performed.
 
+## Fifth-round corrections — strict evidence gate + truncation handling + the honest OS-isolation blocker (2026-12-06)
+
+**W-03 — the regression evidence gate is now strict (`redgreen.ts`, `buildRegressionReport`).**
+
+- **Structured-only.** A regression report verifies only when BOTH runs produced a parseable
+  machine-readable JSON report (`structuredEvidence`). Text-only output, and mixed JSON/free-text
+  output the parser cannot turn into a clean report, are rejected. The text fallback that
+  `classifyTestRun` keeps for informational use can no longer, on its own, verify a regression.
+- **Declared totals must reconcile.** `countsReconcile` requires each run's declared
+  `numTotal/Failed/Passed/Pending/Todo` to equal the actual per-status case counts, and every
+  executed case to carry an identity. A report that claims one failure but shows a passing case, or
+  claims two tests but names one, does not reconcile.
+- **Assertion evidence inside the failing record.** The proof of a genuine assertion failure must
+  come from the failing case's OWN `failureMessages`, not from arbitrary surrounding output. A
+  runtime exception inside that record (or anywhere in the red output) disqualifies it.
+- **Four independent negative cases (T-104d):** text-only evidence; mixed JSON + runtime-crash;
+  declared totals disagreeing with actual counts/statuses; assertion evidence only in arbitrary
+  output. All four are rejected. All previous acceptance tests were re-run and pass.
+
+**T-091 — truncated model output is handled (`loop.ts`).**
+
+- `testCompletenessProblem(content)` — a pure, pre-execution check — rejects a generated test that
+  was cut off at the model's token limit (unbalanced brackets, an unterminated string/comment, no
+  `it()`/`expect()`, or an ending mid-statement). It is not fooled by brackets inside strings,
+  comments or template literals.
+- `obtainCompleteTest` REGENERATES the test (bounded: `TEST_REGEN_ATTEMPTS = 3`), each retry telling
+  the model exactly what was wrong, and throws if still incomplete — so the loop never feeds a
+  half-written test into the red→green proof. Demonstrated end-to-end through the real loop
+  (T-091b): a truncated reply is rejected, a complete one regenerated, and the change proved to
+  `awaiting`; and when the test stays truncated past the bound, the run refuses rather than proceeds.
+
+**The genuine T-091 demonstration and its blocker — reported honestly, not passed on a refusal.**
+
+The owner's rule this round: *do not mark the test passed merely because execution was refused.* The
+lab now reflects that:
+
+- The **genuine, VERIFIED** end-to-end run (real local model + a REAL OS sandbox: inspect →
+  reproduce → run the real regression before/after → verify the build → self-review) is gated on
+  BOTH a reachable model AND `resolveContainment(...) != null`. **On this host that run SKIPS** and
+  is reported as a blocker — it is never counted as a pass.
+- **Blocker, confirmed by probing this host (2026-12-06):** no OS-level isolation is available —
+  Docker is not installed, WSL is not installed, Windows Sandbox is absent (Windows 11 Home), and
+  `GOGA_SELFDEV_SANDBOX_CMD` is unset. So a *verified* self-development run cannot be performed here
+  without weakening the boundary, which was not done.
+- An **evidence-only** real-model run (model present, no isolation) still executes the real
+  `qwen2.5-coder:14b`, records its proposal for the record, and asserts ONLY that the boundary held
+  (nothing proved, nothing installable). It makes no claim the demonstration succeeded.
+- What genuinely passes, independent of any refusal: the truncation→regeneration path (T-091b) and
+  the security boundary (denied access, cancellation, verified rollback).
+
+Evidence-only real-model run (2026-12-06, `qwen2.5-coder:14b`, ~70s, proposal-only — unproven). This
+round the completeness check accepted the model's regression test on the first attempt (it came back
+whole), and the model proposed the correct fix:
+
+```diff
+--- /dev/null
++++ b/src/main/services/__tests__/greet.test.ts
+@@ -0,0 +1,9 @@
++import { describe, expect, it } from 'vitest';
++import { greet } from '../greet';
++
++describe('greet', () => {
++  it('should return the correct greeting', () => {
++    const result = greet('world');
++    expect(result).toBe('hello world');
++  });
++});
+--- a/src/main/services/greet.ts
++++ b/src/main/services/greet.ts
+@@ -1,3 +1,3 @@
+ export function greet(name: string): string {
+-  return `hi ${name}`
++  return `hello ${name}`
+ }
+```
+
+Because no containment was available, the loop did NOT execute this; `verified=false`,
+`approvalToken()` null, `install` fails closed. The model output is good this time, but the model is
+not what is trusted — the verification pipeline and the acceptance gate are.
+
+**To perform the genuine verified run, supply real isolation** (the loop requires it; it does not
+weaken on its absence). Set `GOGA_SELFDEV_SANDBOX_CMD` to a wrapper that runs the given command with
+no network and a throwaway filesystem, e.g. with Docker Desktop installed:
+
+```bat
+rem %CMD% is the command the loop wants to run inside the private copy (mounted read-write at /work).
+set GOGA_SELFDEV_SANDBOX_CMD=docker run --rm --network=none -v %CD%:/work -w /work node:20-alpine sh -lc "%CMD%"
+```
+
+Then `GOGA_SELFDEV_LAB=1 node_modules/.bin/vitest run src/main/services/__tests__/selfdev-lab.live.test.ts`
+runs the genuine verified demonstration instead of skipping it. `GOGA_SELFDEV_ACCEPTED` stays unset,
+so even a fully proved change is held proposal-only until the owner records acceptance.
+
 ## Evidence (local run, exact commands and results — run 2026-12-05)
 
 - `npx tsc -p tsconfig.main.json --noEmit` → exit 0.

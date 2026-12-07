@@ -65,6 +65,8 @@ export interface RegressionReport {
   after: { exitCode: number; failed: number; passed: number; skipped: number }
   /** Case identities (full names) seen; identical across before and after when the reporter gave them. */
   caseIdentities: string[]
+  /** True only when BOTH runs produced a parseable structured (JSON) report — text-only/mixed is rejected. */
+  structuredEvidence: boolean
   /** True only when the red failure is a genuine assertion failure (not a thrown runtime exception). */
   assertionFailureProven: boolean
   /** The assertion-failure message captured as evidence (empty when not proven). */
@@ -75,6 +77,8 @@ export interface RegressionReport {
   identitiesMatch: boolean
   /** True when every executed test carried an identity (no missing case names in a structured report). */
   identitiesComplete: boolean
+  /** True when each run's DECLARED totals match the actual per-status case counts and identities. */
+  countsReconcile: boolean
   countsMatch: boolean
   verified: boolean
   reason: string

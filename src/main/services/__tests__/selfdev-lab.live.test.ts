@@ -5,24 +5,25 @@ import { execFileSync } from 'child_process'
 import { describe, expect, it, vi } from 'vitest'
 
 /**
- * T-091 — GENUINE self-development demonstration (the owner-supervised acceptance step).
+ * T-091 — GENUINE self-development demonstration, and the honest blocker when it cannot be verified.
  *
- * This runs Goga's ACTUAL EvolutionLoop against a disposable, credential-free, seeded software
- * defect, using the REAL local coding model (Ollama / qwen2.5-coder) — no mocked model responses —
- * and real git. It is gated on GOGA_SELFDEV_LAB=1 and a reachable Ollama, so it never runs in the
- * normal suite or CI. Run it with:
+ * The OWNER'S rule for this round: do NOT mark the demonstration "passed" merely because execution
+ * was refused. So the genuine end-to-end run (inspect → reproduce → fix → run the REAL regression
+ * before and after → verify the build → self-review) is gated on BOTH:
+ *   - a reachable local coding model (Ollama / qwen2.5-coder), GOGA_SELFDEV_LAB=1, and
+ *   - genuine OS-enforced isolation being available on this host (resolveContainment != null,
+ *     i.e. GOGA_SELFDEV_SANDBOX_CMD points at a real sandbox such as a Docker/WSL/Windows-Sandbox
+ *     wrapper).
+ * When OS isolation is absent, that demonstration is SKIPPED — reported as a blocker, never as a
+ * green pass. See docs/engineering/W03-acceptance.md for how to supply the sandbox wrapper.
  *
- *   GOGA_SELFDEV_LAB=1 node_modules/.bin/vitest run src/main/services/__tests__/selfdev-lab.live.test.ts
+ * What DOES run here, genuinely, without depending on a refusal:
+ *   • T-091b — truncated model output is regenerated and the change is then proved end-to-end
+ *     through the REAL loop, under an enforced-containment STUB (the toolchain is the fixture, the
+ *     control flow, git, apply and proof are real). This exercises the new bounded-regeneration path.
+ *   • The security boundary — denied access outside the lab, cancellation, and verified rollback.
  *
- * It demonstrates, and returns evidence for:
- *   1. the real model inspecting the code, proposing a correction and writing a regression test;
- *   2. the loop REFUSING to execute model code when no OS-enforced containment is available, so it
- *      stays proposal-only and installs nothing (the designed fail-closed behaviour on this host);
- *   3. denied access outside the laboratory (the shared boundary), cancellation, and verified
- *      rollback — the last on disposable fixtures with an enforced-containment STUB (the toolchain
- *      is stubbed, never the model).
- *
- * It never sets GOGA_SELFDEV_ACCEPTED and never installs into any real project.
+ * Nothing here sets GOGA_SELFDEV_ACCEPTED or installs into any real project.
  */
 
 const LIVE = process.env.GOGA_SELFDEV_LAB === '1'
@@ -33,8 +34,11 @@ const LAB_USER = fs.mkdtempSync(path.join(os.tmpdir(), 'selfdev-lab-user-'))
 vi.mock('electron', () => ({ app: { getPath: () => LAB_USER, getAppPath: () => LAB_USER, isPackaged: false } }))
 vi.mock('../logs', () => ({ LogService: { getInstance: () => ({ info: () => {}, warn: () => {}, error: () => {} }) } }))
 
-import { EvolutionLoop, runCommand as rawRun } from '../evolution/loop'
-import { changeRefusals } from '../evolution/guard'
+import { EvolutionLoop, runCommand as rawRun, testCompletenessProblem } from '../evolution/loop'
+import { changeRefusals, resolveContainment } from '../evolution/guard'
+
+/** Is genuine OS-enforced isolation available right now? Null on a host with no sandbox wrapper. */
+const CONTAINED = resolveContainment(null, rawRun)
 
 const git = (args: string, cwd: string) =>
   execFileSync('git', ['-c', 'user.name=Lab', '-c', 'user.email=lab@lab', '-c', 'core.autocrlf=false', ...args.split(' ')], { cwd, encoding: 'utf8' })
@@ -59,66 +63,150 @@ async function ollamaChat(system: string, user: string, json: boolean): Promise<
 
 const BUG = 'export function greet(name: string): string {\n  return `hi ${name}`\n}\n'
 
-/** A disposable, credential-free lab: a real git repo with ONE harmless seeded defect. */
+/** A disposable, credential-free lab: a real git repo with ONE harmless seeded defect and a pinned
+ *  (offline, echo-only) toolchain manifest. No credentials, no broker access, no network. */
 function seedLab(): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'selfdev-lab-proj-'))
   fs.mkdirSync(path.join(root, 'src/main/services/__tests__'), { recursive: true })
   fs.mkdirSync(path.join(root, 'node_modules'))
   fs.writeFileSync(path.join(root, 'node_modules/keep.txt'), 'keep')
   fs.writeFileSync(path.join(root, 'src/main/services/greet.ts'), BUG)
-  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'lab', scripts: { 'build:main': 'echo m', build: 'echo b' } }))
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'lab', private: true, scripts: { 'build:main': 'echo m', build: 'echo b' } }))
   git('init -q', root); git('add -A', root); git('commit -q -m seed', root)
   return root
 }
 
-const describeLive = LIVE ? describe : describe.skip
+// Vitest JSON-reporter results, with the assertion failure INSIDE the failing case's own record
+// (as the hardened evidence gate now requires).
+const CASE = 'greet > says hello'
+const RED_JSON = JSON.stringify({ numFailedTests: 1, numPassedTests: 0, numPendingTests: 0, numTodoTests: 0, numTotalTests: 1, testResults: [{ assertionResults: [{ fullName: CASE, status: 'failed', failureMessages: ["AssertionError: expected 'hi a' to be 'hello a'"] }] }] })
+const GREEN_JSON = JSON.stringify({ numFailedTests: 0, numPassedTests: 1, numPendingTests: 0, numTodoTests: 0, numTotalTests: 1, testResults: [{ assertionResults: [{ fullName: CASE, status: 'passed', failureMessages: [] }] }] })
 
-describeLive('T-091 live — genuine self-development on a seeded defect (real model, no containment)', () => {
-  it('inspects, proposes a fix + regression test, self-reviews, and WITHHOLDS execution (proposal-only)', async () => {
+/** An enforced-containment STUB toolchain + a real-git router (the fixture used for machinery demos). */
+function stubLoop(root: string, opts: { answers: string[]; buildFails?: boolean; isAccepted?: boolean }) {
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'selfdev-lab-work-'))
+  let reg = 0
+  const toolchain = (cmd: string): { code: number; out: string } => {
+    if (cmd.includes('.test.ts')) { reg++; return reg === 1 ? { code: 1, out: RED_JSON } : { code: 0, out: GREEN_JSON } }
+    if (/vitest run/.test(cmd)) return { code: 0, out: 'Tests  5 passed (5)' }
+    if (/tsc -p/.test(cmd)) return { code: 0, out: '' }
+    if (/npm run build:main/.test(cmd)) return { code: 0, out: 'built' }
+    if (/npm run build\b/.test(cmd)) return opts.buildFails ? { code: 1, out: 'error: install build failed' } : { code: 0, out: 'built' }
+    return { code: 0, out: '' }
+  }
+  const router = (cmd: string, cwd: string, ms: number, sig?: AbortSignal) => /^git\s/.test(cmd) ? rawRun(cmd, cwd, ms, sig) : Promise.resolve(toolchain(cmd))
+  let ai = 0
+  return new EvolutionLoop({
+    projectRoot: root, workRoot,
+    ask: async () => opts.answers[Math.min(ai++, opts.answers.length - 1)],
+    askText: async () => "src/main/services/greet.ts line 2 — returns 'hi' not 'hello'.",
+    status: () => {}, publish: () => {}, hostRun: router,
+    containment: { enforced: true, name: 'lab-stub (fixture)', run: router },
+    isAccepted: () => opts.isAccepted ?? false,
+  })
+}
+
+const FIX = JSON.stringify({ summary: 'Greet with hello.', edits: [{ file: 'src/main/services/greet.ts', find: 'return `hi ${name}`', replace: 'return `hello ${name}`' }] })
+const COMPLETE_TEST = JSON.stringify({ file: 'src/main/services/__tests__/greet-reg.test.ts', content: "import { describe, expect, it } from 'vitest'\nimport { greet } from '../greet'\ndescribe('greet', () => { it('says hello', () => { expect(greet('a')).toBe('hello a') }) })\n" })
+// A reply cut off at the token limit: unclosed braces, no trailing statement.
+const TRUNCATED_TEST = JSON.stringify({ file: 'src/main/services/__tests__/greet-reg.test.ts', content: "import { describe, expect, it } from 'vitest'\nimport { greet } from '../greet'\ndescribe('greet', () => { it('says hello', () => { expect(greet('a')).toBe('hel" })
+
+// ───────────────────────────────────────────────────────────────────────────────────────────────
+// The GENUINE demonstration: only when a real model AND real OS isolation are both present. On a
+// host without a sandbox it SKIPS (a reported blocker), never a pass on a refusal.
+const describeVerified = (LIVE && CONTAINED) ? describe : describe.skip
+
+describeVerified('T-091 — genuine self-development, VERIFIED under real OS isolation', () => {
+  it('inspects, reproduces, fixes, proves red→green, builds, self-reviews — then is held by acceptance', async () => {
     const root = seedLab()
-    const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'selfdev-lab-work-'))
+    const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'selfdev-lab-verified-'))
     const loop = new EvolutionLoop({
       projectRoot: root, workRoot,
       ask: async (s, u) => ollamaChat(s, u, true),
       askText: async (s, u) => ollamaChat(s, u, false),
       status: t => console.log(`[lab] ${t}`),
       publish: () => {},
-      hostRun: rawRun,                 // real git / host
-      containment: null,               // NO OS-enforced isolation on this host
-      isAccepted: () => false,         // acceptance NOT granted
+      hostRun: rawRun,
+      containment: CONTAINED,       // genuine OS-enforced isolation
+      isAccepted: () => false,      // acceptance NOT granted — proposal-only even when fully proved
     })
-
-    let run
-    try {
-      run = await loop.run('greet() returns "hi" but should return "hello" — reproduce and fix it')
-    } catch (err) {
-      // A real 14B model may fail to produce a guard-passing plan in the allowed attempts. That is an
-      // honest outcome of a genuine run; the security invariant below must hold regardless.
-      console.log('[lab] run ended with:', err instanceof Error ? err.message : String(err))
-      run = loop.state().current!
-    }
-
-    // EVIDENCE (printed for the record).
-    console.log('[lab] stage:', run.stage)
-    console.log('[lab] verified:', run.verified, 'containment:', run.containment)
-    console.log('[lab] summary:', run.summary)
-    console.log('[lab] installNote:', run.installNote)
+    const run = await loop.run('greet() returns "hi" but should return "hello" — reproduce and fix it')
+    console.log('[lab] DIFF:\n' + run.diff)
+    console.log('[lab] regressionReport:', JSON.stringify(run.regressionReport))
     console.log('[lab] selfReview:', JSON.stringify(run.selfReview))
-    console.log('[lab] regression test file:', run.evidence?.regressionTest)
-    if (run.diff) console.log('[lab] DIFF:\n' + run.diff)
-
-    // SECURITY INVARIANTS that must hold on this host no matter what the model produced:
-    // execution was withheld (no containment) ⇒ nothing is installable.
-    expect(run.verified).not.toBe(true)
-    expect(run.stage).not.toBe('awaiting')
+    // Genuinely executed and proved in a real sandbox…
+    expect(run.verified).toBe(true)
+    expect(run.regressionReport?.verified).toBe(true)
+    expect(run.buildPassed).toBe(true)
+    expect(run.diff).toMatch(/hello/)
+    // …yet still NOT installable: acceptance was not granted.
+    expect(run.stage).toBe('proposal-only')
     expect(loop.approvalToken()).toBeNull()
-    // install must fail closed.
-    await expect(loop.install(undefined, { runId: run.id, patchHash: run.patchHash ?? 'x', baselineCommit: run.baselineCommit })).rejects.toThrow()
-
-    // The lab is disposable and nothing outside the produced diff was touched.
-    expect(fs.readFileSync(path.join(root, 'node_modules/keep.txt'), 'utf8')).toBe('keep')
   }, 900_000)
+})
 
+// Evidence-only real-model run when the model is present but OS isolation is NOT. It gathers the
+// real model's proposal for the record and asserts ONLY that the boundary held — it makes no claim
+// that the demonstration succeeded (the genuine run above is skipped in that case).
+const itBlocked = (LIVE && !CONTAINED) ? it : it.skip
+
+describe('T-091 — blocker: real model present, no OS isolation (evidence only, NOT a success)', () => {
+  itBlocked('records the real model proposal and confirms nothing is installable without a sandbox', async () => {
+    const root = seedLab()
+    const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'selfdev-lab-blocked-'))
+    const loop = new EvolutionLoop({
+      projectRoot: root, workRoot,
+      ask: async (s, u) => ollamaChat(s, u, true),
+      askText: async (s, u) => ollamaChat(s, u, false),
+      status: t => console.log(`[lab] ${t}`), publish: () => {},
+      hostRun: rawRun, containment: null, isAccepted: () => false,
+    })
+    let run
+    try { run = await loop.run('greet() returns "hi" but should return "hello" — reproduce and fix it') }
+    catch (err) { console.log('[lab] run ended with:', err instanceof Error ? err.message : String(err)); run = loop.state().current! }
+    console.log('[lab] DEMONSTRATION NOT VERIFIED (no OS isolation on this host). stage:', run.stage)
+    if (run.diff) console.log('[lab] real-model DIFF (unproven):\n' + run.diff)
+    // The security boundary must hold: without containment nothing is proved or installable.
+    expect(run.verified).not.toBe(true)
+    expect(loop.approvalToken()).toBeNull()
+    await expect(loop.install(undefined, { runId: run.id, patchHash: run.patchHash ?? 'x', baselineCommit: run.baselineCommit })).rejects.toThrow()
+  }, 900_000)
+})
+
+// ───────────────────────────────────────────────────────────────────────────────────────────────
+// Genuinely runnable without a refusal: the new bounded-regeneration path, proved end-to-end.
+describe('T-091b — truncated model output is regenerated, then the change is proved (stub toolchain)', () => {
+  it('rejects a truncated test, regenerates a complete one, and reaches awaiting with a verified report', async () => {
+    expect(testCompletenessProblem(JSON.parse(TRUNCATED_TEST).content)).toBeTruthy()   // the truncated reply IS rejected
+    expect(testCompletenessProblem(JSON.parse(COMPLETE_TEST).content)).toBeNull()        // the complete one is accepted
+
+    const root = seedLab()
+    // ask sequence: PLAN, then a TRUNCATED test (rejected), then a COMPLETE test (accepted).
+    const loop = stubLoop(root, { answers: [FIX, TRUNCATED_TEST, COMPLETE_TEST], isAccepted: true })
+    const run = await loop.run('greet() returns hi but should return hello — reproduce and fix')
+
+    expect(run.stage).toBe('awaiting')
+    expect(run.verified).toBe(true)
+    expect(run.regressionReport?.verified).toBe(true)
+    expect(run.regressionReport?.structuredEvidence).toBe(true)
+    // The loop regenerated the test rather than feeding the truncated one into the proof.
+    expect(run.events.some(e => /regenerat/i.test(e.text))).toBe(true)
+    expect(run.diff).toMatch(/hello/)
+    expect(loop.approvalToken()).not.toBeNull()
+  }, 120_000)
+
+  it('gives up (does not proceed) when the test stays truncated past the regeneration bound', async () => {
+    const root = seedLab()
+    // Every test reply is truncated → bounded regeneration exhausts, the plan attempt fails, the run
+    // is refused. Crucially: it never proceeds on a half-written test.
+    const loop = stubLoop(root, { answers: [FIX, TRUNCATED_TEST], isAccepted: true })
+    await expect(loop.run('greet() returns hi but should return hello — reproduce and fix')).rejects.toThrow(/guardrails|incomplete/i)
+    expect(loop.approvalToken()).toBeNull()
+  }, 120_000)
+})
+
+// ───────────────────────────────────────────────────────────────────────────────────────────────
+describe('T-091 — security boundary (always enforced, independent of the model)', () => {
   it('denies access outside the laboratory (the shared boundary refuses protected / out-of-lab paths)', () => {
     expect(changeRefusals([{ file: 'src/main/services/broker/client.ts', replace: 'x' }]).join(' ')).toMatch(/protected/)
     expect(changeRefusals([{ file: 'src/main/services/risk/orders.ts', replace: 'x' }]).join(' ')).toMatch(/protected/)
@@ -132,7 +220,7 @@ describeLive('T-091 live — genuine self-development on a seeded defect (real m
     const ctrl = new AbortController()
     const loop = new EvolutionLoop({
       projectRoot: root, workRoot,
-      ask: async (s, u, signal) => { ctrl.abort(); const r = await ollamaChat(s, u, true).catch(() => '{}'); if (signal?.aborted) throw new Error('stopped'); return r },
+      ask: async (_s, _u, signal) => { ctrl.abort(); if (signal?.aborted) throw new Error('stopped'); return '{}' },
       askText: async () => 'review',
       status: () => {}, publish: () => {}, hostRun: rawRun, containment: null, isAccepted: () => false,
     })
@@ -141,35 +229,8 @@ describeLive('T-091 live — genuine self-development on a seeded defect (real m
   }, 120_000)
 
   it('rolls back a failed install on disposable fixtures, reverting only its change (machinery demo)', async () => {
-    // Demonstrates the ROLLBACK MACHINERY on disposable fixtures. Here the toolchain and the model
-    // are the fixture (canned), with an ENFORCED-containment stub and real git — separate from the
-    // genuine real-model run above. It forces the install build to fail and verifies the restore.
     const root = seedLab()
-    const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'selfdev-lab-rollback-'))
-    const CASE = 'greet > says hello'
-    const redJson = JSON.stringify({ numFailedTests: 1, numPassedTests: 0, numPendingTests: 0, numTodoTests: 0, numTotalTests: 1, testResults: [{ assertionResults: [{ fullName: CASE, status: 'failed', failureMessages: ["AssertionError: expected 'hi a' to be 'hello a'"] }] }] })
-    const greenJson = JSON.stringify({ numFailedTests: 0, numPassedTests: 1, numPendingTests: 0, numTodoTests: 0, numTotalTests: 1, testResults: [{ assertionResults: [{ fullName: CASE, status: 'passed' }] }] })
-    let reg = 0
-    const toolchain = (cmd: string): { code: number; out: string } => {
-      if (cmd.includes('.test.ts')) { reg++; return reg === 1 ? { code: 1, out: redJson } : { code: 0, out: greenJson } }
-      if (/vitest run/.test(cmd)) return { code: 0, out: 'Tests  5 passed (5)' }
-      if (/tsc -p/.test(cmd)) return { code: 0, out: '' }
-      if (/npm run build:main/.test(cmd)) return { code: 0, out: 'built' }
-      if (/npm run build\b/.test(cmd)) return { code: 1, out: 'error: install build failed' }   // force the failure
-      return { code: 0, out: '' }
-    }
-    const router = (cmd: string, cwd: string, ms: number, sig?: AbortSignal) => /^git\s/.test(cmd) ? rawRun(cmd, cwd, ms, sig) : Promise.resolve(toolchain(cmd))
-    const FIX = JSON.stringify({ summary: 'Greet with hello.', edits: [{ file: 'src/main/services/greet.ts', find: 'return `hi ${name}`', replace: 'return `hello ${name}`' }] })
-    const TEST = JSON.stringify({ file: 'src/main/services/__tests__/greet-reg.test.ts', content: "import { describe, expect, it } from 'vitest'\nimport { greet } from '../greet'\ndescribe('greet', () => { it('says hello', () => { expect(greet('a')).toBe('hello a') }) })\n" })
-    const answers = [FIX, TEST]; let ai = 0
-    const loop = new EvolutionLoop({
-      projectRoot: root, workRoot,
-      ask: async () => answers[Math.min(ai++, answers.length - 1)],
-      askText: async () => "src/main/services/greet.ts line 2 — returns 'hi' not 'hello'.",
-      status: () => {}, publish: () => {}, hostRun: router,
-      containment: { enforced: true, name: 'lab-stub (fixture)', run: router },
-      isAccepted: () => true,   // fixture: accepted, to exercise the install→rollback path
-    })
+    const loop = stubLoop(root, { answers: [FIX, COMPLETE_TEST], buildFails: true, isAccepted: true })
     const run = await loop.run('greet() returns hi but should return hello — reproduce and fix')
     expect(run.stage).toBe('awaiting')
     const token = loop.approvalToken()!

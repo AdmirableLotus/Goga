@@ -30,6 +30,8 @@ import { LogService } from '../logs'
 
 const PROJECT_FILES = ['package.json', 'tsconfig.json', 'tsconfig.main.json', 'vitest.config.ts', 'vitest.config.mts', 'vite.config.ts']
 const MAX_ATTEMPTS = 2
+/** How many times the regression test may be regenerated when it comes back incomplete/truncated. */
+const TEST_REGEN_ATTEMPTS = 3
 const CONTEXT_CHARS = 12_000
 
 export interface LoopDeps {
@@ -192,6 +194,61 @@ export function parseTestFile(text: string): { file: string; find: string; repla
   const base = path.posix.basename(normalise(String(raw?.file ?? ''))).replace(/(\.test)?\.tsx?$/, '').replace(/[^\w.-]/g, '') || 'regression'
   if (typeof raw.content !== 'string' || !/from ['"]vitest['"]/.test(raw.content)) throw new Error('the test file must import from vitest')
   return { file: `src/main/services/__tests__/${base}.test.ts`, find: '', replace: raw.content }
+}
+
+/**
+ * Scan a source string for unbalanced brackets or an unterminated string/comment, ignoring
+ * characters inside '…' "…" `…` strings and // or /* *\/ comments. A model whose reply was cut off
+ * at the token limit leaves these unbalanced, so this is how a truncated file is spotted without
+ * executing anything.
+ */
+function bracketBalance(text: string): { curly: number; paren: number; square: number; inString: false | string; inComment: false | 'line' | 'block' } {
+  let curly = 0, paren = 0, square = 0
+  let inString: false | string = false
+  let inComment: false | 'line' | 'block' = false
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i], next = text[i + 1]
+    if (inComment === 'line') { if (c === '\n') inComment = false; continue }
+    if (inComment === 'block') { if (c === '*' && next === '/') { inComment = false; i++ } continue }
+    if (inString) {
+      if (c === '\\') { i++; continue }            // skip the escaped character
+      if (c === inString) inString = false
+      continue
+    }
+    if (c === '/' && next === '/') { inComment = 'line'; i++; continue }
+    if (c === '/' && next === '*') { inComment = 'block'; i++; continue }
+    if (c === '"' || c === "'" || c === '`') { inString = c; continue }
+    if (c === '{') curly++; else if (c === '}') curly--
+    else if (c === '(') paren++; else if (c === ')') paren--
+    else if (c === '[') square++; else if (c === ']') square--
+  }
+  return { curly, paren, square, inString, inComment }
+}
+
+/**
+ * A reason a generated test file is INCOMPLETE (truncated by the model's token limit), or null when
+ * it looks whole. A pure check so it is unit-testable and runs before any execution: the model's
+ * reply must contain a real test case and assertion, have balanced brackets, not end inside a
+ * string or comment, and end on a complete statement. An incomplete file is rejected and the caller
+ * regenerates it (bounded) rather than feeding a half-written test into the red→green proof.
+ */
+export function testCompletenessProblem(content: string): string | null {
+  const text = String(content ?? '')
+  if (!text.trim()) return 'the test file is empty'
+  if (!/from ['"]vitest['"]/.test(text)) return 'the test file does not import from vitest'
+  if (!/\b(?:it|test)\s*\(/.test(text)) return 'the test file contains no it()/test() case'
+  if (!/\bexpect\s*\(/.test(text)) return 'the test file contains no expect() assertion'
+  const bal = bracketBalance(text)
+  if (bal.inString) return 'the test file ends inside an unterminated string — it was cut off (truncated output)'
+  if (bal.inComment) return 'the test file ends inside an unterminated comment — it was cut off (truncated output)'
+  if (bal.curly > 0) return `the test file has ${bal.curly} unclosed "{" — it was likely truncated`
+  if (bal.curly < 0) return `the test file has ${-bal.curly} unexpected "}"`
+  if (bal.paren > 0) return `the test file has ${bal.paren} unclosed "(" — it was likely truncated`
+  if (bal.paren < 0) return `the test file has ${-bal.paren} unexpected ")"`
+  if (bal.square !== 0) return 'the test file has unbalanced square brackets — it was likely truncated'
+  const end = text.replace(/\s+$/, '').slice(-1)
+  if (!/[})\];]/.test(end)) return 'the test file does not end on a complete statement — it was likely truncated'
+  return null
 }
 
 /**
@@ -439,8 +496,7 @@ export class EvolutionLoop {
         try {
           const reply = await this.deps.ask(PLAN_SYSTEM, `WEAKNESS TO FIX: ${clean}\n${review ? `\nFindings from the review:\n${review.slice(0, 2500)}\n` : ''}\n${ctx.text}${feedback ? `\nYOUR LAST TRY FAILED: ${feedback}\nReply with the complete JSON again.` : ''}`, signal)
           const candidate = parsePlan(reply)
-          const testReply = await this.deps.ask(TEST_SYSTEM, `DEFECT TO REPRODUCE: ${clean}\nTHE FIX ABOUT TO BE MADE: ${candidate.summary}\n\n${ctx.text}`, signal)
-          const candidateTest = parseTestFile(testReply)
+          const candidateTest = await this.obtainCompleteTest(clean, candidate, ctx, signal)
           // 3. One shared policy over EVERYTHING that will touch the tree — fix edits and the test.
           const problems = planProblems({ edits: [...candidate.edits, { file: candidateTest.file, replace: candidateTest.replace }] })
           if (problems.length) { feedback = problems.join('; '); run.guardHits = guardHits([...candidate.edits.map(e => e.file), candidateTest.file]); this.log(`refused a change: ${feedback}`); continue }
@@ -548,6 +604,36 @@ export class EvolutionLoop {
   }
 
   /**
+   * Ask the model for the regression test and keep the FIRST complete, parseable one. Model replies
+   * are routinely cut off at the token limit, leaving a half-written test file; feeding that into
+   * the red→green proof would produce a bogus "compile error" red run, not a reproduction. So an
+   * incomplete reply is rejected (by `testCompletenessProblem`, a pure pre-execution check) and the
+   * test is REGENERATED up to a bounded number of times, each retry telling the model exactly what
+   * was wrong and to return the whole file. Throws if still incomplete after the bound — which lets
+   * the outer attempt loop try a fresh plan rather than proceed on a truncated test.
+   */
+  private async obtainCompleteTest(goal: string, plan: Plan, ctx: { text: string }, signal?: AbortSignal): Promise<{ file: string; find: string; replace: string }> {
+    let feedback = ''
+    for (let t = 1; t <= TEST_REGEN_ATTEMPTS; t++) {
+      if (signal?.aborted) throw new Error('stopped')
+      this.deps.status(`Writing the regression test (attempt ${t} of ${TEST_REGEN_ATTEMPTS})…`)
+      const reply = await this.deps.ask(
+        TEST_SYSTEM,
+        `DEFECT TO REPRODUCE: ${goal}\nTHE FIX ABOUT TO BE MADE: ${plan.summary}\n\n${ctx.text}`
+          + (feedback ? `\n\nYOUR LAST TEST WAS REJECTED: ${feedback}\nReturn the COMPLETE JSON object again, with the ENTIRE test file in "content" — do not truncate it or leave any braces unclosed.` : ''),
+        signal,
+      )
+      let candidate: { file: string; find: string; replace: string }
+      try { candidate = parseTestFile(reply) } catch (err) { feedback = err instanceof Error ? err.message : String(err); this.log(`regenerating the regression test: ${feedback}`); continue }
+      const incomplete = testCompletenessProblem(candidate.replace)
+      if (incomplete) { feedback = incomplete; this.log(`regenerating the regression test: ${feedback}`); continue }
+      if (t > 1) this.log(`accepted a complete regression test after ${t} attempt(s)`)
+      return candidate
+    }
+    throw new Error(`the regression test came back incomplete after ${TEST_REGEN_ATTEMPTS} attempt(s): ${feedback}`)
+  }
+
+  /**
    * Execute the proposed change under real containment: baseline-green → red (reproduce) →
    * fix → green → both typechecks → full suite → real build. Sets redProven/testsPassed/
    * buildPassed/verified and the proved diff + patch hash on the run. Throws on any failure.
@@ -592,9 +678,11 @@ export class EvolutionLoop {
     if (!report.verified) {
       this.setStage('failed')
       throw new Error(`the regression report is not verified: ${report.reason}`
-        + `${report.assertionFailureProven ? '' : (report.runtimeExceptionInRed ? '; the red run failed with a thrown runtime exception, not a genuine assertion' : '; no genuine assertion failure was evidenced in the red run')}`
+        + `${report.structuredEvidence ? '' : '; the evidence was not a parseable structured (JSON) report — text-only or mixed output is rejected'}`
+        + `${report.assertionFailureProven ? '' : (report.runtimeExceptionInRed ? '; the red run failed with a thrown runtime exception, not a genuine assertion' : '; no genuine assertion failure was evidenced inside the failing test\'s own failure record')}`
         + `${report.testHashUnchanged ? '' : '; the test file changed between runs'}`
         + `${report.noSkips ? '' : '; a run skipped tests'}`
+        + `${report.countsReconcile ? '' : '; the declared totals did not reconcile with the actual case counts and statuses'}`
         + `${report.identitiesComplete ? '' : '; a test case had no identity'}`
         + `${report.identitiesMatch ? '' : '; the case identities differed'}`
         + `${report.countsMatch ? '' : '; the case counts differed'}`)

@@ -28,7 +28,7 @@ const TMP_USER = fs.mkdtempSync(path.join(os.tmpdir(), 'w03-user-'))
 vi.mock('electron', () => ({ app: { getPath: () => TMP_USER, getAppPath: () => TMP_USER, isPackaged: false } }))
 vi.mock('../logs', () => ({ LogService: { getInstance: () => ({ info: () => {}, warn: () => {}, error: () => {} }) } }))
 
-import { EvolutionLoop, runCommand as rawRun, parseTestFile, sha256, planProblems, filesInPatch, selfReview } from '../evolution/loop'
+import { EvolutionLoop, runCommand as rawRun, parseTestFile, testCompletenessProblem, sha256, planProblems, filesInPatch, selfReview } from '../evolution/loop'
 import { changeRefusals, changedPathRefusals, sandboxEnv, credentialVar, canonical, matchKey, installRefusal, resolveContainment } from '../evolution/guard'
 import { classifyTestRun, redGreenVerdict, buildRegressionReport } from '../evolution/redgreen'
 import { safetyProblems } from '../selfImprove'
@@ -295,6 +295,75 @@ describe('T-104c — regression reports reject crashes and incomplete evidence (
     expect(buildRegressionReport('t.test.ts', { code: 0, out: GREEN_JSON }, green, 'h', 'h').verified).toBe(false)   // red passed
     const skip = JSON.stringify({ numFailedTests: 0, numPassedTests: 0, numPendingTests: 1, numTodoTests: 0, numTotalTests: 1, testResults: [{ assertionResults: [{ fullName: CASE, status: 'pending' }] }] })
     expect(buildRegressionReport('t.test.ts', { code: 1, out: skip }, green, 'h', 'h').noSkips).toBe(false)
+  })
+})
+
+describe('T-104d — the strict evidence gate: four independent negative cases (CP013)', () => {
+  const green = { code: 0, out: GREEN_JSON }
+
+  // (1) Text-only evidence: a vitest summary line, no JSON reporter output. Must be rejected.
+  it('REJECTS text-only regression evidence (no structured JSON report)', () => {
+    const red = { code: 1, out: "Tests  1 failed (1)\n  × greet > says hello\n    AssertionError: expected 'hi a' to be 'hello a'" }
+    const report = buildRegressionReport('t.test.ts', red, { code: 0, out: 'Tests  1 passed (1)' }, 'h', 'h')
+    expect(report.structuredEvidence).toBe(false)
+    expect(report.verified).toBe(false)
+  })
+
+  // (2) Mixed JSON/text: a JSON report, but the failing record carries a runtime crash while
+  //     assertion-looking text sits in the surrounding free text. The crash disqualifies it.
+  it('REJECTS mixed JSON + runtime-crash evidence', () => {
+    const redObj = { numFailedTests: 1, numPassedTests: 0, numPendingTests: 0, numTodoTests: 0, numTotalTests: 1, testResults: [{ assertionResults: [{ fullName: CASE, status: 'failed', failureMessages: ['TypeError: greet is not a function'] }] }] }
+    const red = { code: 1, out: `stdout: expected 'hi a' to be 'hello a'\n${JSON.stringify(redObj)}\n  TypeError: greet is not a function` }
+    const report = buildRegressionReport('t.test.ts', red, green, 'h', 'h')
+    expect(report.structuredEvidence).toBe(true)
+    expect(report.runtimeExceptionInRed).toBe(true)
+    expect(report.assertionFailureProven).toBe(false)
+    expect(report.verified).toBe(false)
+  })
+
+  // (3) Declared totals do not reconcile with the actual cases/statuses. Must be rejected.
+  it('REJECTS a report whose declared totals disagree with the actual case counts/statuses', () => {
+    const declaredTwoShowsOne = JSON.stringify({ numFailedTests: 1, numPassedTests: 0, numPendingTests: 0, numTodoTests: 0, numTotalTests: 2, testResults: [{ assertionResults: [{ fullName: CASE, status: 'failed', failureMessages: ["AssertionError: expected 'hi a' to be 'hello a'"] }] }] })
+    const r1 = buildRegressionReport('t.test.ts', { code: 1, out: declaredTwoShowsOne }, green, 'h', 'h')
+    expect(r1.countsReconcile).toBe(false)
+    expect(r1.verified).toBe(false)
+    const statusDisagrees = JSON.stringify({ numFailedTests: 1, numPassedTests: 0, numPendingTests: 0, numTodoTests: 0, numTotalTests: 1, testResults: [{ assertionResults: [{ fullName: CASE, status: 'passed', failureMessages: [] }] }] })
+    const r2 = buildRegressionReport('t.test.ts', { code: 1, out: statusDisagrees }, green, 'h', 'h')
+    expect(r2.countsReconcile).toBe(false)
+    expect(r2.verified).toBe(false)
+  })
+
+  // (4) The assertion evidence is only in arbitrary output, not in the failing test's OWN record.
+  it('REJECTS when assertion evidence lives outside the failing record', () => {
+    const failingHasNoMessage = JSON.stringify({ numFailedTests: 1, numPassedTests: 0, numPendingTests: 0, numTodoTests: 0, numTotalTests: 1, testResults: [{ assertionResults: [{ fullName: CASE, status: 'failed', failureMessages: [] }] }] })
+    const red = { code: 1, out: `console log: expected 'hi a' to be 'hello a' (AssertionError)\n${failingHasNoMessage}` }
+    const report = buildRegressionReport('t.test.ts', red, green, 'h', 'h')
+    expect(report.assertionFailureProven).toBe(false)   // evidence was not in the failing record
+    expect(report.verified).toBe(false)
+  })
+})
+
+describe('T-091b — truncated model output is rejected before execution (CP014)', () => {
+  const COMPLETE = "import { describe, expect, it } from 'vitest'\nimport { greet } from '../greet'\ndescribe('greet', () => { it('says hello', () => { expect(greet('a')).toBe('hello a') }) })\n"
+
+  it('accepts a complete, well-formed test file', () => {
+    expect(testCompletenessProblem(COMPLETE)).toBeNull()
+  })
+
+  it('rejects a file truncated mid-statement (unclosed braces / no vitest / no assertion)', () => {
+    // Cut off before the closing braces — the real failure mode seen in the live T-091 run.
+    const cut = "import { describe, expect, it } from 'vitest'\nimport { greet } from '../greet'\ndescribe('greet', () => { it('says hello', () => { expect(greet('a')).toBe('hel"
+    expect(testCompletenessProblem(cut)).toMatch(/truncat|unterminated|unclosed/i)
+    expect(testCompletenessProblem('')).toMatch(/empty/)
+    expect(testCompletenessProblem("const x = 1 // no vitest import\n")).toMatch(/vitest/)
+    expect(testCompletenessProblem("import { it } from 'vitest'\n// no it() or expect yet")).toMatch(/it\(\)|expect\(\)/)
+  })
+
+  it('is not fooled by brackets that appear inside strings, comments or template literals', () => {
+    const tricky = "import { describe, expect, it } from 'vitest'\ndescribe('x', () => { it('has braces in a string', () => { expect('a { b ( c [').toBe('a { b ( c [') /* } ) ] */ }) })\n"
+    expect(testCompletenessProblem(tricky)).toBeNull()
+    const tmpl = "import { describe, expect, it } from 'vitest'\nimport { greet } from '../greet'\ndescribe('x', () => { it('t', () => { expect(greet('a')).toBe(`hello ${'a'}`) }) })\n"
+    expect(testCompletenessProblem(tmpl)).toBeNull()
   })
 })
 

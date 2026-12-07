@@ -10,7 +10,7 @@
  * command output (vitest's JSON reporter, with a text fallback), so they can be tested directly.
  */
 
-export interface TestCase { name: string; status: string }
+export interface TestCase { name: string; status: string; failureMessages: string[] }
 
 export interface TestVerdict {
   /** The run actually executed tests and is usable as evidence (not a compile/infra failure). */
@@ -78,7 +78,8 @@ export function extractJsonReport(out: string): {
     for (const a of Array.isArray(ars) ? ars : []) {
       const ar = a as Record<string, unknown>
       const name = String(ar.fullName ?? ar.title ?? '').trim()
-      if (name) cases.push({ name, status: String(ar.status ?? '') })
+      const msgs = Array.isArray(ar.failureMessages) ? ar.failureMessages.map(m => strip(String(m))) : []
+      if (name) cases.push({ name, status: String(ar.status ?? ''), failureMessages: msgs })
     }
   }
   const n = (k: string) => Number(o[k] ?? 0) || 0
@@ -116,11 +117,31 @@ export function classifyTestRun(code: number, out: string): TestVerdict {
 }
 
 /**
+ * Does a run's DECLARED totals agree with the actual cases it reported? Every executed test must
+ * carry an identity (so `cases.length` equals the reported total), and the per-status case counts
+ * must equal the declared `numFailed/Passed/Pending/Todo`. A report that claims one failure but
+ * shows a passing case, or claims two tests but names one, does not reconcile — it is not
+ * trustworthy structured evidence.
+ */
+function reconciles(j: NonNullable<ReturnType<typeof extractJsonReport>>): boolean {
+  const by = (s: string) => j.cases.filter(c => c.status === s).length
+  const skipped = j.cases.filter(c => c.status === 'skipped' || c.status === 'pending').length
+  return j.cases.length === j.numTotalTests
+    && by('failed') === j.numFailedTests
+    && by('passed') === j.numPassedTests
+    && skipped === j.numPendingTests
+    && by('todo') === j.numTodoTests
+}
+
+/**
  * Build the structured regression report from the two runs and the test-file hashes. It records
  * the before (negative test on the unfixed code) and after (same test on the fixed code) runs and
- * proves: a genuine assertion failure with a non-zero exit before, no skips either side, identical
- * case identities and counts, an unchanged test-file hash, and a clean pass after. `verified` is
- * true only when all hold. Returned shape matches shared RegressionReport.
+ * proves: BOTH runs are parseable STRUCTURED (JSON) reports (text-only or mixed JSON/text evidence
+ * is rejected); each run's declared totals reconcile with its actual per-status case counts and
+ * identities; the red failure is a genuine assertion failure captured INSIDE the failing case's own
+ * failure record (not arbitrary surrounding output) and not a thrown runtime exception; no skips
+ * either side; identical case identities and counts; an unchanged test-file hash; and a clean pass
+ * after. `verified` is true only when all hold. Returned shape matches shared RegressionReport.
  */
 export function buildRegressionReport(
   testFile: string,
@@ -132,32 +153,42 @@ export function buildRegressionReport(
   testFile: string; testHash: string; testHashUnchanged: boolean
   before: { exitCode: number; failed: number; passed: number; skipped: number }
   after: { exitCode: number; failed: number; passed: number; skipped: number }
-  caseIdentities: string[]; assertionFailureProven: boolean; assertionEvidence: string
+  caseIdentities: string[]; structuredEvidence: boolean; assertionFailureProven: boolean; assertionEvidence: string
   runtimeExceptionInRed: boolean; noSkips: boolean
-  identitiesMatch: boolean; identitiesComplete: boolean; countsMatch: boolean; verified: boolean; reason: string
+  identitiesMatch: boolean; identitiesComplete: boolean; countsReconcile: boolean; countsMatch: boolean
+  verified: boolean; reason: string
 } {
   const r = classifyTestRun(red.code, red.out)
   const g = classifyTestRun(green.code, green.out)
   const redText = strip(red.out)
+  const greenText = strip(green.out)
   const testHashUnchanged = redTestHash === greenTestHash
   const noSkips = r.skipped === 0 && g.skipped === 0
 
-  // A reproduction must be a GENUINE ASSERTION FAILURE, not a thrown runtime exception. A red run
-  // whose failure is a TypeError (or any crash) proves nothing — the test never reached its
-  // assertion — so it can never qualify, however non-zero its exit code.
-  const runtimeExceptionInRed = RUNTIME_EXCEPTION.test(redText)
-  const assertionInRed = ASSERTION_EVIDENCE.test(redText)
-  const assertionFailureProven = r.usable && red.code !== 0 && r.failed >= 1 && assertionInRed && !runtimeExceptionInRed
-  const assertionEvidence = assertionFailureProven ? assertionMessage(redText) : ''
-
-  // Complete case identities: when a structured (JSON) report is present, every executed test must
-  // carry an identity — the number of named cases must equal the reported total (a case with no
-  // name is dropped by the extractor, so a shortfall means an identity was missing).
+  // STRUCTURED EVIDENCE: a legitimate regression report must come from the machine-readable JSON
+  // reporter on BOTH runs. Text-only output, or a mix of JSON and free text the parser cannot turn
+  // into a clean report, is not acceptable evidence — the text fallback that `classifyTestRun` keeps
+  // for informational use must never, on its own, verify a regression.
   const redJson = extractJsonReport(redText)
-  const greenJson = extractJsonReport(strip(green.out))
-  const complete = (j: ReturnType<typeof extractJsonReport>) =>
-    !j || j.cases.length === j.numFailedTests + j.numPassedTests + j.numPendingTests + j.numTodoTests
-  const identitiesComplete = complete(redJson) && complete(greenJson)
+  const greenJson = extractJsonReport(greenText)
+  const structuredEvidence = redJson !== null && greenJson !== null
+
+  // RECONCILIATION: declared totals vs actual case counts, identities and statuses must agree.
+  const countsReconcile = structuredEvidence && reconciles(redJson!) && reconciles(greenJson!)
+  const identitiesComplete = structuredEvidence
+    && redJson!.cases.length === redJson!.numFailedTests + redJson!.numPassedTests + redJson!.numPendingTests + redJson!.numTodoTests
+    && greenJson!.cases.length === greenJson!.numFailedTests + greenJson!.numPassedTests + greenJson!.numPendingTests + greenJson!.numTodoTests
+
+  // ASSERTION EVIDENCE IN THE FAILING RECORD: the proof of a genuine assertion failure must come
+  // from the failing case's OWN failureMessages — not from arbitrary surrounding output. A crash
+  // (runtime exception) inside that record, or anywhere in the red output, disqualifies it.
+  const failingRecord = (redJson?.cases ?? []).filter(c => c.status === 'failed').flatMap(c => c.failureMessages ?? []).join('\n')
+  const assertionInFailingRecord = ASSERTION_EVIDENCE.test(failingRecord)
+  const runtimeExceptionInFailingRecord = RUNTIME_EXCEPTION.test(failingRecord)
+  const runtimeExceptionInRed = RUNTIME_EXCEPTION.test(redText)
+  const assertionFailureProven = structuredEvidence && r.usable && red.code !== 0 && r.failed >= 1
+    && assertionInFailingRecord && !runtimeExceptionInFailingRecord && !runtimeExceptionInRed
+  const assertionEvidence = assertionFailureProven ? (assertionMessage(failingRecord) || assertionMessage(redText)) : ''
 
   const haveCases = r.cases.length > 0 && g.cases.length > 0
   const identitiesMatch = haveCases ? sameIdentities(r.cases, g.cases) : true
@@ -170,14 +201,17 @@ export function buildRegressionReport(
     before: { exitCode: red.code, failed: r.failed, passed: r.passedCount, skipped: r.skipped },
     after: { exitCode: green.code, failed: g.failed, passed: g.passedCount, skipped: g.skipped },
     caseIdentities: haveCases ? r.cases.map(c => c.name).sort() : [],
+    structuredEvidence,
     assertionFailureProven,
     assertionEvidence,
     runtimeExceptionInRed,
     noSkips,
     identitiesMatch,
     identitiesComplete,
+    countsReconcile,
     countsMatch,
-    verified: verdict.ok && testHashUnchanged && assertionFailureProven && noSkips && identitiesMatch && identitiesComplete && countsMatch,
+    verified: verdict.ok && structuredEvidence && testHashUnchanged && assertionFailureProven
+      && noSkips && identitiesMatch && identitiesComplete && countsReconcile && countsMatch,
     reason: verdict.reason,
   }
 }
