@@ -3,6 +3,12 @@ import os from 'os'
 import path from 'path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+// The fake market-data bar is dated relative to the real clock (two days ago) so it is always FRESH
+// against the 6-day market-data freshness limit. The previous hardcoded date ('2026-12-01') went
+// stale as the calendar advanced, so the production freshness check refused the order before the
+// behaviour under test was ever reached. Fixture-only: no production safeguard or assertion changes.
+const FRESH_BAR_DAY = new Date(Date.now() - 2 * 86_400_000).toISOString().slice(0, 10)
+
 /**
  * Six remaining risk-control defects, each with a regression test that fails on `d2d1611`.
  *
@@ -241,7 +247,7 @@ describe('Defect 3 — the final check is serialised, so two orders cannot both 
       if (p.endsWith('/account')) return json({ status: 'ACTIVE', currency: 'USD', equity: String(world.equity), cash: String(world.equity), buying_power: String(world.equity), last_equity: String(world.lastEquity) })
       if (p.endsWith('/positions')) return json(world.positions)
       if (p.endsWith('/orders')) return json([])
-      if (p.includes('/bars')) return json({ bars: [{ t: '2026-12-01', o: world.price, h: world.price, l: world.price, c: world.price, v: 1 }] })
+      if (p.includes('/bars')) return json({ bars: [{ t: FRESH_BAR_DAY, o: world.price, h: world.price, l: world.price, c: world.price, v: 1 }] })
       return json({})
     }) as unknown as typeof fetch
     return { http, sent, world }

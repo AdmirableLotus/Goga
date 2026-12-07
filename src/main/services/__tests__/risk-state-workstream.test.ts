@@ -3,6 +3,12 @@ import os from 'os'
 import path from 'path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+// The fake market-data bar is dated relative to the real clock (two days ago) so it is always FRESH
+// against the 6-day market-data freshness limit. The previous hardcoded date ('2026-12-01') went
+// stale as the calendar advanced, so the production freshness check refused the order before the
+// behaviour under test was ever reached. Fixture-only: no production safeguard or assertion changes.
+const FRESH_BAR_DAY = new Date(Date.now() - 2 * 86_400_000).toISOString().slice(0, 10)
+
 /**
  * The risk-state workstream: D-022, D-023, D-024, D-025.
  *
@@ -280,7 +286,7 @@ describe('D-022 the broker refuses at submission, through the real send path, wi
       if (p.endsWith('/account')) return json({ status: 'ACTIVE', currency: 'USD', equity: String(world.equity), cash: String(world.equity), buying_power: String(world.equity), last_equity: String(world.lastEquity) })
       if (p.endsWith('/positions')) return json(world.positions)
       if (p.endsWith('/orders')) return json([])
-      if (p.includes('/bars')) return json({ bars: [{ t: '2026-12-01', o: world.prices, h: world.prices, l: world.prices, c: world.prices, v: 1000 }] })
+      if (p.includes('/bars')) return json({ bars: [{ t: FRESH_BAR_DAY, o: world.prices, h: world.prices, l: world.prices, c: world.prices, v: 1000 }] })
       return json({})
     }) as unknown as typeof fetch
     return { http, sent, world }
@@ -373,7 +379,7 @@ describe('D-022 the broker refuses at submission, through the real send path, wi
       if (p.endsWith('/account')) return json({ equity: '100000', cash: '100000', buying_power: '100000', last_equity: '100000', status: 'ACTIVE', currency: 'USD' })
       if (p.endsWith('/positions')) return json([])
       if (p.endsWith('/orders')) return json([])
-      if (p.includes('/bars')) return json({ bars: [{ t: '2026-12-01', o: 100, h: 100, l: 100, c: 100, v: 1 }] })
+      if (p.includes('/bars')) return json({ bars: [{ t: FRESH_BAR_DAY, o: 100, h: 100, l: 100, c: 100, v: 1 }] })
       return json({})
     }) as unknown as typeof fetch
     const svc = new BrokerService(http)
@@ -434,7 +440,7 @@ describe('D-024 every execution path shares one limit set', () => {
       if (p.endsWith('/account')) return json({ equity: '10000', cash: '10000', buying_power: '10000', last_equity: '10000' })
       if (p.endsWith('/positions')) return json([])
       if (p.endsWith('/orders')) return json([])
-      if (p.includes('/bars')) return json({ bars: [{ t: '2026-12-01', o: 100, h: 100, l: 100, c: 100, v: 1 }] })
+      if (p.includes('/bars')) return json({ bars: [{ t: FRESH_BAR_DAY, o: 100, h: 100, l: 100, c: 100, v: 1 }] })
       return json({})
     }) as unknown as typeof fetch
     let sent = 0
@@ -608,7 +614,7 @@ describe('W-01 item 3 an ambiguous broker answer is held, counted, and never re-
       if (p.endsWith('/account')) return json({ status: 'ACTIVE', currency: 'USD', equity: '100000', cash: '100000', buying_power: '100000', last_equity: '100000' })
       if (p.endsWith('/positions')) return json([])
       if (p.endsWith('/orders')) return json([])
-      if (p.includes('/bars')) return json({ bars: [{ t: '2026-12-01', o: 100, h: 100, l: 100, c: 100, v: 1000 }] })
+      if (p.includes('/bars')) return json({ bars: [{ t: FRESH_BAR_DAY, o: 100, h: 100, l: 100, c: 100, v: 1000 }] })
       return json({})
     }) as unknown as typeof fetch
     return { http, sent }
