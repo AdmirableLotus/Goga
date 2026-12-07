@@ -50,6 +50,13 @@ function canonical(value: unknown): string {
   return JSON.stringify(String(value))
 }
 
+/**
+ * sha256 over the EXACT, canonical encoding of any value (keys sorted, numbers by their IEEE-754
+ * bit pattern — no rounding). Reused by W-04 experiments so an experiment fingerprint is as exact
+ * as a research fingerprint: a one-ULP change in any input changes it.
+ */
+export function exactHash(value: unknown): string { return sha256(canonical(value)) }
+
 export interface ResearchRecord {
   id: string
   at: string

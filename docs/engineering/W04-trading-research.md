@@ -1,0 +1,70 @@
+# W-04 — Autonomous trading research (out-of-sample experiments)
+
+Branch `feature/w04-trading-research`, off the verified W-02 offline baseline `9874344`.
+
+W-04 adds a layer on top of the W-02 reproducible backtest: an **experiment** that answers the one
+question a single backtest cannot — *is this strategy overfit to the history it was measured on?* —
+by holding out data and comparing against baselines. It is **offline, experimental, and places no
+order**; nothing here is wired to the broker or to live trading.
+
+## What it does (`src/main/services/strategy/experiment.ts`)
+
+- **Train / held-out split.** `splitIndex` cuts the bars chronologically (by `trainFraction`,
+  default 0.7, or by an explicit `splitDate`). The earlier bars are the training set; the later bars
+  are held out. Both sides must be non-empty or it throws.
+- **Selection on training data only — no leakage.** Each candidate is evaluated in-sample and the
+  best ELIGIBLE one is selected by a transparent objective (higher in-sample total return, ties
+  broken by smaller max drawdown). The selection function is handed only the training records, so
+  the held-out bars cannot influence which strategy is chosen. This is proved by a test: changing
+  only the held-out bars leaves the selection and every in-sample record identical.
+- **Risk limits gate candidates before selection.** `RiskLimits` (`maxDrawdown`, `minTrades`,
+  `maxExposure`, plus structural minimum-bars checks) reject a candidate on its **in-sample**
+  behaviour. A rejected candidate can never be selected, and the gate that rejected it is recorded.
+- **Transaction costs, slippage, spread, stops, position sizing** all come from the existing engine
+  (`runBacktest`) and flow through to the out-of-sample result — a test confirms that higher costs
+  lower the out-of-sample return and raise the fees charged.
+- **Out-of-sample evaluation.** The selected strategy is run **once** on the held-out bars, as its
+  own fresh series (no training capital or warmup carried in), and that after-cost result is what is
+  judged.
+- **Comparison against baselines.** The held-out return is compared against buy-and-hold on the same
+  held-out bars and against cash (0%). The verdict states whether it beat them, and reports the
+  **train→test degradation** (in-sample minus out-of-sample return) as an overfitting signal.
+- **Immutable decision journal.** Every candidate considered — selected or rejected — is written as
+  a complete, frozen `DecisionRecord` (reusing W-02's `recordDecision`, which refuses an incomplete
+  record), plus a final record for the held-out verdict. A survivorship-biased journal that hid the
+  losers is structurally impossible: the records are frozen and one is written per candidate.
+- **Reproducible.** Each segment is a W-02 `ResearchRecord` (exact, no-rounding fingerprints), and
+  the experiment carries an `experimentFingerprint` over every input and recorded result.
+  `reproduceExperiment` re-runs from the original bars and proves it lands bit-for-bit; it reports
+  the reasons on any divergence.
+
+## Honesty and safety
+
+- **Offline:** pure functions over the bars handed in; no network, no data fetch. A test asserts the
+  module imports nothing from the broker, risk, order, paper-trading, execution or Alpaca paths.
+- **Experimental:** no order is ever placed and nothing is wired to execution. The verdict explicitly
+  says it "describes this history only — it is not a prediction and no order was placed."
+- **W-01 stays frozen at `760763f`.** No broker order, no trading execution, no external signal
+  publishing, no real-money trading, no merge to main, no deploy.
+
+## Evidence (local run, 2026-12-06)
+
+- `npx tsc -p tsconfig.main.json --noEmit` → exit 0; `npx tsc -p tsconfig.json --noEmit` → exit 0.
+- `node_modules/.bin/vitest run src/main/services/__tests__/w04-trading-research.test.ts` →
+  **16 passed** (split; no-leakage; risk-limit gating; baselines/costs/verdict; immutable journal;
+  reproducibility; offline/order-free).
+- W-02 baseline (`w02-trading-intelligence.test.ts`) and the strategy suites still pass (the only
+  change to W-02 code is an additive exported `exactHash` helper in `research.ts`).
+- `npm run build:main` → exit 0.
+
+## Limitations
+
+1. Selection uses a single transparent objective (in-sample total return, drawdown tie-break); it is
+   not a walk-forward or cross-validated search. It is a first, honest out-of-sample step.
+2. The held-out segment is a single contiguous block, not rolling windows; a rolling / walk-forward
+   protocol is a natural next increment.
+3. The out-of-sample run starts with fresh capital and consumes its own indicator warmup, so the
+   first `warmup` held-out bars cannot trade — a conservative choice that guarantees zero training
+   leakage, at the cost of a slightly shorter effective test window.
+4. Everything remains experimental and offline; connecting any of this to execution is out of scope
+   and deliberately not done.
