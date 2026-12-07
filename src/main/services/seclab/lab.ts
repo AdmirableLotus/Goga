@@ -51,13 +51,22 @@ export interface LabModule {
 /** The registry of trusted modules. A module must register itself before `runInLab` will run it. */
 const REGISTRY = new Map<string, LabModule>()
 
-/** Register a trusted lab module (by kind). A second kind cannot be re-registered to a new module. */
+/**
+ * Register a trusted lab module (by kind) and return the FROZEN definition. The module is frozen so
+ * its kind and analyzer cannot be swapped after registration; a kind already registered cannot be
+ * re-registered to a different module. Together these prevent an unauthorized replacement or a
+ * post-registration mutation from substituting untrusted analysis.
+ */
 export function registerLabModule(module: LabModule): LabModule {
   if (!module || typeof module.analyzer !== 'function' || !module.kind) throw new Error('a lab module needs a kind and an analyzer function')
   const existing = REGISTRY.get(module.kind)
-  if (existing && existing !== module) throw new Error(`a different module is already registered for kind "${module.kind}"`)
-  REGISTRY.set(module.kind, module)
-  return module
+  if (existing) {
+    if (existing !== module) throw new Error(`a different module is already registered for kind "${module.kind}"`)
+    return existing
+  }
+  const frozen = Object.freeze({ ...module })
+  REGISTRY.set(module.kind, frozen)
+  return frozen
 }
 
 /** The trusted modules currently registered. */

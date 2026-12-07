@@ -6,8 +6,9 @@ import {
   validateLabInputs, type Finding, type LabInput,
 } from '../seclab/evidence'
 import { runInLab, reproduceInLab, registerLabModule, isTrusted, LAB_CONSTRAINTS, type LabModule } from '../seclab/lab'
-import { parseSyntheticLog, detectIncidents, logAnalysisModule } from '../seclab/logAnalysis'
+import { parseSyntheticLog, detectIncidents, classifyAuthEvent, privilegeMechanism, logAnalysisModule } from '../seclab/logAnalysis'
 import { reviewCode, codeReviewModule } from '../seclab/codeReview'
+import { combinedIncidentReport, remediationFor } from '../seclab/incidentReport'
 
 /**
  * W-05 acceptance: the safe engineering laboratory. Pure, offline, synthetic-fixture only; no scan
@@ -275,5 +276,100 @@ describe('T-115 log-analysis robustness (defects 3, 4 & 5)', () => {
     const validPorts = Array.from({ length: 12 }, (_, i) =>
       `2026-12-01T01:00:${String(i).padStart(2, '0')}Z ip=203.0.113.9 action=connect port=${1000 + i}`).join('\n')
     expect(detectIncidents(parseSyntheticLog(validPorts)).map(x => x.rule)).toContain('recon:port-scan')
+  })
+})
+
+// ── CP-021 corrections (seven defects) + positive/negative fixtures ───────────────────────────────
+describe('W-05 CP-021 corrections', () => {
+  // (1) Trusted module definitions are immutable.
+  it('freezes trusted module definitions (immutable)', () => {
+    expect(Object.isFrozen(logAnalysisModule)).toBe(true)
+    expect(Object.isFrozen(codeReviewModule)).toBe(true)
+    expect(() => { (logAnalysisModule as { analyzer: unknown }).analyzer = () => [] }).toThrow()
+  })
+
+  // (2) Unauthorized registration / replacement is prevented.
+  it('prevents replacing a registered kind with a different module', () => {
+    expect(() => registerLabModule({ kind: 'log-analysis', title: 'evil', analyzer: () => [] })).toThrow(/already registered/)
+    // Re-registering the SAME frozen module object is a no-op (idempotent), not an error.
+    expect(registerLabModule(logAnalysisModule)).toBe(logAnalysisModule)
+  })
+
+  // (3) Port-scan correlation uses a bounded chronological window.
+  it('only flags a port scan when the distinct ports fall WITHIN the window', () => {
+    // 12 distinct ports, but spread one per hour → NOT within a 10-minute window → no scan.
+    const spread = Array.from({ length: 12 }, (_, i) =>
+      `2026-12-01T${String(i).padStart(2, '0')}:00:00Z ip=203.0.113.9 action=connect port=${1000 + i}`).join('\n')
+    expect(detectIncidents(parseSyntheticLog(spread)).map(x => x.rule)).not.toContain('recon:port-scan')
+    // The same 12 ports within a minute → a scan.
+    const burst = Array.from({ length: 12 }, (_, i) =>
+      `2026-12-01T00:00:${String(i).padStart(2, '0')}Z ip=203.0.113.9 action=connect port=${1000 + i}`).join('\n')
+    expect(detectIncidents(parseSyntheticLog(burst)).map(x => x.rule)).toContain('recon:port-scan')
+  })
+
+  // (4) Structured authentication and privilege-event classification.
+  it('classifies auth and privilege events structurally', () => {
+    const [ok, bad, out, sudo] = parseSyntheticLog([
+      '2026-12-01T00:00:00Z ip=10.0.0.1 user=a action=login outcome=success',
+      '2026-12-01T00:00:01Z ip=10.0.0.1 user=a action=login outcome=failure',
+      '2026-12-01T00:00:02Z ip=10.0.0.1 user=a action=logout',
+      '2026-12-01T00:00:03Z ip=10.0.0.1 user=a action=sudo',
+    ].join('\n'))
+    expect(classifyAuthEvent(ok)).toBe('login-success')
+    expect(classifyAuthEvent(bad)).toBe('login-failure')
+    expect(classifyAuthEvent(out)).toBe('logout')
+    expect(classifyAuthEvent(sudo)).toBe('privilege')
+    expect(privilegeMechanism(sudo)).toBe('sudo')
+    // A privilege escalation finding names the mechanism.
+    const log = [
+      ...Array.from({ length: 2 }, (_, i) => `2026-12-01T00:00:0${i}Z ip=10.0.0.5 user=alice action=login outcome=failure`),
+      '2026-12-01T00:00:05Z ip=10.0.0.5 user=alice action=role-change role=admin',
+    ].join('\n')
+    const esc = detectIncidents(parseSyntheticLog(log)).find(x => x.rule === 'auth:privilege-escalation')
+    expect(esc).toBeTruthy()
+    expect(esc!.message).toMatch(/role-change/)
+  })
+
+  // (5) Original evidence filenames and line references are preserved.
+  it('preserves the source filename and line in evidence references', () => {
+    const file = Array.from({ length: 6 }, (_, i) => `2026-12-01T00:00:0${i}Z ip=10.0.0.5 user=alice action=login outcome=failure`).join('\n')
+    const report = runInLab(logAnalysisModule, [{ name: 'auth.log', content: file }])
+    const brute = report.findings.find(f => f.rule === 'auth:brute-force')!
+    expect(brute.location).toMatch(/^auth\.log:\d+$/)              // real filename + line, not a blob line
+    expect(brute.evidence.every(e => e.startsWith('auth.log:'))).toBe(true)
+  })
+
+  // (6) A combined incident report with confidence levels and defensive remediation.
+  it('produces a combined incident report with confidence levels and remediation', () => {
+    const logs = [{ name: 'auth.log', content: Array.from({ length: 6 }, (_, i) => `2026-12-01T00:00:0${i}Z ip=10.0.0.5 user=alice action=login outcome=failure`).join('\n') }]
+    const code = [{ name: 'app.ts', content: "const q = 'SELECT * FROM users WHERE id = ' + id\n" }]
+    const combined = combinedIncidentReport(logs, code, { at: '2026-12-02T00:00:00Z' })
+    expect(combined.report.kind).toBe('combined-incident')
+    expect(combined.report.findings.length).toBeGreaterThanOrEqual(2)
+    expect(combined.recommendations.length).toBeGreaterThanOrEqual(2)
+    expect(combined.recommendations.every(r => r.remediation.length > 0)).toBe(true)
+    expect(combined.recommendations.find(r => r.rule === 'code:sql-injection')!.remediation).toMatch(/parameterised|prepared/i)
+    expect(combined.byConfidence.high + combined.byConfidence.medium + combined.byConfidence.low).toBe(combined.report.findings.length)
+    expect(remediationFor('auth:brute-force')).toMatch(/lockout|rate/i)
+    expect(() => combinedIncidentReport([], [])).toThrow(/at least one/)
+  })
+})
+
+describe('W-05 positive and negative regression fixtures', () => {
+  const POS_BRUTE = Array.from({ length: 6 }, (_, i) => `2026-12-01T00:00:0${i}Z ip=10.0.0.5 user=alice action=login outcome=failure`).join('\n')
+  const NEG_FEW_FAILS = Array.from({ length: 3 }, (_, i) => `2026-12-01T00:00:0${i}Z ip=10.0.0.5 user=alice action=login outcome=failure`).join('\n')
+  const NEG_BACKUP = Array.from({ length: 8 }, (_, i) => `2026-12-01T00:00:0${i}Z ip=10.0.0.9 action=backup outcome=failure`).join('\n')
+  const POS_SQLI = "const q = 'SELECT * FROM t WHERE id = ' + id\n"
+  const NEG_SAFE_SQL = "db.query('SELECT * FROM t WHERE id = ?', [id])\n"
+
+  it('POSITIVE fixtures trigger the expected detectors', () => {
+    expect(detectIncidents(parseSyntheticLog(POS_BRUTE)).map(f => f.rule)).toContain('auth:brute-force')
+    expect(reviewCode([{ name: 'a.ts', content: POS_SQLI }]).map(f => f.rule)).toContain('code:sql-injection')
+  })
+
+  it('NEGATIVE fixtures trigger nothing (no false positives)', () => {
+    expect(detectIncidents(parseSyntheticLog(NEG_FEW_FAILS))).toEqual([])      // below threshold
+    expect(detectIncidents(parseSyntheticLog(NEG_BACKUP))).toEqual([])          // not auth
+    expect(reviewCode([{ name: 'a.ts', content: NEG_SAFE_SQL }])).toEqual([])   // parameterised query
   })
 })

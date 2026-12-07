@@ -65,6 +65,31 @@ that fail against `eb42f6f` and pass after the fix:
 **Trusted module registry.** Only modules registered via `registerLabModule` execute; `runInLab`
 refuses any other (and a kind cannot be re-registered to a different module).
 
+## CP-021 corrections (seven defects + positive/negative fixtures)
+
+Each behavioral defect has a regression test that fails against `ecb437c` and passes after:
+
+1. **Immutable module definitions.** `registerLabModule` freezes the module and returns the frozen
+   definition, so its kind/analyzer cannot be swapped after registration.
+2. **No unauthorized registration/replacement.** A kind already registered cannot be re-registered to
+   a different module; re-registering the same frozen module is an idempotent no-op.
+3. **Bounded chronological port-scan.** Port-scan correlation now counts distinct ports from one IP
+   *within the window* (sliding, chronological) — 12 ports spread one-per-hour no longer trip a scan.
+4. **Structured auth/privilege classification.** `classifyAuthEvent` (login-success / login-failure /
+   logout / privilege / other) and `privilegeMechanism` (sudo / su / setuid / role-change / grant)
+   drive detection; privilege-escalation findings name the mechanism.
+5. **Preserved filenames + line references.** The log module parses each fixture *separately*, so a
+   finding's `location` is `filename:line` and its evidence lines are prefixed `filename:line` —
+   not a line number into a concatenated blob.
+6. **Combined incident report.** `combinedIncidentReport(logInputs, codeInputs)` merges the trusted
+   modules' findings into one reproducible report with confidence counts and a per-rule **defensive
+   remediation** recommendation (defensive guidance only).
+7. **Positive and negative fixtures.** Regression fixtures that must trigger (brute force, SQLi) and
+   must NOT (sub-threshold failures, a failed backup, a parameterised query).
+
+Evidence (2026-12-06): `w05-defensive-cyber.test.ts` **31/31** (23 + 8; the 4 behavioral defects
+demonstrated failing on `ecb437c`); full suite **1624/1624**; tsc main+renderer 0; build:main 0.
+
 ## Safety and scope
 
 - **Offline by construction, NOT OS-enforced containment (honest scope).** The lab's offline

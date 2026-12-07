@@ -9,6 +9,7 @@ export * from './evidence'
 export * from './lab'
 export * from './logAnalysis'
 export * from './codeReview'
+export * from './incidentReport'
 
 import { logAnalysisModule } from './logAnalysis'
 import { codeReviewModule } from './codeReview'
