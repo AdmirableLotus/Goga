@@ -6,6 +6,7 @@ import {
   type RcDischargeInput, type RlcStepInput, type RlcStepResult, type ResistorNetworkInput, type ResistorNetworkResult,
   type SeriesKirchhoffInput, type SeriesKirchhoffResult,
 } from './circuits'
+import { solveNodalDc, NODAL_TOLERANCE, type Netlist, type NodalDcResult } from './nodal'
 
 /**
  * W-06: the electrical-engineering laboratory — the same trusted, offline, reproducible evidence
@@ -58,6 +59,7 @@ const REGISTRY = new Map<string, SimModule<any, any>>()
  *  is not approved is refused, so no arbitrary simulator can join the trusted set. */
 export const APPROVED_SIM_KINDS: ReadonlySet<string> = new Set([
   'resistor-divider', 'resistor-network', 'series-kirchhoff', 'rc-step', 'rc-discharge', 'rlc-step',
+  'nodal-dc',
 ])
 
 /** Register a trusted simulation module. A kind cannot be re-registered to a different module. */
@@ -180,7 +182,15 @@ export const seriesKirchhoffModule: SimModule<SeriesKirchhoffInput, SeriesKirchh
   simulate: (input: SeriesKirchhoffInput) => { const payload = seriesKirchhoff(input); return { payload, error: Math.max(payload.error, Math.abs(payload.kvlResidual)) } },
 })
 
+export const nodalDcModule: SimModule<Netlist, NodalDcResult> = registerSimModule({
+  kind: 'nodal-dc',
+  title: 'Nodal DC operating point (MNA)',
+  tolerance: NODAL_TOLERANCE,
+  simulate: (input: Netlist) => { const payload = solveNodalDc(input); return { payload, error: Math.max(payload.residual, payload.kclError) } },
+})
+
 /** The simulation modules available in the EE lab today (immutable — use trustedSimModules() to enumerate). */
 export const EE_MODULES: ReadonlyArray<SimModule<any, any>> = Object.freeze([
   resistorDividerModule, rcStepModule, rcDischargeModule, rlcStepModule, resistorNetworkModule, seriesKirchhoffModule,
+  nodalDcModule,
 ])

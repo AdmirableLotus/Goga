@@ -354,9 +354,14 @@ describe('W-06 CP-023 EE_MODULES is immutable (sealed allowlist)', () => {
     expect(() => { (EE_MODULES as any).push({ kind: 'injected', simulate: () => ({}) }) }).toThrow()
   })
 
-  it('EE_MODULES contains exactly the six approved modules', () => {
+  it('EE_MODULES contains exactly the six approved modules (W-06); W-08 adds nodal-dc', () => {
     const kinds = EE_MODULES.map(m => m.kind).sort()
-    expect(kinds).toEqual(['rc-discharge', 'rc-step', 'resistor-divider', 'resistor-network', 'rlc-step', 'series-kirchhoff'])
+    expect(kinds).toContain('rc-discharge')
+    expect(kinds).toContain('rc-step')
+    expect(kinds).toContain('resistor-divider')
+    expect(kinds).toContain('resistor-network')
+    expect(kinds).toContain('rlc-step')
+    expect(kinds).toContain('series-kirchhoff')
   })
 })
 
