@@ -16,9 +16,13 @@ RUN useradd --create-home --uid 10001 goga
 # NO network at all. Only the lockfiles are copied here (not the source), so the image is a pure
 # toolchain and carries no project secrets.
 WORKDIR /opt/toolchain
-COPY package.json package-lock.json* ./
-# `npm ci` needs the network at BUILD time only; the running container uses --network=none.
-RUN npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+# The lockfile is REQUIRED (no glob, no fallback): the build fails if it is absent, so the image can
+# only ever carry the EXACT locked dependencies.
+COPY package.json package-lock.json ./
+# `npm ci` installs exactly the lockfile (and errors if package.json and the lock disagree). NO
+# `npm install` fallback — an unlocked/looser install is never silently substituted. Network is used
+# at BUILD time only; the running container uses --network=none.
+RUN npm ci --no-audit --no-fund
 
 # The private copy is bind-mounted here at run time (read-write), with /opt/toolchain/node_modules
 # linked in so the toolchain resolves. See scripts/selfdev-sandbox.sh for the exact run command.

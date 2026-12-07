@@ -565,3 +565,38 @@ describe('T-106 — approval integrity and verified rollback (CP014)', () => {
     expect(run.patchHash).toBe(sha256(run.diff))
   }, 90_000)
 })
+
+// ── CP-022 P3 sandbox hardening ───────────────────────────────────────────────────────────────────
+describe('T-103b — CP-022 sandbox hardening: read-only volume and exact locked dependencies', () => {
+  it('wrapper_cmd mounts the dependency volume read-only (:ro)', () => {
+    const sh = require('fs').readFileSync(
+      require('path').join(__dirname, '../../../../scripts/selfdev-sandbox.sh'), 'utf8')
+    // The node_modules volume must be mounted :ro so model code cannot write to the baked toolchain.
+    expect(sh).toMatch(/node_modules[^"']*:ro/)
+    // The old mutable mount (without :ro) must not be present.
+    expect(sh).not.toMatch(/node_modules["']?\s*-w\b/)
+  })
+
+  it('wrapper_cmd includes --security-opt no-new-privileges', () => {
+    const sh = require('fs').readFileSync(
+      require('path').join(__dirname, '../../../../scripts/selfdev-sandbox.sh'), 'utf8')
+    expect(sh).toMatch(/--security-opt\s+no-new-privileges/)
+  })
+
+  it('Dockerfile uses npm ci without an npm install fallback', () => {
+    const df = require('fs').readFileSync(
+      require('path').join(__dirname, '../../../../docker/selfdev-sandbox.Dockerfile'), 'utf8')
+    // Must use npm ci (exact lockfile install).
+    expect(df).toMatch(/RUN npm ci/)
+    // Must NOT have a fallback: the || npm install pattern is the defect being corrected.
+    expect(df).not.toMatch(/\|\|\s*npm install/)
+  })
+
+  it('Dockerfile COPY uses the exact lockfile name (no glob)', () => {
+    const df = require('fs').readFileSync(
+      require('path').join(__dirname, '../../../../docker/selfdev-sandbox.Dockerfile'), 'utf8')
+    // package-lock.json* (glob) would silently succeed without a lockfile; the fix uses the exact name.
+    expect(df).toMatch(/COPY package\.json package-lock\.json \.\//)
+    expect(df).not.toMatch(/package-lock\.json\*/)
+  })
+})

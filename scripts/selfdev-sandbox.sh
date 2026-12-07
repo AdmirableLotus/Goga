@@ -25,7 +25,7 @@ have_docker() { command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1
 #   a linked node_modules so the baked toolchain resolves offline.
 # No -e / --env-file: the container inherits NONE of the host's environment, so no credential can leak.
 wrapper_cmd() {
-  printf '%s' "docker run --rm --network=none --read-only --tmpfs /tmp --tmpfs /work/.cache --cap-drop=ALL --pids-limit=256 --memory=2g -v \"\$PWD\":/work -v ${IMAGE%%:*}-modules:/work/node_modules -w /work ${IMAGE}"
+  printf '%s' "docker run --rm --network=none --read-only --tmpfs /tmp --tmpfs /work/.cache --cap-drop=ALL --security-opt no-new-privileges --pids-limit=256 --memory=2g -v \"\$PWD\":/work -v ${IMAGE%%:*}-modules:/work/node_modules:ro -w /work ${IMAGE}"
 }
 
 case "${1:-check}" in
