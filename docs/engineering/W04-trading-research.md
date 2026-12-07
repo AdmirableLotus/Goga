@@ -79,6 +79,32 @@ Six independently-reproduced corrections, each with a regression test:
 6. **Held-out always fingerprinted.** `dataFingerprints.{train,heldOut}` are computed every run, even
    when no candidate qualifies and nothing is selected.
 
+## Rolling walk-forward (`strategy/walkForward.ts`)
+
+A single out-of-sample split says whether one choice is overfit; a rolling walk-forward says whether
+the *way* a strategy is chosen holds up as the market moves. Three contiguous, non-overlapping
+windows slide across the series:
+
+- **Train** — candidates evaluated and risk-gated (in-sample reference).
+- **Validation** — the best eligible candidate is **selected** here, by validation return. The test
+  window is never used for selection (a test asserts selection equals the max validation return).
+- **Test (held out)** — the selected candidate is run once; that after-cost result is the fold's.
+
+`planFolds` lays out the rolling folds (`trainBars`/`validationBars`/`testBars`/`step`); `runWalkForward`
+produces, per fold: the test window's **market regime** (bull/bear/sideways) and result vs
+buy-and-hold; **transaction costs, slippage, turnover and drawdown**; and a **simulated execution
+ledger** of `order`/`fill`/`rejection`/`cancellation` records (an end-of-window forced close is a
+cancellation, not a strategy exit). Across folds it aggregates **per-regime** performance, **learns
+from rejected strategies** (what gate turned down how many candidate-folds, descriptive only), keeps
+an **immutable journal** of every candidate in every fold, and binds the whole history to an exact
+**fingerprint**. `reproduceWalkForward` re-runs from the bars and recomputes the fingerprint from the
+stored result, so the experiment history is reproducible and tamper-evident. All offline and
+simulated — no order is placed; the integrity safeguards (bar validation, strict risk limits,
+immutable journal, exact fingerprints) are reused from `experiment.ts`.
+
+Evidence (2026-12-06): `w04-walk-forward.test.ts` **13/13**; `w04-trading-research.test.ts` still
+**22/22**; tsc main+renderer 0; build:main 0.
+
 ## Limitations
 
 1. Selection uses a single transparent objective (in-sample total return, drawdown tie-break); it is
