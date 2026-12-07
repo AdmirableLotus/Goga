@@ -4,7 +4,9 @@ import { describe, expect, it } from 'vitest'
 import type { BacktestConfig, Bar } from '../../../shared/strategy'
 import {
   DEFAULT_RISK_LIMITS, runExperiment, reproduceExperiment, splitIndex,
+  assertValidBars, resolveRiskLimits, computeExperimentFingerprint,
 } from '../strategy/experiment'
+import type { DecisionRecord } from '../aitrader/decisionRecord'
 
 /**
  * W-04 acceptance: autonomous trading research — out-of-sample experiments.
@@ -190,5 +192,95 @@ describe('W-04 — offline and order-free', () => {
 
   it('needs at least one candidate', () => {
     expect(() => runExperiment(wave(240), [], { symbol: 'TEST' })).toThrow(/at least one candidate/)
+  })
+})
+
+// ── Research-integrity corrections — six independently reproduced failures ────────────────────────
+describe('W-04 integrity — the six corrections', () => {
+  // (1) Invalid, duplicate or out-of-order bar timestamps, and invalid numerical data, are refused.
+  it('rejects invalid, duplicate or out-of-order timestamps and invalid OHLCV', () => {
+    const good = wave(240)
+    expect(() => assertValidBars(good)).not.toThrow()
+    const dup = wave(10); dup[5] = { ...dup[5], t: dup[4].t }
+    expect(() => assertValidBars(dup)).toThrow(/duplicate timestamp/)
+    const ooo = wave(10); const tmp = ooo[6]; ooo[6] = ooo[7]; ooo[7] = tmp
+    expect(() => assertValidBars(ooo)).toThrow(/out of order|duplicate/)
+    const badT = wave(10); badT[3] = { ...badT[3], t: 'not-a-date' }
+    expect(() => assertValidBars(badT)).toThrow(/invalid timestamp/)
+    const nan = wave(10); nan[2] = { ...nan[2], c: NaN }
+    expect(() => assertValidBars(nan)).toThrow(/invalid c/)
+    const inf = wave(10); inf[2] = { ...inf[2], o: Infinity }
+    expect(() => assertValidBars(inf)).toThrow(/invalid o/)
+    const negV = wave(10); negV[2] = { ...negV[2], v: -1 }
+    expect(() => assertValidBars(negV)).toThrow(/negative volume/)
+    const ohlc = wave(10); ohlc[2] = { ...ohlc[2], h: ohlc[2].l - 1 }
+    expect(() => assertValidBars(ohlc)).toThrow(/OHLC bounds/)
+    // runExperiment refuses bad bars before doing anything.
+    expect(() => runExperiment(dup, field, { symbol: 'TEST' })).toThrow(/duplicate timestamp/)
+  })
+
+  // (2) Risk limits are validated strictly: NaN, infinity and out-of-range values are rejected.
+  it('rejects invalid risk limits (NaN, infinity, out of range, non-integer minTrades)', () => {
+    expect(() => resolveRiskLimits({ maxDrawdown: NaN })).toThrow(/finite number/)
+    expect(() => resolveRiskLimits({ maxExposure: Infinity })).toThrow(/finite number/)
+    expect(() => resolveRiskLimits({ maxDrawdown: 1.5 })).toThrow(/between 0 and 1/)
+    expect(() => resolveRiskLimits({ maxDrawdown: -0.1 })).toThrow(/between 0 and 1/)
+    expect(() => resolveRiskLimits({ minTrades: -3 })).toThrow(/between 0 and/)
+    expect(() => resolveRiskLimits({ minTrades: 2.5 })).toThrow(/whole number/)
+    expect(() => runExperiment(wave(240), field, { riskLimits: { maxDrawdown: NaN } })).toThrow(/finite number/)
+    // A valid partial resolves with defaults merged.
+    expect(resolveRiskLimits({ minTrades: 3 })).toEqual({ ...DEFAULT_RISK_LIMITS, minTrades: 3 })
+  })
+
+  // (3) The ENTIRE decision journal is immutable — the array, not merely each record.
+  it('freezes the whole journal array, not merely the individual records', () => {
+    const r = runExperiment(wave(240), field, { symbol: 'TEST', riskLimits: { minTrades: 1 } })
+    expect(Object.isFrozen(r.decisions)).toBe(true)
+    expect(() => (r.decisions as DecisionRecord[]).push(r.decisions[0])).toThrow()
+    expect(() => (r.decisions as DecisionRecord[]).pop()).toThrow()
+    expect(() => { (r.decisions[0] as { action: string }).action = 'x' }).toThrow()
+  })
+
+  // (4) The fingerprint binds the whole experiment: tampering with any bound field is detected.
+  it('binds data, candidates, limits, selection, baselines, verdict and journal into the fingerprint', () => {
+    const bars = wave(240)
+    const r = runExperiment(bars, field, { symbol: 'TEST', riskLimits: { minTrades: 1 } })
+    expect(computeExperimentFingerprint(r)).toBe(r.experimentFingerprint)
+    // Tamper with a baseline number → detected.
+    const t1 = structuredClone(r); t1.baselines[0].outOfSampleReturn += 0.0001
+    expect(computeExperimentFingerprint(t1)).not.toBe(t1.experimentFingerprint)
+    expect(reproduceExperiment(t1, bars).reasons.join(' ')).toMatch(/tamper|altered/i)
+    // Tamper with the verdict → detected.
+    const t2 = structuredClone(r); t2.verdict.beatBuyHold = !t2.verdict.beatBuyHold
+    expect(reproduceExperiment(t2, bars).reproducible).toBe(false)
+    // Tamper with the selection's out-of-sample return → detected.
+    const t3 = structuredClone(r); if (t3.selected) t3.selected.outOfSampleReturn += 1
+    expect(reproduceExperiment(t3, bars).reproducible).toBe(false)
+    // Tamper with a journal entry's recorded content → detected.
+    const t4 = structuredClone(r); (t4.decisions[0] as { reasoning: string }).reasoning = 'rewritten'
+    expect(computeExperimentFingerprint(t4)).not.toBe(t4.experimentFingerprint)
+  })
+
+  // (5) The whole experiment reproduces independently, and tampering is caught.
+  it('reproduces the whole experiment from the bars and flags tampering', () => {
+    const bars = wave(240)
+    const r = runExperiment(bars, field, { symbol: 'TEST', at: '2026-06-01T00:00:00Z', riskLimits: { minTrades: 1 } })
+    const rep = reproduceExperiment(r, bars)
+    expect(rep.reproducible).toBe(true)
+    expect(rep.reasons).toEqual([])
+    // The fingerprint is independent of id/timestamp: a run at a different time matches.
+    const later = runExperiment(bars, field, { symbol: 'TEST', at: '2027-01-01T00:00:00Z', riskLimits: { minTrades: 1 } })
+    expect(later.experimentFingerprint).toBe(r.experimentFingerprint)
+  })
+
+  // (6) The held-out data is ALWAYS fingerprinted, even when no candidate qualifies.
+  it('always fingerprints both segments, even when nothing is selected', () => {
+    const r = runExperiment(wave(240), field, { symbol: 'TEST', riskLimits: { minTrades: 10_000 } })
+    expect(r.selected).toBeNull()
+    expect(r.dataFingerprints.train).toMatch(/^[0-9a-f]{64}$/)
+    expect(r.dataFingerprints.heldOut).toMatch(/^[0-9a-f]{64}$/)
+    expect(r.dataFingerprints.heldOut).not.toBe(r.dataFingerprints.train)
+    // And it still reproduces, with the held-out fingerprint bound in.
+    expect(reproduceExperiment(r, wave(240)).reproducible).toBe(true)
   })
 })

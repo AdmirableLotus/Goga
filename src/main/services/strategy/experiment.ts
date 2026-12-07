@@ -1,7 +1,7 @@
 import { randomUUID } from 'crypto'
 import type { BacktestConfig, Bar, StrategyId, StrategyParams } from '../../../shared/strategy'
 import { DEFAULT_BACKTEST, resolveParams, warmupBars } from './engine'
-import { exactHash, researchRecord, reproduceResearch, type ResearchRecord } from './research'
+import { exactHash, fingerprintBars, researchRecord, type ResearchRecord } from './research'
 import { recordDecision, type DecisionRecord } from '../aitrader/decisionRecord'
 
 /**
@@ -18,20 +18,22 @@ import { recordDecision, type DecisionRecord } from '../aitrader/decisionRecord'
  *     out-of-sample result — after transaction costs, slippage, spread and the ATR stop, all from
  *     the existing engine — is what is compared against the baselines.
  *
- * On top of that:
- *   - RISK LIMITS gate candidates before selection: a candidate whose IN-SAMPLE max drawdown,
- *     exposure or trade count breaks a limit is rejected and can never be selected.
+ * Integrity, enforced in code:
+ *   - INPUT VALIDATION: bars must have valid, strictly increasing (unique, in-order) timestamps and
+ *     finite, internally consistent OHLCV; risk limits must be finite and in range. Bad input is
+ *     refused, not silently coerced.
+ *   - RISK LIMITS gate candidates before selection on their in-sample behaviour.
  *   - BASELINES: the held-out return is compared against buy-and-hold on the same held-out bars and
- *     against cash (0%). The verdict is whether the strategy actually beat them out-of-sample.
- *   - An IMMUTABLE DECISION JOURNAL records every candidate considered and why it was acted on or
- *     rejected (complete `DecisionRecord`s, frozen), so the experiment cannot flatter itself by
- *     hiding the candidates that lost.
- *   - REPRODUCIBLE: each segment is a reproducible research record, and the whole experiment carries
- *     an exact fingerprint; `reproduceExperiment` re-runs it and proves it lands bit-for-bit.
+ *     against cash (0%). The verdict reports whether the strategy beat them and the train→test gap.
+ *   - An IMMUTABLE DECISION JOURNAL: every candidate considered is a complete, frozen DecisionRecord,
+ *     and the whole journal array is frozen too — not merely the individual records.
+ *   - A BINDING FINGERPRINT over the WHOLE experiment: both data segments (always, even when nothing
+ *     qualifies), candidate configs, risk limits, selection, outcomes, baselines, verdict and the
+ *     journal. `reproduceExperiment` re-runs from the bars AND checks the stored result against its
+ *     own fingerprint, so any tampering after the fact is detected.
  *
  * It is OFFLINE and EXPERIMENTAL: pure functions over the bars handed in, no network, no broker, no
- * order ever placed, nothing wired to live trading. The strategy version string ties a decision to
- * the exact engine rules that made it.
+ * order ever placed, nothing wired to live trading.
  */
 
 export const EXPERIMENT_ENGINE_VERSION = '1'
@@ -40,18 +42,20 @@ export const STRATEGY_VERSION = `engine-1+experiment-${EXPERIMENT_ENGINE_VERSION
 
 /** Risk limits an experiment enforces on a candidate's IN-SAMPLE behaviour before it may be selected. */
 export interface RiskLimits {
-  /** Reject a candidate whose in-sample max drawdown exceeds this fraction (0.5 = 50%). */
+  /** Reject a candidate whose in-sample max drawdown exceeds this fraction (0.5 = 50%). 0..1. */
   maxDrawdown: number
-  /** Reject a candidate with fewer than this many in-sample trades (too few to judge). */
+  /** Reject a candidate with fewer than this many in-sample trades (too few to judge). Integer ≥ 0. */
   minTrades: number
-  /** Reject a candidate whose in-sample time-in-market exceeds this fraction (1 = always allowed). */
+  /** Reject a candidate whose in-sample time-in-market exceeds this fraction (1 = always allowed). 0..1. */
   maxExposure: number
 }
 
 export const DEFAULT_RISK_LIMITS: RiskLimits = { maxDrawdown: 0.5, minTrades: 5, maxExposure: 1 }
 
-/** Where to cut the bars into train and held-out. Exactly one of the two is used; trainFraction by default. */
+/** Where to cut the bars into train and held-out. Exactly one is used (index > date > fraction). */
 export interface SplitSpec {
+  /** An explicit boundary index: bars[0..index) train, bars[index..] held out. Used for reproduction. */
+  index?: number
   /** Fraction of bars used for training; the rest is held out. Must be strictly between 0 and 1. */
   trainFraction?: number
   /** Or an explicit ISO date: bars with t < splitDate train, bars with t >= splitDate are held out. */
@@ -105,6 +109,8 @@ export interface ExperimentResult {
   engineVersion: string
   symbol: string
   offline: boolean
+  /** The exact fingerprints of BOTH data segments — always present, even when nothing qualifies. */
+  dataFingerprints: { train: string; heldOut: string }
   split: {
     index: number
     trainBars: number
@@ -118,8 +124,8 @@ export interface ExperimentResult {
   baselines: BaselineComparison[]
   verdict: { beatBuyHold: boolean; beatCash: boolean; note: string }
   /** The complete, immutable decision journal: one record per candidate plus the final verdict. */
-  decisions: DecisionRecord[]
-  /** Exact fingerprint over every input and recorded result — reproducible to one ULP. */
+  decisions: ReadonlyArray<DecisionRecord>
+  /** Exact fingerprint binding the WHOLE experiment; `reproduceExperiment` detects any tampering. */
   experimentFingerprint: string
   warnings: string[]
 }
@@ -129,21 +135,68 @@ function newId(given?: string): string {
   try { return `exp-${randomUUID()}` } catch { return `exp-${Date.now()}` }
 }
 
-/** Recursively freeze a decision record (and its arrays) so the journal is immutable once written. */
+/** Recursively freeze a decision record (and its arrays) so a record cannot be altered once written. */
 function freezeDecision(d: DecisionRecord): DecisionRecord {
   Object.freeze(d.dataSources)
   Object.freeze(d.provenanceIds)
   return Object.freeze(d)
 }
 
+const FINITE = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x)
+
+/**
+ * Refuse bars that cannot be trusted as evidence: non-array/empty, an unparseable timestamp, a
+ * timestamp that duplicates or precedes the previous one (out of order), or non-finite / internally
+ * inconsistent OHLCV (non-positive price, negative volume, a high below a low/open/close, etc.).
+ * Throws naming the offending bar; silent coercion is never allowed.
+ */
+export function assertValidBars(bars: Bar[]): void {
+  if (!Array.isArray(bars) || bars.length === 0) throw new Error('bars must be a non-empty array')
+  let prev = -Infinity
+  for (let i = 0; i < bars.length; i++) {
+    const b = bars[i]
+    if (!b || typeof b !== 'object') throw new Error(`bar ${i} is not an object`)
+    const t = Date.parse(b.t)
+    if (Number.isNaN(t)) throw new Error(`bar ${i} has an invalid timestamp "${b.t}"`)
+    if (t === prev) throw new Error(`bar ${i} has a duplicate timestamp "${b.t}"`)
+    if (t < prev) throw new Error(`bar ${i} timestamp "${b.t}" is out of order (before the previous bar)`)
+    prev = t
+    for (const k of ['o', 'h', 'l', 'c', 'v'] as const) {
+      if (!FINITE(b[k])) throw new Error(`bar ${i} has invalid ${k} (${String(b[k])})`)
+    }
+    if (b.o <= 0 || b.h <= 0 || b.l <= 0 || b.c <= 0) throw new Error(`bar ${i} has a non-positive price`)
+    if (b.v < 0) throw new Error(`bar ${i} has negative volume`)
+    if (b.h < b.l || b.h < b.o || b.h < b.c || b.l > b.o || b.l > b.c) throw new Error(`bar ${i} violates OHLC bounds (high ≥ open/close/low and low ≤ open/close)`)
+  }
+}
+
+/** Validate and resolve the risk limits strictly: finite numbers, in range, minTrades an integer. */
+export function resolveRiskLimits(given: Partial<RiskLimits> = {}): RiskLimits {
+  const limits: RiskLimits = { ...DEFAULT_RISK_LIMITS, ...given }
+  const range = (name: keyof RiskLimits, min: number, max: number, integer = false): void => {
+    const v = limits[name]
+    if (!FINITE(v)) throw new Error(`risk limit ${name} must be a finite number (got ${String(v)})`)
+    if (v < min || v > max) throw new Error(`risk limit ${name} must be between ${min} and ${max} (got ${v})`)
+    if (integer && !Number.isInteger(v)) throw new Error(`risk limit ${name} must be a whole number (got ${v})`)
+  }
+  range('maxDrawdown', 0, 1)
+  range('maxExposure', 0, 1)
+  range('minTrades', 0, Number.MAX_SAFE_INTEGER, true)
+  return limits
+}
+
 /**
  * The chronological split index: bars[0..index) are training, bars[index..] are held out. Bars are
- * assumed already in time order (the engine's contract). Throws if the spec is invalid or either
- * side would be empty.
+ * assumed already validated and in time order. Precedence: explicit index > splitDate > fraction.
+ * Throws if the spec is invalid or either side would be empty.
  */
 export function splitIndex(bars: Bar[], split: SplitSpec = {}): number {
   const n = bars.length
   if (n < 2) throw new Error('an experiment needs at least two bars to split into train and held-out')
+  if (split.index !== undefined) {
+    if (!Number.isInteger(split.index) || split.index <= 0 || split.index >= n) throw new Error(`split index ${split.index} is out of range for ${n} bars`)
+    return split.index
+  }
   if (split.splitDate !== undefined) {
     if (Number.isNaN(Date.parse(split.splitDate))) throw new Error(`invalid split date "${split.splitDate}"`)
     const cut = Date.parse(split.splitDate)
@@ -175,21 +228,61 @@ function riskGate(rec: ResearchRecord, trainBars: number, testBars: number, limi
 }
 
 /**
- * Run an out-of-sample experiment: split the bars, evaluate each candidate IN-SAMPLE, reject those
- * that break a risk limit, SELECT the best eligible candidate on the training data alone, then run
- * that one ONCE on the held-out bars and compare it against buy-and-hold and cash. Returns the full
- * result with an immutable decision journal and an exact, reproducible fingerprint.
+ * The exact fingerprint that binds the WHOLE experiment to a single hash: both data segments, the
+ * split, the risk limits, every candidate (config, eligibility, rejecting gate, in-sample inputs and
+ * result), the selection, its out-of-sample outcome and overfitting gap, the baselines, the verdict,
+ * and the journal — by their deterministic CONTENT, not their random ids or timestamps. Recomputing
+ * this from a stored result and comparing to its recorded fingerprint detects any tampering.
+ */
+export function computeExperimentFingerprint(result: ExperimentResult): string {
+  return exactHash({
+    engineVersion: EXPERIMENT_ENGINE_VERSION,
+    symbol: result.symbol,
+    split: {
+      index: result.split.index, trainBars: result.split.trainBars, testBars: result.split.testBars,
+      trainFrom: result.split.trainFrom, trainTo: result.split.trainTo, testFrom: result.split.testFrom, testTo: result.split.testTo,
+    },
+    dataFingerprints: result.dataFingerprints,
+    riskLimits: result.riskLimits,
+    candidates: result.candidates.map(c => ({
+      strategyId: c.strategyId, params: c.params, config: c.config,
+      eligible: c.eligible, rejectedBy: c.rejectedBy, selected: c.selected,
+      inInputs: c.inSample.inputsFingerprint, inResult: c.inSample.resultHash,
+    })),
+    selected: result.selected ? {
+      strategyId: result.selected.strategyId, params: result.selected.params, config: result.selected.config,
+      inInputs: result.selected.inSample.inputsFingerprint, inResult: result.selected.inSample.resultHash,
+      outInputs: result.selected.outOfSample.inputsFingerprint, outResult: result.selected.outOfSample.resultHash,
+      inSampleReturn: result.selected.inSampleReturn, outOfSampleReturn: result.selected.outOfSampleReturn, degradation: result.selected.degradation,
+    } : null,
+    baselines: result.baselines.map(b => ({ name: b.name, outOfSampleReturn: b.outOfSampleReturn, beaten: b.beaten })),
+    verdict: result.verdict,
+    journal: result.decisions.map(d => ({
+      symbol: d.symbol, side: d.side, action: d.action, reasoning: d.reasoning,
+      strategyId: d.strategyId, strategyVersion: d.strategyVersion, dataSources: d.dataSources, rejectedBy: d.rejectedBy,
+    })),
+  })
+}
+
+/**
+ * Run an out-of-sample experiment: validate the bars and limits, split, evaluate each candidate
+ * IN-SAMPLE, reject those that break a risk limit, SELECT the best eligible candidate on the training
+ * data alone, then run that one ONCE on the held-out bars and compare it against buy-and-hold and
+ * cash. Returns the full result with an immutable decision journal and a binding fingerprint.
  *
  * Offline and order-free: it runs the pure engine over the bars it is handed and touches nothing else.
  */
 export function runExperiment(bars: Bar[], candidates: BacktestConfig[], opts: ExperimentOptions = {}): ExperimentResult {
   if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at))) throw new Error(`invalid experiment timestamp "${opts.at}"`)
   if (!Array.isArray(candidates) || candidates.length === 0) throw new Error('an experiment needs at least one candidate strategy')
+  assertValidBars(bars)
   const symbol = opts.symbol ?? ''
-  const limits: RiskLimits = { ...DEFAULT_RISK_LIMITS, ...opts.riskLimits }
+  const limits = resolveRiskLimits(opts.riskLimits)
   const idx = splitIndex(bars, opts.split)
   const train = bars.slice(0, idx)
   const test = bars.slice(idx)
+  // ALWAYS fingerprint both segments — even if no candidate qualifies, the held-out data is pinned.
+  const dataFingerprints = { train: fingerprintBars(train), heldOut: fingerprintBars(test) }
   const at = (opts.at !== undefined ? new Date(opts.at) : new Date()).toISOString()
   const trainSource = `offline:${symbol || 'bars'}:train:${train[0]?.t ?? ''}..${train[train.length - 1]?.t ?? ''}`
   const testSource = `offline:${symbol || 'bars'}:held-out:${test[0]?.t ?? ''}..${test[test.length - 1]?.t ?? ''}`
@@ -274,50 +367,51 @@ export function runExperiment(bars: Bar[], candidates: BacktestConfig[], opts: E
   if (test.length < 60) warnings.push(`Held-out set is only ${test.length} bars — a short out-of-sample test.`)
   if (candidates.length < 2) warnings.push('Only one candidate: an experiment with a field of candidates gives selection something to do.')
 
-  const experimentFingerprint = exactHash({
-    engineVersion: EXPERIMENT_ENGINE_VERSION,
-    symbol, splitIndex: idx, riskLimits: limits,
-    trainFingerprint: evals[0]?.inSample.dataFingerprint ?? '',
-    testFingerprint: selected?.outOfSample.dataFingerprint ?? '',
-    candidates: evals.map(e => e.inSample.inputsFingerprint),
-    inSampleResults: evals.map(e => e.inSample.resultHash),
-    selected: selected ? selected.outOfSample.inputsFingerprint : null,
-    outOfSampleResult: selected ? selected.outOfSample.resultHash : null,
-  })
-
-  return {
+  const result: ExperimentResult = {
     id: newId(opts.id), at, engineVersion: EXPERIMENT_ENGINE_VERSION, symbol,
     offline: evals.every(e => e.inSample.offline),
+    dataFingerprints,
     split: {
       index: idx, trainBars: train.length, testBars: test.length,
       trainFrom: train[0]?.t ?? '', trainTo: train[train.length - 1]?.t ?? '',
       testFrom: test[0]?.t ?? '', testTo: test[test.length - 1]?.t ?? '',
     },
     riskLimits: limits, candidates: evals, selected, baselines, verdict,
-    decisions, experimentFingerprint, warnings,
+    // Freeze the WHOLE journal array, not just each record — the journal is immutable once written.
+    decisions: Object.freeze(decisions),
+    experimentFingerprint: '', warnings,
   }
+  result.experimentFingerprint = computeExperimentFingerprint(result)
+  return result
 }
 
 /**
- * Re-run an experiment from its result and the ORIGINAL bars, and prove it reproduces: the same
- * split, the same per-candidate in-sample records (by hash), the same out-of-sample record, and the
- * same experiment fingerprint. Returns the reasons any of these diverged.
+ * Independently reproduce the whole experiment and detect any tampering. It does two things:
+ *   1. TAMPER CHECK — recompute the fingerprint from the stored result's OWN contents and compare to
+ *      its recorded `experimentFingerprint`. A mismatch means a bound field (a baseline, the verdict,
+ *      the selection, a candidate, …) was altered after the result was recorded.
+ *   2. REPRODUCTION — re-run the entire experiment from the ORIGINAL bars at the recorded split and
+ *      risk limits, and confirm the fresh run lands on the same fingerprint.
+ * Returns the reasons any of these diverged.
  */
 export function reproduceExperiment(result: ExperimentResult, bars: Bar[]): { reproducible: boolean; reasons: string[] } {
   const reasons: string[] = []
-  if (result.engineVersion !== EXPERIMENT_ENGINE_VERSION) reasons.push(`the result was made with experiment engine version ${result.engineVersion}, but this is ${EXPERIMENT_ENGINE_VERSION}`)
-  let idx: number
-  try { idx = splitIndex(bars, { trainFraction: result.split.trainBars / bars.length }) } catch (err) { return { reproducible: false, reasons: [err instanceof Error ? err.message : String(err)] } }
-  if (idx !== result.split.index) reasons.push(`the split moved: recomputed index ${idx} vs recorded ${result.split.index}`)
-  const train = bars.slice(0, result.split.index)
-  const test = bars.slice(result.split.index)
-  for (const e of result.candidates) {
-    const rep = reproduceResearch(e.inSample, train)
-    if (!rep.reproducible) reasons.push(`candidate ${e.strategyId} in-sample did not reproduce: ${rep.reasons.join('; ')}`)
+  if (computeExperimentFingerprint(result) !== result.experimentFingerprint) {
+    reasons.push('the experiment result does not match its own fingerprint — a bound field was altered after it was recorded (tampering)')
   }
-  if (result.selected) {
-    const rep = reproduceResearch(result.selected.outOfSample, test)
-    if (!rep.reproducible) reasons.push(`the selected strategy's held-out result did not reproduce: ${rep.reasons.join('; ')}`)
+  if (result.engineVersion !== EXPERIMENT_ENGINE_VERSION) {
+    reasons.push(`the result was made with experiment engine version ${result.engineVersion}, but this is ${EXPERIMENT_ENGINE_VERSION}`)
+  }
+  let fresh: ExperimentResult
+  try {
+    fresh = runExperiment(bars, result.candidates.map(c => c.config), {
+      symbol: result.symbol, split: { index: result.split.index }, riskLimits: result.riskLimits,
+    })
+  } catch (err) {
+    return { reproducible: false, reasons: [...reasons, `re-running the experiment failed: ${err instanceof Error ? err.message : String(err)}`] }
+  }
+  if (fresh.experimentFingerprint !== result.experimentFingerprint) {
+    reasons.push('re-running the experiment on these bars produced a different fingerprint — it does not reproduce')
   }
   return { reproducible: reasons.length === 0, reasons }
 }

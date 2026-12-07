@@ -57,6 +57,28 @@ order**; nothing here is wired to the broker or to live trading.
   change to W-02 code is an additive exported `exactHash` helper in `research.ts`).
 - `npm run build:main` → exit 0.
 
+## Research-integrity corrections (2026-12-06, round 2)
+
+Six independently-reproduced corrections, each with a regression test:
+
+1. **Bar validation.** `assertValidBars` refuses an invalid/duplicate/out-of-order timestamp and
+   non-finite or internally inconsistent OHLCV (non-positive price, negative volume, a high below a
+   low/open/close). `runExperiment` validates before doing anything; nothing is silently coerced.
+2. **Strict risk limits.** `resolveRiskLimits` rejects NaN, infinity and out-of-range values, and
+   requires `minTrades` to be a whole number; `maxDrawdown`/`maxExposure` must be in `[0, 1]`.
+3. **Whole-journal immutability.** The decisions array is frozen (`Object.freeze`), not merely each
+   record — a push/pop or an element edit throws.
+4. **A binding fingerprint.** `computeExperimentFingerprint` hashes the WHOLE experiment by its
+   deterministic content (ids/timestamps excluded): both data segments, the split, risk limits, every
+   candidate (config, eligibility, rejecting gate, in-sample inputs and result), the selection and its
+   out-of-sample outcome, the baselines, the verdict and the journal.
+5. **Reproduce + detect tampering.** `reproduceExperiment` both recomputes the fingerprint from the
+   stored result's own fields (catching any field altered after recording) and re-runs the whole
+   experiment from the bars at the recorded split/limits (catching non-reproduction). Because the
+   fingerprint excludes ids/timestamps, a re-run at a different time matches.
+6. **Held-out always fingerprinted.** `dataFingerprints.{train,heldOut}` are computed every run, even
+   when no candidate qualifies and nothing is selected.
+
 ## Limitations
 
 1. Selection uses a single transparent objective (in-sample total return, drawdown tie-break); it is
