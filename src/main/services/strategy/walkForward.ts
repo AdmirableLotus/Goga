@@ -1,40 +1,32 @@
 import { randomUUID } from 'crypto'
 import type { BacktestConfig, Bar, StrategyId, StrategyParams, Trade } from '../../../shared/strategy'
-import { DEFAULT_BACKTEST, resolveParams, warmupBars } from './engine'
-import { exactHash, researchRecord, type ResearchRecord } from './research'
+import { DEFAULT_BACKTEST, decide, resolveParams, warmupBars } from './engine'
+import { exactHash, fingerprintBars, researchRecord, type ResearchRecord } from './research'
 import { assertValidBars, resolveRiskLimits, type RiskLimits } from './experiment'
 import { recordDecision, type DecisionRecord } from '../aitrader/decisionRecord'
 
 /**
  * W-04: rolling walk-forward backtesting with strict train / validation / held-out separation.
  *
- * A single out-of-sample split (see experiment.ts) answers "is this one choice overfit?". A rolling
- * walk-forward answers the harder question — "does the WAY we choose a strategy hold up as the market
- * moves through time?" — by sliding three contiguous, non-overlapping windows across the series:
- *
- *   TRAIN      — candidates are evaluated and risk-gated here (in-sample reference).
- *   VALIDATION — the best eligible candidate is SELECTED here, by its validation return. The
- *                validation window is NOT the held-out test, so selection never sees the test.
- *   TEST       — the selected candidate is run ONCE here (held out), and that after-cost result is
- *                what is reported for the fold. The window then rolls forward by `step` and repeats.
- *
- * For every fold it records: the market REGIME of the test window (bull/bear/sideways), the result
- * against buy-and-hold, transaction costs / slippage / turnover / drawdown, and a SIMULATED
- * execution ledger (order / fill / rejection / cancellation records). Across folds it aggregates
- * per-regime performance, learns from REJECTED strategies, and binds the whole history to an exact
- * fingerprint so the experiment history is reproducible and tamper-evident.
+ * Three contiguous, non-overlapping windows slide across the series: candidates are risk-gated on
+ * TRAIN, the best is SELECTED on VALIDATION (never on the held-out test), and the selected candidate
+ * — bound to its EXACT resolved configuration and a deterministic identity — is run ONCE on TEST.
+ * Per fold it records the market regime, the result vs buy-and-hold, costs/slippage/turnover/
+ * drawdown, and a simulated execution ledger (order / fill / cancellation / forced-liquidation).
+ * Across folds it aggregates per regime (never double-counting overlapping test windows), includes
+ * no-selection folds in the reporting, learns from rejected strategies, keeps an immutable journal,
+ * and binds the whole history — every data segment, candidate configuration and evidence-bearing
+ * result — to an exact fingerprint so the experiment history is reproducible and tamper-evident.
  *
  * Everything is OFFLINE and SIMULATED: pure functions over the bars handed in, reusing the pure
- * backtest engine. No order is ever placed, nothing is wired to a broker, and all the research-
- * integrity safeguards from experiment.ts (bar validation, strict risk limits, immutable journal,
- * exact fingerprints) are preserved.
+ * backtest engine; no order is placed; the experiment.ts integrity safeguards are preserved.
  */
 
-export const WALK_FORWARD_ENGINE_VERSION = '1'
+export const WALK_FORWARD_ENGINE_VERSION = '2'
 export const WF_STRATEGY_VERSION = `engine-1+walkforward-${WALK_FORWARD_ENGINE_VERSION}`
 
 export type Regime = 'bull' | 'bear' | 'sideways'
-export type ExecutionKind = 'order' | 'fill' | 'rejection' | 'cancellation'
+export type ExecutionKind = 'order' | 'fill' | 'rejection' | 'cancellation' | 'forced-liquidation'
 
 export interface WalkForwardConfig {
   trainBars: number
@@ -63,35 +55,23 @@ export interface ExecutionRecord {
 }
 
 export interface CandidateFoldEval {
+  /** Deterministic identity of the exact resolved configuration (hash of the config). */
+  configId: string
   strategyId: StrategyId
   params: StrategyParams
+  /** The EXACT resolved configuration this candidate was evaluated and (if selected) tested with. */
+  config: BacktestConfig
   eligible: boolean
   rejectedBy: string | null
   trainReturn: number
   validationReturn: number
+  /** Evidence-bearing result hashes (reproducible) for the train and validation runs. */
+  trainResultHash: string
+  validationResultHash: string
   selected: boolean
 }
 
-export interface FoldOutcome {
-  index: number
-  trainFrom: string; trainTo: string
-  validationFrom: string; validationTo: string
-  testFrom: string; testTo: string
-  regime: Regime
-  buyHoldTestReturn: number
-  candidates: CandidateFoldEval[]
-  selected: {
-    strategyId: StrategyId; params: StrategyParams
-    validationReturn: number; testReturn: number; testDrawdown: number
-    turnover: number; totalFees: number; totalSpreadCost: number
-    beatBuyHold: boolean
-    /** Reproducible hashes of the selected strategy's validation and test research records. */
-    validationInputsFingerprint: string; testInputsFingerprint: string; testResultHash: string
-  } | null
-  executions: ExecutionRecord[]
-}
-
-export interface RegimeStats {
+export interface BaselineRegimeStats {
   regime: Regime
   folds: number
   avgTestReturn: number
@@ -99,10 +79,40 @@ export interface RegimeStats {
   beatBuyHoldRate: number
 }
 
+export interface SelectedStrategy {
+  configId: StrategyId | string
+  strategyId: StrategyId
+  params: StrategyParams
+  config: BacktestConfig
+  validationReturn: number
+  testReturn: number
+  testDrawdown: number
+  turnover: number
+  totalFees: number
+  totalSpreadCost: number
+  beatBuyHold: boolean
+  validationInputsFingerprint: string
+  testInputsFingerprint: string
+  testResultHash: string
+}
+
+export interface FoldOutcome {
+  index: number
+  trainFrom: string; trainTo: string
+  validationFrom: string; validationTo: string
+  testFrom: string; testTo: string
+  /** Exact fingerprints of the three bar segments this fold was computed on. */
+  dataFingerprints: { train: string; validation: string; test: string }
+  regime: Regime
+  buyHoldTestReturn: number
+  candidates: CandidateFoldEval[]
+  selected: SelectedStrategy | null
+  executions: ExecutionRecord[]
+}
+
 export interface RejectedStrategyLesson {
   key: string
   count: number
-  /** descriptive, never a trading instruction */
   lesson: string
 }
 
@@ -114,20 +124,25 @@ export interface WalkForwardResult {
   offline: boolean
   config: Required<Omit<WalkForwardConfig, 'riskLimits'>> & { riskLimits: RiskLimits }
   folds: FoldOutcome[]
-  regimes: RegimeStats[]
+  regimes: BaselineRegimeStats[]
   aggregate: {
     foldCount: number
+    selectedFolds: number
+    noSelectionFolds: number
+    /** True when step < testBars so test windows overlap; averages then use a disjoint subset. */
+    testWindowsOverlap: boolean
+    /** How many folds (disjoint test windows) the averages were computed over. */
+    aggregatedFoldCount: number
     avgTestReturn: number
+    /** No-selection folds counted as a flat (cash, 0%) outcome — the honest process-level return. */
+    avgTestReturnInclNoSelection: number
     avgTurnover: number
     totalFees: number
     worstDrawdown: number
     beatBuyHoldRate: number
   }
-  /** Learning from REJECTED strategies, aggregated across folds (descriptive only). */
   rejectedLessons: RejectedStrategyLesson[]
-  /** The complete, immutable decision journal across all folds. */
   decisions: ReadonlyArray<DecisionRecord>
-  /** Exact fingerprint binding the whole walk-forward history; reproduce/tamper-check compare to it. */
   fingerprint: string
   warnings: string[]
 }
@@ -142,10 +157,23 @@ function freezeDecision(d: DecisionRecord): DecisionRecord {
   return Object.freeze(d)
 }
 
+/** The deterministic identity of a resolved configuration (its exact-hash). */
+export function candidateIdentity(config: BacktestConfig): string {
+  return `cfg-${exactHash(config).slice(0, 16)}`
+}
+
+/** Guard: a reported metric must be finite (and, where stated, in range). Throws otherwise. */
+function checkMetric(name: string, v: number, opts: { min?: number; max?: number } = {}): number {
+  if (!Number.isFinite(v)) throw new Error(`computed metric ${name} is not finite (${v})`)
+  if (opts.min !== undefined && v < opts.min) throw new Error(`computed metric ${name} is below ${opts.min} (${v})`)
+  if (opts.max !== undefined && v > opts.max) throw new Error(`computed metric ${name} is above ${opts.max} (${v})`)
+  return v
+}
+
 /**
  * Plan the rolling folds. Each fold is three contiguous, non-overlapping windows
- * (train → validation → test); the window rolls forward by `step`. Throws if the sizes are invalid
- * or no whole fold fits in the series.
+ * (train → validation → test); the window rolls forward by `step`. Throws on invalid sizes or if
+ * no whole fold fits.
  */
 export function planFolds(barCount: number, cfg: WalkForwardConfig): Fold[] {
   const { trainBars, validationBars, testBars } = cfg
@@ -157,13 +185,8 @@ export function planFolds(barCount: number, cfg: WalkForwardConfig): Fold[] {
   const folds: Fold[] = []
   let start = 0, index = 0
   while (start + span <= barCount) {
-    const tStart = start, vStart = start + trainBars, teStart = start + trainBars + validationBars, end = start + span
-    folds.push({
-      index: index++,
-      train: { from: tStart, to: vStart },
-      validation: { from: vStart, to: teStart },
-      test: { from: teStart, to: end },
-    })
+    const vStart = start + trainBars, teStart = start + trainBars + validationBars, end = start + span
+    folds.push({ index: index++, train: { from: start, to: vStart }, validation: { from: vStart, to: teStart }, test: { from: teStart, to: end } })
     start += step
   }
   if (!folds.length) throw new Error(`no whole fold fits: need at least ${span} bars, have ${barCount}`)
@@ -174,7 +197,7 @@ function resolveCandidate(config: BacktestConfig): BacktestConfig {
   return { ...DEFAULT_BACKTEST, ...config, params: resolveParams(config.strategyId, config.params) }
 }
 
-/** The risk gate on a fold's TRAIN record (test-size is guaranteed by fold planning). */
+/** The risk gate on a fold's TRAIN record. */
 function foldRiskGate(rec: ResearchRecord, trainBars: number, limits: RiskLimits): string | null {
   if (trainBars <= warmupBars(rec.strategyId, rec.params)) return 'data:insufficient-training-bars'
   if (rec.summary.maxDrawdown > limits.maxDrawdown) return 'risk:max-drawdown'
@@ -189,16 +212,24 @@ function classifyRegime(buyHold: number, threshold: number): Regime {
   return 'sideways'
 }
 
-/** Turnover: total entry notional traded over the test, as a multiple of starting capital. */
 function turnoverOf(trades: Trade[], startingCapital: number): number {
   if (!(startingCapital > 0)) return 0
-  const notional = trades.reduce((a, t) => a + t.qty * t.entryPrice, 0)
-  return notional / startingCapital
+  return trades.reduce((a, t) => a + t.qty * t.entryPrice, 0) / startingCapital
 }
 
-/** A SIMULATED execution ledger for one fold: orders, fills, cancellations and pre-trade rejections. */
-function executionLedger(foldIndex: number, strategyId: StrategyId, trades: Trade[], rejected: CandidateFoldEval[]): ExecutionRecord[] {
+/**
+ * A SIMULATED execution ledger for one fold. Correct accounting:
+ *   - entry: an order(buy) and its fill(buy);
+ *   - a signal/stop exit: an order(sell) and its fill(sell);
+ *   - an END-OF-WINDOW close: an order(sell) and a FORCED-LIQUIDATION (the position IS sold — it is a
+ *     fill, forced, NOT a cancellation);
+ *   - a CANCELLATION: an entry decided on the LAST test bar that can never fill (no next bar to fill
+ *     at), so the order is placed and then cancelled unfilled;
+ *   - a REJECTION: a candidate the risk gate turned down before any order (pre-trade).
+ */
+function executionLedger(foldIndex: number, config: BacktestConfig, test: Bar[], trades: Trade[], rejected: CandidateFoldEval[]): ExecutionRecord[] {
   const out: ExecutionRecord[] = []
+  const strategyId = config.strategyId
   for (const r of rejected) {
     out.push({ kind: 'rejection', foldIndex, strategyId: r.strategyId, side: null, qty: 0, price: null, at: '', reason: r.rejectedBy ?? 'not selected' })
   }
@@ -206,24 +237,40 @@ function executionLedger(foldIndex: number, strategyId: StrategyId, trades: Trad
     out.push({ kind: 'order', foldIndex, strategyId, side: 'buy', qty: t.qty, price: t.entryPrice, at: t.entryTime, reason: 'entry signal' })
     out.push({ kind: 'fill', foldIndex, strategyId, side: 'buy', qty: t.qty, price: t.entryPrice, at: t.entryTime, reason: 'filled at next open' })
     out.push({ kind: 'order', foldIndex, strategyId, side: 'sell', qty: t.qty, price: t.exitPrice, at: t.exitTime, reason: `exit (${t.exitReason})` })
-    // An end-of-test forced close is a CANCELLATION (the strategy did not choose to exit); a stop or
-    // a signal exit is a genuine FILL.
-    out.push({
-      kind: t.exitReason === 'end-of-test' ? 'cancellation' : 'fill',
-      foldIndex, strategyId, side: 'sell', qty: t.qty, price: t.exitPrice, at: t.exitTime,
-      reason: t.exitReason === 'end-of-test' ? 'position force-closed at end of window (cancelled, not a strategy exit)' : `filled on ${t.exitReason}`,
-    })
+    if (t.exitReason === 'end-of-test') {
+      out.push({ kind: 'forced-liquidation', foldIndex, strategyId, side: 'sell', qty: t.qty, price: t.exitPrice, at: t.exitTime, reason: 'position force-liquidated at end of window (a forced fill, not a cancellation)' })
+    } else {
+      out.push({ kind: 'fill', foldIndex, strategyId, side: 'sell', qty: t.qty, price: t.exitPrice, at: t.exitTime, reason: `filled on ${t.exitReason}` })
+    }
+  }
+  // A pending entry decided on the LAST test bar can never be filled (there is no next bar): the
+  // order is placed then cancelled. holdingAtEnd is true iff the last trade was force-liquidated.
+  if (test.length >= 2) {
+    const holdingAtEnd = trades.length > 0 && trades[trades.length - 1].exitReason === 'end-of-test'
+    const last = decide(config.strategyId, config.params, test, test.length - 1, holdingAtEnd)
+    if (last.action === 'enter') {
+      const bar = test[test.length - 1]
+      out.push({ kind: 'order', foldIndex, strategyId, side: 'buy', qty: 0, price: bar.c, at: bar.t, reason: 'entry decided on the final bar' })
+      out.push({ kind: 'cancellation', foldIndex, strategyId, side: 'buy', qty: 0, price: null, at: bar.t, reason: 'entry order cancelled: no next bar to fill at' })
+    }
   }
   return out
 }
 
 const mean = (xs: number[]) => xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0
 
-/**
- * Run a rolling walk-forward over the bars with the candidate strategies. Returns the full history:
- * per-fold selection and test results, per-regime aggregates, a simulated execution ledger, learning
- * from rejected strategies, an immutable journal, and a binding fingerprint.
- */
+/** Greedily pick folds whose TEST windows do not overlap, so aggregates never double-count bars. */
+function disjointTestFolds(folds: FoldOutcome[], planned: Map<number, Fold>): FoldOutcome[] {
+  const ordered = [...folds].sort((a, b) => (planned.get(a.index)!.test.from) - (planned.get(b.index)!.test.from))
+  const picked: FoldOutcome[] = []
+  let lastEnd = -Infinity
+  for (const f of ordered) {
+    const seg = planned.get(f.index)!.test
+    if (seg.from >= lastEnd) { picked.push(f); lastEnd = seg.to }
+  }
+  return picked
+}
+
 export function runWalkForward(bars: Bar[], candidates: BacktestConfig[], cfg: WalkForwardConfig, opts: { id?: string; at?: string; symbol?: string } = {}): WalkForwardResult {
   if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at))) throw new Error(`invalid walk-forward timestamp "${opts.at}"`)
   if (!Array.isArray(candidates) || candidates.length === 0) throw new Error('a walk-forward needs at least one candidate strategy')
@@ -233,9 +280,12 @@ export function runWalkForward(bars: Bar[], candidates: BacktestConfig[], cfg: W
   if (!Number.isFinite(regimeThreshold) || regimeThreshold < 0) throw new Error('regimeThreshold must be a non-negative finite number')
   const step = cfg.step ?? cfg.testBars
   const folds = planFolds(bars.length, cfg)
+  const plannedById = new Map(folds.map(f => [f.index, f]))
   const at = (opts.at !== undefined ? new Date(opts.at) : new Date()).toISOString()
   const symbol = opts.symbol ?? ''
-  const resolvedCandidates = candidates.map(resolveCandidate)
+  const resolved = candidates.map(resolveCandidate)
+  // Deterministic candidate identities — the exact resolved configuration each candidate is bound to.
+  const identities = resolved.map(candidateIdentity)
 
   const foldOutcomes: FoldOutcome[] = []
   const decisions: DecisionRecord[] = []
@@ -245,31 +295,32 @@ export function runWalkForward(bars: Bar[], candidates: BacktestConfig[], cfg: W
     const train = bars.slice(fold.train.from, fold.train.to)
     const validation = bars.slice(fold.validation.from, fold.validation.to)
     const test = bars.slice(fold.test.from, fold.test.to)
-    const trainSource = `offline:${symbol || 'bars'}:fold${fold.index}:train:${train[0]?.t ?? ''}..${train[train.length - 1]?.t ?? ''}`
+    const trainSource = `offline:${symbol || 'bars'}:fold${fold.index}:train`
     const validationSource = `offline:${symbol || 'bars'}:fold${fold.index}:validation`
     const testSource = `offline:${symbol || 'bars'}:fold${fold.index}:held-out`
 
-    // Evaluate every candidate on TRAIN (risk gate) and VALIDATION (selection metric).
-    const evals: (CandidateFoldEval & { _trainRec: ResearchRecord; _valRec: ResearchRecord })[] = resolvedCandidates.map(config => {
+    // Evaluate every candidate on TRAIN (risk gate) and VALIDATION (selection metric). Each eval
+    // carries its EXACT resolved config and deterministic identity.
+    type EvalInternal = CandidateFoldEval & { _trainRec: ResearchRecord; _valRec: ResearchRecord }
+    const evals: EvalInternal[] = resolved.map((config, i) => {
       const { record: trainRec } = researchRecord(train, config, symbol, { at })
       const { record: valRec } = researchRecord(validation, config, symbol, { at })
       const rejectedBy = foldRiskGate(trainRec, train.length, limits)
       return {
-        strategyId: config.strategyId, params: config.params,
+        configId: identities[i], strategyId: config.strategyId, params: config.params, config,
         eligible: rejectedBy === null, rejectedBy,
         trainReturn: trainRec.summary.totalReturn, validationReturn: valRec.summary.totalReturn,
+        trainResultHash: trainRec.resultHash, validationResultHash: valRec.resultHash,
         selected: false, _trainRec: trainRec, _valRec: valRec,
       }
     })
 
-    // SELECT on VALIDATION (never on the held-out test): best validation return among eligible,
-    // tie-break on the smaller validation drawdown.
+    // SELECT on VALIDATION (never on the held-out test).
     const eligible = evals.filter(e => e.eligible)
     const best = [...eligible].sort((a, b) =>
       b.validationReturn - a.validationReturn || a._valRec.summary.maxDrawdown - b._valRec.summary.maxDrawdown)[0] ?? null
     if (best) best.selected = true
 
-    // Journal every candidate on this fold (immutable). Learning from rejections accrues here.
     for (const e of evals) {
       const acted = e === best
       if (!acted) { const key = e.rejectedBy ?? 'selection:validation-underperformed'; rejectedCounts.set(key, (rejectedCounts.get(key) ?? 0) + 1) }
@@ -277,45 +328,46 @@ export function runWalkForward(bars: Bar[], candidates: BacktestConfig[], cfg: W
         at, symbol: symbol || e.strategyId, side: null,
         action: acted ? 'acted' : 'rejected',
         reasoning: acted
-          ? `fold ${fold.index}: selected on validation return ${(e.validationReturn * 100).toFixed(2)}% (train ${(e.trainReturn * 100).toFixed(2)}%)`
+          ? `fold ${fold.index}: selected ${e.configId} on validation return ${(e.validationReturn * 100).toFixed(2)}% (train ${(e.trainReturn * 100).toFixed(2)}%)`
           : e.eligible
-            ? `fold ${fold.index}: validation return ${(e.validationReturn * 100).toFixed(2)}% did not top the field`
-            : `fold ${fold.index}: rejected by ${e.rejectedBy} on the training window`,
+            ? `fold ${fold.index}: ${e.configId} validation return ${(e.validationReturn * 100).toFixed(2)}% did not top the field`
+            : `fold ${fold.index}: ${e.configId} rejected by ${e.rejectedBy} on the training window`,
         strategyId: e.strategyId, strategyVersion: WF_STRATEGY_VERSION,
         dataSources: acted ? [trainSource, validationSource, testSource] : [trainSource, validationSource],
         rejectedBy: acted ? undefined : (e.rejectedBy ?? 'selection:validation-underperformed'),
       })))
     }
 
-    // Run the selected candidate ONCE on the held-out TEST window.
-    let selected: FoldOutcome['selected'] = null
-    let regime: Regime = 'sideways'
-    let buyHoldTestReturn = 0
-    let executions: ExecutionRecord[] = []
-    const rejectedThisFold = evals.filter(e => e !== best)
+    let selected: SelectedStrategy | null = null
+    let regime: Regime
+    let buyHoldTestReturn: number
+    let executions: ExecutionRecord[]
+    const rejectedThisFold = evals.filter(e => e !== best).map(({ _trainRec, _valRec, ...rest }) => rest)
+
     if (best) {
-      const config = resolvedCandidates.find(c => c.strategyId === best.strategyId && JSON.stringify(c.params) === JSON.stringify(best.params))!
-      const valRec = best._valRec
+      // The EXACT configuration that was selected is the one tested (carried on the eval, not re-found).
+      const config = best.config
       const { record: testRec, result: testResult } = researchRecord(test, config, symbol, { at })
       buyHoldTestReturn = testResult.buyHoldReturn
       regime = classifyRegime(buyHoldTestReturn, regimeThreshold)
       selected = {
-        strategyId: best.strategyId, params: best.params,
-        validationReturn: best.validationReturn, testReturn: testRec.summary.totalReturn,
-        testDrawdown: testRec.summary.maxDrawdown,
-        turnover: turnoverOf(testResult.trades, testResult.startingCapital),
-        totalFees: testRec.summary.totalFees, totalSpreadCost: testRec.summary.totalSpreadCost,
+        configId: best.configId, strategyId: best.strategyId, params: best.params, config,
+        validationReturn: best.validationReturn,
+        testReturn: checkMetric('testReturn', testRec.summary.totalReturn),
+        testDrawdown: checkMetric('testDrawdown', testRec.summary.maxDrawdown, { min: 0, max: 1 }),
+        turnover: checkMetric('turnover', turnoverOf(testResult.trades, testResult.startingCapital), { min: 0 }),
+        totalFees: checkMetric('totalFees', testRec.summary.totalFees, { min: 0 }),
+        totalSpreadCost: checkMetric('totalSpreadCost', testRec.summary.totalSpreadCost, { min: 0 }),
         beatBuyHold: testRec.summary.totalReturn > buyHoldTestReturn,
-        validationInputsFingerprint: valRec.inputsFingerprint,
+        validationInputsFingerprint: best._valRec.inputsFingerprint,
         testInputsFingerprint: testRec.inputsFingerprint, testResultHash: testRec.resultHash,
       }
-      executions = executionLedger(fold.index, best.strategyId, testResult.trades, rejectedThisFold)
+      executions = executionLedger(fold.index, config, test, testResult.trades, rejectedThisFold)
     } else {
-      // No eligible candidate this fold — still classify the regime from buy-and-hold on the test bars.
-      const { result: bhResult } = researchRecord(test, resolvedCandidates[0], symbol, { at })
+      const { result: bhResult } = researchRecord(test, resolved[0], symbol, { at })
       buyHoldTestReturn = bhResult.buyHoldReturn
       regime = classifyRegime(buyHoldTestReturn, regimeThreshold)
-      executions = executionLedger(fold.index, resolvedCandidates[0].strategyId, [], rejectedThisFold)
+      executions = executionLedger(fold.index, resolved[0], test, [], rejectedThisFold)
     }
 
     foldOutcomes.push({
@@ -323,15 +375,22 @@ export function runWalkForward(bars: Bar[], candidates: BacktestConfig[], cfg: W
       trainFrom: train[0]?.t ?? '', trainTo: train[train.length - 1]?.t ?? '',
       validationFrom: validation[0]?.t ?? '', validationTo: validation[validation.length - 1]?.t ?? '',
       testFrom: test[0]?.t ?? '', testTo: test[test.length - 1]?.t ?? '',
+      dataFingerprints: { train: fingerprintBars(train), validation: fingerprintBars(validation), test: fingerprintBars(test) },
       regime, buyHoldTestReturn,
       candidates: evals.map(({ _trainRec, _valRec, ...rest }) => rest),
       selected, executions,
     })
   }
 
-  // Per-regime aggregation.
-  const regimes: RegimeStats[] = (['bull', 'bear', 'sideways'] as Regime[]).map(r => {
-    const inR = foldOutcomes.filter(f => f.regime === r)
+  // Aggregation over NON-OVERLAPPING test windows, so overlapping folds never double-count.
+  const testWindowsOverlap = step < cfg.testBars
+  const disjoint = disjointTestFolds(foldOutcomes, plannedById)
+  const disjointSelected = disjoint.filter(f => f.selected)
+  const selectedAll = foldOutcomes.filter(f => f.selected)
+  const noSelectionFolds = foldOutcomes.length - selectedAll.length
+
+  const regimes: BaselineRegimeStats[] = (['bull', 'bear', 'sideways'] as Regime[]).map(r => {
+    const inR = disjoint.filter(f => f.regime === r)
     const withSel = inR.filter(f => f.selected)
     return {
       regime: r, folds: inR.length,
@@ -341,14 +400,19 @@ export function runWalkForward(bars: Bar[], candidates: BacktestConfig[], cfg: W
     }
   }).filter(r => r.folds > 0)
 
-  const selectedFolds = foldOutcomes.filter(f => f.selected)
   const aggregate = {
     foldCount: foldOutcomes.length,
-    avgTestReturn: mean(selectedFolds.map(f => f.selected!.testReturn)),
-    avgTurnover: mean(selectedFolds.map(f => f.selected!.turnover)),
-    totalFees: selectedFolds.reduce((a, f) => a + f.selected!.totalFees, 0),
-    worstDrawdown: selectedFolds.reduce((a, f) => Math.max(a, f.selected!.testDrawdown), 0),
-    beatBuyHoldRate: selectedFolds.length ? selectedFolds.filter(f => f.selected!.beatBuyHold).length / selectedFolds.length : 0,
+    selectedFolds: selectedAll.length,
+    noSelectionFolds,
+    testWindowsOverlap,
+    aggregatedFoldCount: disjoint.length,
+    avgTestReturn: checkMetric('avgTestReturn', mean(disjointSelected.map(f => f.selected!.testReturn))),
+    // No-selection folds are a flat (cash, 0%) outcome — the honest process-level return across folds.
+    avgTestReturnInclNoSelection: checkMetric('avgTestReturnInclNoSelection', mean(disjoint.map(f => f.selected ? f.selected.testReturn : 0))),
+    avgTurnover: checkMetric('avgTurnover', mean(disjointSelected.map(f => f.selected!.turnover)), { min: 0 }),
+    totalFees: checkMetric('totalFees', disjointSelected.reduce((a, f) => a + f.selected!.totalFees, 0), { min: 0 }),
+    worstDrawdown: checkMetric('worstDrawdown', disjointSelected.reduce((a, f) => Math.max(a, f.selected!.testDrawdown), 0), { min: 0, max: 1 }),
+    beatBuyHoldRate: disjointSelected.length ? disjointSelected.filter(f => f.selected!.beatBuyHold).length / disjointSelected.length : 0,
   }
 
   const totalRejections = [...rejectedCounts.values()].reduce((a, b) => a + b, 0)
@@ -358,25 +422,53 @@ export function runWalkForward(bars: Bar[], candidates: BacktestConfig[], cfg: W
 
   const warnings: string[] = []
   if (foldOutcomes.length < 3) warnings.push(`Only ${foldOutcomes.length} fold(s): a walk-forward wants more rolls to be meaningful.`)
-  if (!selectedFolds.length) warnings.push('No candidate was selected in any fold (all rejected by risk limits).')
+  if (!selectedAll.length) warnings.push('No candidate was selected in any fold (all rejected by risk limits).')
+  if (noSelectionFolds > 0) warnings.push(`${noSelectionFolds} fold(s) had NO selection and are reported as flat (0%) in the inclusive average.`)
+  if (testWindowsOverlap) warnings.push(`Test windows OVERLAP (step ${step} < testBars ${cfg.testBars}); averages use ${disjoint.length} disjoint fold(s) of ${foldOutcomes.length} to avoid double-counting.`)
 
-  const resolvedConfig = {
-    trainBars: cfg.trainBars, validationBars: cfg.validationBars, testBars: cfg.testBars,
-    step, regimeThreshold, riskLimits: limits,
-  }
   const result: WalkForwardResult = {
-    id: newId(opts.id), at, engineVersion: WALK_FORWARD_ENGINE_VERSION, symbol,
-    offline: true,
-    config: resolvedConfig,
+    id: newId(opts.id), at, engineVersion: WALK_FORWARD_ENGINE_VERSION, symbol, offline: true,
+    config: { trainBars: cfg.trainBars, validationBars: cfg.validationBars, testBars: cfg.testBars, step, regimeThreshold, riskLimits: limits },
     folds: foldOutcomes, regimes, aggregate, rejectedLessons,
-    decisions: Object.freeze(decisions),
-    fingerprint: '', warnings,
+    decisions: Object.freeze(decisions), fingerprint: '', warnings,
   }
   result.fingerprint = computeWalkForwardFingerprint(result)
   return result
 }
 
-/** Bind the whole walk-forward history to an exact fingerprint (ids/timestamps excluded). */
+/**
+ * Validate the cost / slippage / turnover / drawdown calculations across a result: every selected
+ * fold's turnover and fees are finite and non-negative, its drawdown is a finite fraction in [0,1],
+ * and its return is finite; the aggregates likewise. Returns the problems found (empty when sound).
+ */
+export function validateMetrics(result: WalkForwardResult): string[] {
+  const problems: string[] = []
+  const chk = (name: string, v: number, min?: number, max?: number) => {
+    if (!Number.isFinite(v)) problems.push(`${name} is not finite (${v})`)
+    else if (min !== undefined && v < min) problems.push(`${name} is below ${min} (${v})`)
+    else if (max !== undefined && v > max) problems.push(`${name} is above ${max} (${v})`)
+  }
+  for (const f of result.folds) {
+    if (!f.selected) continue
+    chk(`fold ${f.index} testReturn`, f.selected.testReturn)
+    chk(`fold ${f.index} turnover`, f.selected.turnover, 0)
+    chk(`fold ${f.index} totalFees`, f.selected.totalFees, 0)
+    chk(`fold ${f.index} totalSpreadCost`, f.selected.totalSpreadCost, 0)
+    chk(`fold ${f.index} testDrawdown`, f.selected.testDrawdown, 0, 1)
+  }
+  const a = result.aggregate
+  chk('avgTestReturn', a.avgTestReturn); chk('avgTestReturnInclNoSelection', a.avgTestReturnInclNoSelection)
+  chk('avgTurnover', a.avgTurnover, 0); chk('totalFees', a.totalFees, 0); chk('worstDrawdown', a.worstDrawdown, 0, 1)
+  chk('beatBuyHoldRate', a.beatBuyHoldRate, 0, 1)
+  return problems
+}
+
+/**
+ * Bind the whole walk-forward history to an exact fingerprint (ids/timestamps excluded): the symbol,
+ * config, and for every fold its DATA-SEGMENT fingerprints, each candidate's deterministic identity,
+ * eligibility, and evidence-bearing train/validation result hashes, the selection and its
+ * reproducible test hashes, the regime, the execution ledger, the aggregates and the journal.
+ */
 export function computeWalkForwardFingerprint(result: WalkForwardResult): string {
   return exactHash({
     engineVersion: WALK_FORWARD_ENGINE_VERSION,
@@ -384,8 +476,14 @@ export function computeWalkForwardFingerprint(result: WalkForwardResult): string
     config: result.config,
     folds: result.folds.map(f => ({
       index: f.index, regime: f.regime, buyHoldTestReturn: f.buyHoldTestReturn,
+      dataFingerprints: f.dataFingerprints,
       trainFrom: f.trainFrom, trainTo: f.trainTo, validationFrom: f.validationFrom, validationTo: f.validationTo, testFrom: f.testFrom, testTo: f.testTo,
-      candidates: f.candidates,
+      candidates: f.candidates.map(c => ({
+        configId: c.configId, strategyId: c.strategyId, params: c.params, config: c.config,
+        eligible: c.eligible, rejectedBy: c.rejectedBy, selected: c.selected,
+        trainReturn: c.trainReturn, validationReturn: c.validationReturn,
+        trainResultHash: c.trainResultHash, validationResultHash: c.validationResultHash,
+      })),
       selected: f.selected,
       executions: f.executions,
     })),
@@ -398,8 +496,8 @@ export function computeWalkForwardFingerprint(result: WalkForwardResult): string
 
 /**
  * Independently reproduce a walk-forward history and detect tampering: recompute the fingerprint from
- * the stored result's own fields (any altered fold/selection/aggregate/journal is caught), and re-run
- * the whole walk-forward from the bars and confirm the fresh run binds to the same fingerprint.
+ * the stored result (any altered field is caught) and re-run the whole walk-forward from the bars —
+ * PRESERVING the recorded symbol — confirming the fresh run binds to the same fingerprint.
  */
 export function reproduceWalkForward(result: WalkForwardResult, bars: Bar[], candidates: BacktestConfig[]): { reproducible: boolean; reasons: string[] } {
   const reasons: string[] = []
@@ -409,7 +507,7 @@ export function reproduceWalkForward(result: WalkForwardResult, bars: Bar[], can
   if (result.engineVersion !== WALK_FORWARD_ENGINE_VERSION) reasons.push(`engine version ${result.engineVersion} != ${WALK_FORWARD_ENGINE_VERSION}`)
   let fresh: WalkForwardResult
   try {
-    fresh = runWalkForward(bars, candidates, { ...result.config, riskLimits: result.config.riskLimits })
+    fresh = runWalkForward(bars, candidates, { ...result.config, riskLimits: result.config.riskLimits }, { symbol: result.symbol })
   } catch (err) {
     return { reproducible: false, reasons: [...reasons, `re-running failed: ${err instanceof Error ? err.message : String(err)}`] }
   }

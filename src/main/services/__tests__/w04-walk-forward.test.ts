@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 import type { BacktestConfig, Bar } from '../../../shared/strategy'
 import {
   planFolds, runWalkForward, reproduceWalkForward, computeWalkForwardFingerprint,
+  candidateIdentity, validateMetrics,
   type WalkForwardConfig,
 } from '../strategy/walkForward'
 
@@ -167,5 +168,101 @@ describe('W-04 walk-forward — integrity preserved and offline', () => {
     const imports = [...src.matchAll(/from ['"]([^'"]+)['"]/g)].map(m => m[1])
     for (const spec of imports) expect(spec, spec).not.toMatch(/broker|\/risk\/|\/orders|paperTrading|execution|alpaca/i)
     expect(runWalkForward(series(300), field, CFG).offline).toBe(true)
+  })
+})
+
+// ── CP-021 regression corrections (eight defects from independent testing) ────────────────────────
+describe('W-04 walk-forward CP-021 corrections', () => {
+  // (1) Each candidate is bound to its EXACT resolved config and a deterministic identity.
+  it('binds every candidate to its exact resolved config and a deterministic identity', () => {
+    const r = runWalkForward(series(300), field, CFG, { at: '2026-06-01T00:00:00Z' })
+    for (const f of r.folds) {
+      for (const c of f.candidates) {
+        expect(c.configId).toMatch(/^cfg-[0-9a-f]{16}$/)
+        expect(c.configId).toBe(candidateIdentity(c.config))     // identity IS the hash of its config
+        expect(c.config.strategyId).toBe(c.strategyId)
+      }
+    }
+  })
+
+  // (2) The selected configuration is the exact configuration tested — even when two candidates
+  //     share strategyId+params but differ only in a cost field (the old re-find-by-params was wrong).
+  it('tests the exact selected configuration, not a same-params look-alike', () => {
+    const twins: BacktestConfig[] = [
+      { strategyId: 'sma-cross', params: { fast: 3, slow: 10 }, ...basize, slippageBps: 5 },
+      { strategyId: 'sma-cross', params: { fast: 3, slow: 10 }, ...basize, slippageBps: 500 },  // same id+params, costlier
+    ]
+    const r = runWalkForward(series(300), twins, CFG, { at: '2026-06-01T00:00:00Z' })
+    for (const f of r.folds) {
+      if (!f.selected) continue
+      const picked = f.candidates.find(c => c.selected)!
+      expect(f.selected.configId).toBe(picked.configId)
+      expect(f.selected.config.slippageBps).toBe(picked.config.slippageBps)   // exact config, not a twin
+    }
+  })
+
+  // (3) Execution/forced-liquidation accounting: an end-of-window close is a forced-liquidation (a
+  //     fill), NOT a cancellation; a cancellation only marks an unfillable final-bar entry.
+  it('accounts end-of-window closes as forced-liquidation, not cancellation', () => {
+    const r = runWalkForward(series(300), field, CFG, { at: '2026-06-01T00:00:00Z' })
+    const all = r.folds.flatMap(f => f.executions)
+    expect(all.some(e => e.kind === 'forced-liquidation')).toBe(true)   // at least one window closed a position
+    for (const e of all) {
+      if (e.kind === 'forced-liquidation') expect(e.reason).toMatch(/force-liquidated|forced fill/)
+      if (e.kind === 'cancellation') expect(e.reason).toMatch(/no next bar|cancelled/)
+    }
+    // Orders and fills are paired for executed trades.
+    expect(all.filter(e => e.kind === 'order').length).toBeGreaterThanOrEqual(all.filter(e => e.kind === 'fill').length)
+  })
+
+  // (4) The recorded symbol is preserved during reproduction.
+  it('preserves the recorded symbol during reproduction', () => {
+    const bars = series(300)
+    const r = runWalkForward(bars, field, CFG, { symbol: 'SPY', at: '2026-06-01T00:00:00Z' })
+    expect(r.symbol).toBe('SPY')
+    expect(reproduceWalkForward(r, bars, field).reproducible).toBe(true)
+  })
+
+  // (5) The fingerprint binds the actual DATA SEGMENTS (not just date ranges).
+  it('fingerprints each data segment and detects a same-range, different-price series', () => {
+    const r = runWalkForward(series(300), field, CFG)
+    for (const f of r.folds) {
+      expect(f.dataFingerprints.train).toMatch(/^[0-9a-f]{64}$/)
+      expect(f.dataFingerprints.test).toMatch(/^[0-9a-f]{64}$/)
+    }
+    // Same bar COUNT and date ranges, different prices → a different history fingerprint.
+    const other = runWalkForward(series(300, { seed: 2 }), field, CFG)
+    expect(other.fingerprint).not.toBe(r.fingerprint)
+    expect(reproduceWalkForward(r, series(300, { seed: 2 }), field).reproducible).toBe(false)
+  })
+
+  // (6) Overlapping held-out windows are not misaggregated.
+  it('does not double-count overlapping test windows in the aggregate', () => {
+    const overlap: WalkForwardConfig = { ...CFG, step: 15 }   // step < testBars(30) → overlap
+    const r = runWalkForward(series(300), field, overlap)
+    expect(r.aggregate.testWindowsOverlap).toBe(true)
+    expect(r.aggregate.aggregatedFoldCount).toBeLessThan(r.aggregate.foldCount)
+    expect(r.warnings.join(' ')).toMatch(/overlap/i)
+  })
+
+  // (7) No-selection outcomes are included in performance reporting.
+  it('includes no-selection folds in the reporting', () => {
+    const r = runWalkForward(series(300), field, { ...CFG, riskLimits: { minTrades: 10_000 } })
+    expect(r.aggregate.selectedFolds).toBe(0)
+    expect(r.aggregate.noSelectionFolds).toBe(r.aggregate.foldCount)
+    expect(r.aggregate.avgTestReturnInclNoSelection).toBe(0)   // all flat
+    expect(r.warnings.join(' ')).toMatch(/NO selection/i)
+  })
+
+  // (8) Costs, slippage, turnover and drawdown calculations are validated.
+  it('validates the cost/turnover/drawdown metrics and flags a tampered one', () => {
+    const r = runWalkForward(series(300), field, CFG, { at: '2026-06-01T00:00:00Z' })
+    expect(validateMetrics(r)).toEqual([])
+    expect(r.aggregate.worstDrawdown).toBeGreaterThanOrEqual(0)
+    expect(r.aggregate.worstDrawdown).toBeLessThanOrEqual(1)
+    const bad = structuredClone(r); bad.aggregate.worstDrawdown = 2; bad.aggregate.avgTurnover = -1
+    const problems = validateMetrics(bad)
+    expect(problems.join(' ')).toMatch(/worstDrawdown.*above 1/)
+    expect(problems.join(' ')).toMatch(/avgTurnover.*below 0/)
   })
 })

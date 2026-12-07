@@ -105,6 +105,35 @@ immutable journal, exact fingerprints) are reused from `experiment.ts`.
 Evidence (2026-12-06): `w04-walk-forward.test.ts` **13/13**; `w04-trading-research.test.ts` still
 **22/22**; tsc main+renderer 0; build:main 0.
 
+## CP-021 walk-forward corrections (engine version 2)
+
+Eight defects fixed, each with a regression test that fails against `2860d93` and passes after:
+
+1. **Candidate identity + exact config binding.** Each candidate carries its exact resolved config
+   and a deterministic `configId` (`candidateIdentity` = hash of the config).
+2. **Selected = tested.** The selected candidate's exact config is carried through to the test run
+   (no re-find by strategyId+params), so two candidates sharing id+params but differing in a cost
+   field can no longer be confused.
+3. **Correct execution accounting.** An end-of-window close is a `forced-liquidation` (a forced fill),
+   not a `cancellation`; a `cancellation` now marks only an entry decided on the final bar that can
+   never fill. Orders/fills are paired; rejections are pre-trade.
+4. **Symbol preserved on reproduction.** `reproduceWalkForward` re-runs with the recorded symbol.
+5. **Full fingerprinting.** The fingerprint binds each fold's data-segment fingerprints
+   (`fingerprintBars` of train/validation/test), every candidate's `configId` + resolved config, and
+   the evidence-bearing train/validation/test result hashes — so a same-date-range, different-price
+   series no longer collides.
+6. **Overlap-safe aggregation.** When `step < testBars` the test windows overlap; averages are
+   computed over a greedily-chosen disjoint subset (`aggregatedFoldCount`), with `testWindowsOverlap`
+   flagged and a warning, so overlapping bars are never double-counted.
+7. **No-selection folds reported.** `selectedFolds`, `noSelectionFolds` and an
+   `avgTestReturnInclNoSelection` (no-selection counted as flat 0%) are in the aggregate.
+8. **Validated metrics.** `validateMetrics` (and inline `checkMetric` guards) require turnover/fees ≥
+   0, drawdown ∈ [0,1] and returns finite; a bad value is flagged/thrown rather than silently
+   reported.
+
+Evidence (2026-12-06): `w04-walk-forward.test.ts` **21/21** (13 + 8 CP-021; the 8 demonstrated
+failing on `2860d93`); full W-04 suite **2411/2411**; tsc main+renderer 0; build:main 0.
+
 ## Limitations
 
 1. Selection uses a single transparent objective (in-sample total return, drawdown tie-break); it is
