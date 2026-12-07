@@ -80,9 +80,19 @@ function findingContent(f: Omit<Finding, 'id'>) {
   return { rule: f.rule, category: f.category, severity: f.severity, cwe: f.cwe, confidence: f.confidence, message: f.message, location: f.location, evidence: f.evidence }
 }
 
+/** The deterministic id a finding MUST carry, derived from its content. */
+export function expectedFindingId(f: Omit<Finding, 'id'>): string {
+  return `f-${exactHash(findingContent(f)).slice(0, 12)}`
+}
+
 /** Build a finding, assigning a deterministic id from its content. */
 export function makeFinding(f: Omit<Finding, 'id'>): Finding {
-  return { ...f, id: `f-${exactHash(findingContent(f)).slice(0, 12)}` }
+  return { ...f, id: expectedFindingId(f) }
+}
+
+/** True when a finding's id matches the id its own content should produce (not tampered). */
+export function findingIdIntact(f: Finding): boolean {
+  return f.id === expectedFindingId(findingContent(f))
 }
 
 /** Sort findings deterministically: severity (worst first), then location, rule, message. */
@@ -117,12 +127,18 @@ export function fingerprintInputs(inputs: LabInput[]): string {
   return exactHash({ inputs: sorted })
 }
 
-/** Recompute the fingerprint that binds a report's kind, inputs and findings (ids/time excluded). */
+/**
+ * Recompute the fingerprint that binds a report's kind, inputs, EVERY finding (its deterministic id
+ * included) and the aggregate SUMMARY. Timestamp and report id are excluded, so a re-run at a
+ * different time matches. Because the id and the summary are bound, tampering with a finding's id or
+ * with the aggregate counts — not just its content — is detected.
+ */
 export function computeReportFingerprint(report: EvidenceReport): string {
   return exactHash({
     kind: report.kind,
     inputsFingerprint: report.inputsFingerprint,
-    findings: report.findings.map(findingContent),
+    findings: report.findings.map(f => ({ id: f.id, ...findingContent(f) })),
+    summary: report.summary,
   })
 }
 

@@ -2,10 +2,10 @@ import fs from 'fs'
 import path from 'path'
 import { describe, expect, it } from 'vitest'
 import {
-  buildEvidenceReport, computeReportFingerprint, fingerprintInputs, makeFinding, sortFindings,
+  buildEvidenceReport, computeReportFingerprint, fingerprintInputs, findingIdIntact, makeFinding, sortFindings,
   validateLabInputs, type Finding, type LabInput,
 } from '../seclab/evidence'
-import { runInLab, reproduceInLab, LAB_CONSTRAINTS } from '../seclab/lab'
+import { runInLab, reproduceInLab, registerLabModule, isTrusted, LAB_CONSTRAINTS, type LabModule } from '../seclab/lab'
 import { parseSyntheticLog, detectIncidents, logAnalysisModule } from '../seclab/logAnalysis'
 import { reviewCode, codeReviewModule } from '../seclab/codeReview'
 
@@ -174,7 +174,21 @@ describe('W-05 the safe engineering laboratory', () => {
     expect(() => runInLab(logAnalysisModule, [])).toThrow(/at least one/)
   })
 
-  it('imports nothing that could reach outside the process (offline, no external targets)', () => {
+  it('runs ONLY registered, trusted modules and refuses an unregistered one', () => {
+    expect(isTrusted(logAnalysisModule)).toBe(true)
+    expect(isTrusted(codeReviewModule)).toBe(true)
+    const rogue: LabModule = { kind: 'rogue', title: 'not registered', analyzer: () => [] }
+    expect(isTrusted(rogue)).toBe(false)
+    expect(() => runInLab(rogue, [{ name: 'x', content: 'y' }])).toThrow(/not a registered, trusted module/)
+    // A different module cannot hijack an existing kind.
+    expect(() => registerLabModule({ kind: 'log-analysis', title: 'impostor', analyzer: () => [] })).toThrow(/already registered/)
+  })
+
+  it('states honestly that it is offline-by-construction, NOT OS-enforced containment', () => {
+    expect(LAB_CONSTRAINTS.join(' ')).toMatch(/NOT OS-enforced containment/)
+  })
+
+  it('imports nothing that could reach outside the process (a guard, not containment)', () => {
     const dir = path.join(__dirname, '../seclab')
     for (const file of fs.readdirSync(dir).filter(f => f.endsWith('.ts'))) {
       const src = fs.readFileSync(path.join(dir, file), 'utf8')
@@ -185,5 +199,81 @@ describe('W-05 the safe engineering laboratory', () => {
       // No direct use of fetch / exec within the lab modules.
       expect(/\bfetch\s*\(|\bexecSync\s*\(|\bspawn\s*\(/.test(src.replace(/\/\/.*$/gm, '')), `${file} performs IO`).toBe(false)
     }
+  })
+})
+
+// ── T-114 — CP-020 evidence-integrity defects (tampered summary & modified finding id) ────────────
+describe('T-114 evidence integrity (defects 1 & 2)', () => {
+  const INSECURE = "const q = 'SELECT * FROM users WHERE id = ' + id\neval(x)\nconst password = 'supersecret-prod'\n"
+  const inputs: LabInput[] = [{ name: 'app.ts', content: INSECURE }]
+
+  it('rejects a tampered aggregate evidence summary (defect 1)', () => {
+    const report = runInLab(codeReviewModule, inputs, { at: '2026-12-02T00:00:00Z' })
+    const tampered = structuredClone(report)
+    // Flip the aggregate counts without changing any finding — a survivorship-style lie.
+    tampered.summary.total = 0
+    tampered.summary.bySeverity.high = 0
+    expect(computeReportFingerprint(tampered)).not.toBe(tampered.reportFingerprint)
+    const rep = reproduceInLab(tampered, codeReviewModule, inputs)
+    expect(rep.reproducible).toBe(false)
+    expect(rep.reasons.join(' ')).toMatch(/summary|tamper|altered/i)
+  })
+
+  it('rejects a modified deterministic finding id (defect 2)', () => {
+    const report = runInLab(codeReviewModule, inputs, { at: '2026-12-02T00:00:00Z' })
+    expect(report.findings.every(findingIdIntact)).toBe(true)
+    const tampered = structuredClone(report)
+    tampered.findings[0].id = 'f-deadbeef0000'
+    expect(findingIdIntact(tampered.findings[0])).toBe(false)
+    expect(computeReportFingerprint(tampered)).not.toBe(tampered.reportFingerprint)
+    const rep = reproduceInLab(tampered, codeReviewModule, inputs)
+    expect(rep.reproducible).toBe(false)
+    expect(rep.reasons.join(' ')).toMatch(/id|tamper/i)
+  })
+})
+
+// ── T-115 — CP-020 log-analysis robustness (misclassification, windows, ports) ────────────────────
+describe('T-115 log-analysis robustness (defects 3, 4 & 5)', () => {
+  // (3) Unrelated failures (a failed backup) must NOT be classified as an authentication attack.
+  it('does not treat failed backups (or other non-auth failures) as a brute-force attack', () => {
+    const backups = Array.from({ length: 8 }, (_, i) =>
+      `2026-12-01T00:00:0${i}Z ip=10.0.0.9 action=backup outcome=failure`).join('\n')
+    const f = detectIncidents(parseSyntheticLog(backups))
+    expect(f.map(x => x.rule)).not.toContain('auth:brute-force')
+    expect(f).toEqual([])
+    // Genuine logins still are detected.
+    const logins = Array.from({ length: 6 }, (_, i) =>
+      `2026-12-01T00:00:0${i}Z ip=10.0.0.9 user=bob action=login outcome=failure`).join('\n')
+    expect(detectIncidents(parseSyntheticLog(logins)).map(x => x.rule)).toContain('auth:brute-force')
+  })
+
+  // (4) Timestamps/windows must be validated: bounded, positive, chronological; bad input is refused.
+  it('validates detection windows (bounded, positive) and handles bad/out-of-order timestamps', () => {
+    const log = Array.from({ length: 6 }, (_, i) =>
+      `2026-12-01T00:00:0${i}Z ip=10.0.0.5 user=alice action=login outcome=failure`).join('\n')
+    const entries = parseSyntheticLog(log)
+    expect(() => detectIncidents(entries, { windowMs: 0 })).toThrow(/windowMs/)
+    expect(() => detectIncidents(entries, { windowMs: Infinity })).toThrow(/windowMs/)
+    expect(() => detectIncidents(entries, { windowMs: 8 * 24 * 60 * 60_000 })).toThrow(/windowMs/)
+    expect(() => detectIncidents(entries, { bruteForceThreshold: 0 })).toThrow(/bruteForceThreshold/)
+    // An entry with an unparseable timestamp is skipped, not crashed on, and cannot fake a burst.
+    const withBad = parseSyntheticLog('not-a-date ip=10.0.0.5 user=alice action=login outcome=failure\n' + log)
+    expect(() => detectIncidents(withBad)).not.toThrow()
+    // Out-of-order lines still detect the burst (windows are evaluated chronologically).
+    const shuffled = parseSyntheticLog(log.split('\n').reverse().join('\n'))
+    expect(detectIncidents(shuffled).map(x => x.rule)).toContain('auth:brute-force')
+  })
+
+  // (5) Invalid port numbers must be rejected before connection-pattern (port-scan) analysis.
+  it('rejects invalid port numbers before analysing connection patterns', () => {
+    const invalidPorts = Array.from({ length: 12 }, (_, i) =>
+      `2026-12-01T01:00:0${i % 10}Z ip=203.0.113.9 action=connect port=${70000 + i}`).join('\n')
+    const parsed = parseSyntheticLog(invalidPorts)
+    expect(parsed.every(e => e.port === null)).toBe(true)           // all out-of-range → null
+    expect(detectIncidents(parsed).map(x => x.rule)).not.toContain('recon:port-scan')
+    // Valid ports are still counted.
+    const validPorts = Array.from({ length: 12 }, (_, i) =>
+      `2026-12-01T01:00:${String(i).padStart(2, '0')}Z ip=203.0.113.9 action=connect port=${1000 + i}`).join('\n')
+    expect(detectIncidents(parseSyntheticLog(validPorts)).map(x => x.rule)).toContain('recon:port-scan')
   })
 })

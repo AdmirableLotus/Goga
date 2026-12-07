@@ -1,5 +1,5 @@
 import { makeFinding, type Finding, type LabInput, type Severity, type Confidence } from './evidence'
-import type { LabModule } from './lab'
+import { registerLabModule, type LabModule } from './lab'
 
 /**
  * W-05: secure-code review and vulnerability classification over SYNTHETIC code fixtures.
@@ -93,9 +93,9 @@ export function reviewCode(files: LabInput[]): Finding[] {
   return findings
 }
 
-/** The secure-code-review lab module. */
-export const codeReviewModule: LabModule = {
+/** The secure-code-review lab module (registered as trusted). */
+export const codeReviewModule: LabModule = registerLabModule({
   kind: 'code-review',
   title: 'Secure-code review & vulnerability classification',
   analyzer: (inputs: LabInput[]) => reviewCode(inputs),
-}
+})

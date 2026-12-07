@@ -1,5 +1,5 @@
 import { makeFinding, type Finding, type LabInput } from './evidence'
-import type { LabModule } from './lab'
+import { registerLabModule, type LabModule } from './lab'
 
 /**
  * W-05: log analysis and incident detection over SYNTHETIC logs.
@@ -36,7 +36,10 @@ export function parseSyntheticLog(text: string): LogEntry[] {
     const kv: Record<string, string> = {}
     for (const m of raw.matchAll(/(\w+)=([^\s]+)/g)) kv[m[1].toLowerCase()] = m[2]
     const outcome = kv.outcome === 'success' ? 'success' : kv.outcome === 'failure' ? 'failure' : null
-    const port = kv.port !== undefined && /^\d+$/.test(kv.port) ? Number(kv.port) : null
+    // Reject invalid port numbers (not 1..65535) BEFORE they reach connection-pattern analysis — a
+    // port of 0, 99999 or a non-number is not a real connection and must not count toward a scan.
+    const portNum = kv.port !== undefined && /^\d+$/.test(kv.port) ? Number(kv.port) : NaN
+    const port = Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535 ? portNum : null
     out.push({
       line: i + 1, ts, tsMs: Date.parse(ts),
       ip: kv.ip ?? null, user: kv.user ?? null, action: (kv.action ?? null),
@@ -56,6 +59,12 @@ export interface IncidentOptions {
 }
 const DEFAULTS: Required<IncidentOptions> = { bruteForceThreshold: 5, windowMs: 10 * 60_000, portScanThreshold: 10 }
 
+/** The only actions that count as an AUTHENTICATION attempt. An unrelated failure (a failed backup,
+ *  a failed job) is not an auth attempt and must never be classified as a brute-force attack. */
+const AUTH_ACTIONS = new Set(['login', 'logon', 'auth', 'authenticate', 'signin', 'sign-in', 'ssh'])
+/** The outer bound on a detection window: windows must be chronological and no wider than this. */
+const MAX_WINDOW_MS = 7 * 24 * 60 * 60_000
+
 const keyOf = (e: LogEntry) => `${e.ip ?? '?'}|${e.user ?? '?'}`
 
 /**
@@ -67,8 +76,17 @@ const keyOf = (e: LogEntry) => `${e.ip ?? '?'}|${e.user ?? '?'}`
  */
 export function detectIncidents(entries: LogEntry[], options: IncidentOptions = {}): Finding[] {
   const opt = { ...DEFAULTS, ...options }
+  // Bounded, chronological detection windows: validate the options before using them.
+  if (!Number.isInteger(opt.bruteForceThreshold) || opt.bruteForceThreshold < 1) throw new Error('bruteForceThreshold must be a positive integer')
+  if (!Number.isInteger(opt.portScanThreshold) || opt.portScanThreshold < 1) throw new Error('portScanThreshold must be a positive integer')
+  if (!Number.isFinite(opt.windowMs) || opt.windowMs <= 0 || opt.windowMs > MAX_WINDOW_MS) throw new Error('windowMs must be a positive, bounded duration (0 < windowMs <= 7 days)')
   const findings: Finding[] = []
-  const auth = entries.filter(e => e.action === 'login' || e.action === 'auth' || e.outcome !== null)
+  // AUTH events are genuine authentication actions ONLY — never any line that merely has an outcome
+  // (a failed backup is not an auth attempt). Entries with a non-finite timestamp cannot be placed
+  // in a time window and are skipped; the rest are sorted so windows are evaluated chronologically.
+  const auth = entries
+    .filter(e => e.action !== null && AUTH_ACTIONS.has(e.action) && Number.isFinite(e.tsMs))
+    .sort((a, b) => a.tsMs - b.tsMs)
   const bySource = new Map<string, LogEntry[]>()
   for (const e of auth) { const k = keyOf(e); (bySource.get(k) ?? bySource.set(k, []).get(k)!).push(e) }
 
@@ -139,8 +157,8 @@ export function detectIncidents(entries: LogEntry[], options: IncidentOptions = 
 }
 
 /** The log-analysis lab module: concatenates the input fixtures and runs the detectors. */
-export const logAnalysisModule: LabModule = {
+export const logAnalysisModule: LabModule = registerLabModule({
   kind: 'log-analysis',
   title: 'Log analysis & incident detection',
   analyzer: (inputs: LabInput[]) => detectIncidents(parseSyntheticLog(inputs.map(i => i.content).join('\n'))),
-}
+})

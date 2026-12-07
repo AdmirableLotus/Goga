@@ -1,5 +1,5 @@
 import {
-  buildEvidenceReport, computeReportFingerprint, fingerprintInputs, validateLabInputs,
+  buildEvidenceReport, computeReportFingerprint, fingerprintInputs, findingIdIntact, validateLabInputs,
   type EvidenceReport, type Finding, type LabInput,
 } from './evidence'
 
@@ -13,19 +13,26 @@ import {
  * same constraints. Those constraints are the point of the lab:
  *
  *   1. SYNTHETIC INPUTS ONLY — every analysis is a pure function of the fixtures handed to it.
- *   2. OFFLINE — no network, no filesystem, no shell; nothing leaves the process.
+ *   2. OFFLINE BY CONSTRUCTION — an analyzer is a pure `(inputs) => findings` function and only
+ *      REGISTERED, trusted modules may be executed. `runInLab` refuses a module it was not handed
+ *      through `registerLabModule`.
  *   3. NO EXTERNAL TARGETS — it never scans, probes or acts on any real system. It analyses given
  *      text; it does not go and fetch it.
  *   4. REPRODUCIBLE — every report carries a fingerprint; `reproduceInLab` re-runs the analyzer and
- *      detects both non-reproduction and tampering with a stored report.
+ *      detects both non-reproduction and tampering with a stored report (content, finding ids, or
+ *      the aggregate summary).
  *
- * These are enforced by construction: a `LabModule` is just a pure `(inputs) => findings` function,
- * and this module imports nothing that could reach outside the process (a test asserts it).
+ * HONEST SCOPE: these are engineering guarantees, not OS-enforced containment. "Offline" here means
+ * the trusted modules are pure and perform no IO — it is NOT a sandbox that would contain hostile
+ * code. The repository's static-import test over `seclab/` is a GUARD that keeps the modules honest;
+ * it must never be presented as OS-level isolation. Running untrusted or model-generated analyzers
+ * would require the kind of real OS containment W-03 documents, which is out of scope here.
  */
 
 export const LAB_CONSTRAINTS = [
   'synthetic inputs only — a pure function of the fixtures handed in',
-  'offline — no network, filesystem or shell',
+  'offline by construction — pure modules, no network/filesystem/shell IO (NOT OS-enforced containment)',
+  'trusted registry — only modules registered with registerLabModule may be executed',
   'no external targets — analyses given text, never scans or acts on a real system',
   'reproducible — every report is fingerprinted and independently re-runnable',
 ] as const
@@ -41,8 +48,31 @@ export interface LabModule {
   analyzer: Analyzer
 }
 
-/** Run a lab module over synthetic inputs and capture a reproducible evidence report. */
+/** The registry of trusted modules. A module must register itself before `runInLab` will run it. */
+const REGISTRY = new Map<string, LabModule>()
+
+/** Register a trusted lab module (by kind). A second kind cannot be re-registered to a new module. */
+export function registerLabModule(module: LabModule): LabModule {
+  if (!module || typeof module.analyzer !== 'function' || !module.kind) throw new Error('a lab module needs a kind and an analyzer function')
+  const existing = REGISTRY.get(module.kind)
+  if (existing && existing !== module) throw new Error(`a different module is already registered for kind "${module.kind}"`)
+  REGISTRY.set(module.kind, module)
+  return module
+}
+
+/** The trusted modules currently registered. */
+export function trustedModules(): LabModule[] { return [...REGISTRY.values()] }
+
+/** True when this exact module object is the one registered for its kind. */
+export function isTrusted(module: LabModule): boolean { return !!module && REGISTRY.get(module.kind) === module }
+
+/**
+ * Run a REGISTERED lab module over synthetic inputs and capture a reproducible evidence report.
+ * Refuses any module that is not the exact object registered for its kind — only trusted, registered
+ * offline modules execute.
+ */
 export function runInLab(module: LabModule, inputs: LabInput[], opts: { id?: string; at?: string } = {}): EvidenceReport {
+  if (!isTrusted(module)) throw new Error(`refusing to run lab module "${module?.kind ?? '?'}": it is not a registered, trusted module`)
   validateLabInputs(inputs)
   const findings = module.analyzer(inputs)
   return buildEvidenceReport(module.kind, inputs, findings, opts)
@@ -58,8 +88,12 @@ export function runInLab(module: LabModule, inputs: LabInput[], opts: { id?: str
 export function reproduceInLab(report: EvidenceReport, module: LabModule, inputs: LabInput[]): { reproducible: boolean; reasons: string[] } {
   const reasons: string[] = []
   if (report.kind !== module.kind) reasons.push(`the report kind "${report.kind}" does not match the module "${module.kind}"`)
+  // Each finding's deterministic id must match its own content; a modified id is tampering.
+  for (const f of report.findings) {
+    if (!findingIdIntact(f)) { reasons.push(`finding ${f.id} has a modified id that does not match its content (tampering)`); break }
+  }
   if (computeReportFingerprint(report) !== report.reportFingerprint) {
-    reasons.push('the report does not match its own fingerprint — it was altered after it was recorded (tampering)')
+    reasons.push('the report does not match its own fingerprint — a finding, its id, or the aggregate summary was altered after it was recorded (tampering)')
   }
   if (fingerprintInputs(inputs) !== report.inputsFingerprint) {
     reasons.push('the inputs differ from the ones the report was made on (inputs fingerprint mismatch)')

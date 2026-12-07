@@ -44,10 +44,35 @@ Each analysis yields an `EvidenceReport`: the synthetic inputs' fingerprint, the
 independent reviewer calls `reproduceInLab(report, module, inputs)` to re-derive it and confirm it
 matches, or to see exactly which bound field was altered.
 
+## CP-020 corrections (independent testing returned 9/14 → fixed)
+
+Five defects, with regression tests T-114 (evidence integrity) and T-115 (log-analysis robustness)
+that fail against `eb42f6f` and pass after the fix:
+
+1. **Tampered summaries rejected.** The aggregate `summary` (totals, bySeverity, byCwe) is now bound
+   into `reportFingerprint`, so flipping the counts without touching a finding is detected.
+2. **Modified finding ids rejected.** Each finding's deterministic id is bound into the fingerprint,
+   and `reproduceInLab` verifies every id still matches its own content (`findingIdIntact`).
+3. **No misclassification of unrelated failures.** The log analyzer counts an AUTHENTICATION attempt
+   only for genuine auth actions (login/auth/ssh/…), never any line that merely has
+   `outcome=failure` — a failed backup is no longer reported as a brute-force attack.
+4. **Validated, bounded, chronological windows.** `detectIncidents` rejects a non-positive, infinite
+   or over-wide `windowMs` and non-positive thresholds, skips entries with an unparseable timestamp,
+   and sorts events in time before applying any window.
+5. **Invalid ports rejected.** The parser keeps a port only when it is an integer in `1..65535`;
+   out-of-range values are dropped before connection-pattern (port-scan) analysis.
+
+**Trusted module registry.** Only modules registered via `registerLabModule` execute; `runInLab`
+refuses any other (and a kind cannot be re-registered to a different module).
+
 ## Safety and scope
 
-- No network, filesystem, shell or external target anywhere in `seclab/` (a test asserts the modules
-  import none of `net/http/https/dns/child_process/tls/…` and perform no `fetch`/`exec`/`spawn`).
+- **Offline by construction, NOT OS-enforced containment (honest scope).** The lab's offline
+  guarantee comes from the trusted modules being pure functions that do no IO — it is *not* a
+  sandbox that would contain hostile code. The repository's static-import test over `seclab/` is a
+  GUARD that keeps the modules honest (they import none of `net/http/https/dns/child_process/tls/…`
+  and perform no `fetch`/`exec`/`spawn`); it is **not** presented as OS-level isolation. Running
+  untrusted or model-generated analyzers would require the real OS containment W-03 documents.
 - This is a research workstream: it is not wired into Goga's live security tools, the trading system
   or self-development. W-01 stays frozen at `760763f`; nothing is merged to main or deployed.
 
