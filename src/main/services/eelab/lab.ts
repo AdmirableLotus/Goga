@@ -180,7 +180,7 @@ export const seriesKirchhoffModule: SimModule<SeriesKirchhoffInput, SeriesKirchh
   simulate: (input: SeriesKirchhoffInput) => { const payload = seriesKirchhoff(input); return { payload, error: Math.max(payload.error, Math.abs(payload.kvlResidual)) } },
 })
 
-/** The simulation modules available in the EE lab today. */
-export const EE_MODULES: SimModule<any, any>[] = [
+/** The simulation modules available in the EE lab today (immutable — use trustedSimModules() to enumerate). */
+export const EE_MODULES: ReadonlyArray<SimModule<any, any>> = Object.freeze([
   resistorDividerModule, rcStepModule, rcDischargeModule, rlcStepModule, resistorNetworkModule, seriesKirchhoffModule,
-]
+])

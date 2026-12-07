@@ -337,3 +337,154 @@ describe('W-06 CP-022 immutable EE modules + approved registration', () => {
     expect(() => registerSimModule({ kind: 'resistor-divider', title: 'impostor', tolerance: 1, simulate: () => ({ payload: {}, error: 0 }) })).toThrow(/already registered/)
   })
 })
+
+// ── CP-023 W-06 engineering corrections ──────────────────────────────────────────────────────────
+import {
+  dffNext, makeDff, counterNext, makeCounter, counterReference,
+  mux, muxReference, MAX_MUX_SEL_BITS,
+  makeFsm, fsmNext, fsmOutput, fsmTrace, seqDetectorFsm,
+} from '../eelab/hardware'
+import { EE_MODULES } from '../eelab/lab'
+import { bitsToUint, uintToBits } from '../eelab/digital'
+
+describe('W-06 CP-023 EE_MODULES is immutable (sealed allowlist)', () => {
+  it('EE_MODULES is a frozen ReadonlyArray — push/splice are absent or throw', () => {
+    expect(Object.isFrozen(EE_MODULES)).toBe(true)
+    // TypeScript type is ReadonlyArray so push is not callable; at runtime the array is frozen.
+    expect(() => { (EE_MODULES as any).push({ kind: 'injected', simulate: () => ({}) }) }).toThrow()
+  })
+
+  it('EE_MODULES contains exactly the six approved modules', () => {
+    const kinds = EE_MODULES.map(m => m.kind).sort()
+    expect(kinds).toEqual(['rc-discharge', 'rc-step', 'resistor-divider', 'resistor-network', 'rlc-step', 'series-kirchhoff'])
+  })
+})
+
+describe('W-06 CP-023 digital hardware lab — D flip-flop register', () => {
+  it('captures D on clock edge when en=1, holds when en=0', () => {
+    const s0 = makeDff(4)
+    const d: [0,1,0,1] = [0,1,0,1]
+    const s1 = dffNext(s0, d, 0, 1)   // en=1: capture D
+    expect(s1.q).toEqual([0,1,0,1])
+    const s2 = dffNext(s1, [1,1,1,1] as any, 0, 0)   // en=0: hold
+    expect(s2.q).toEqual([0,1,0,1])
+  })
+
+  it('synchronous reset clears all bits regardless of D and en', () => {
+    const s = makeDff(8)
+    const loaded = dffNext(s, Array(8).fill(1) as any, 0, 1)
+    expect(loaded.q.every(b => b === 1)).toBe(true)
+    const reset = dffNext(loaded, Array(8).fill(1) as any, 1, 1)
+    expect(reset.q.every(b => b === 0)).toBe(true)
+  })
+
+  it('rejects D width mismatch', () => {
+    const s = makeDff(4)
+    expect(() => dffNext(s, [0,1] as any, 0, 1)).toThrow(/width/)
+  })
+
+  it('rejects invalid widths', () => {
+    expect(() => makeDff(0)).toThrow()
+    expect(() => makeDff(33)).toThrow()
+  })
+})
+
+describe('W-06 CP-023 digital hardware lab — synchronous counter', () => {
+  it('counts up and wraps at 2^width, verified against independent reference', () => {
+    let s = makeCounter(4)
+    for (let i = 0; i < 20; i++) {
+      expect(s.count).toBe(counterReference(4, i))
+      s = counterNext(s, 0, 1)
+    }
+    // After 16 steps (full wrap), count should be 4 (20 mod 16).
+    expect(s.count).toBe(4)
+  })
+
+  it('overflow flag is set exactly when the counter wraps from max to 0', () => {
+    let s = makeCounter(3)   // max = 7
+    for (let i = 0; i < 7; i++) { s = counterNext(s, 0, 1); expect(s.overflow).toBe(false) }
+    s = counterNext(s, 0, 1)   // 7 → 0: overflow
+    expect(s.overflow).toBe(true)
+    expect(s.count).toBe(0)
+    s = counterNext(s, 0, 1)   // 0 → 1: no overflow
+    expect(s.overflow).toBe(false)
+  })
+
+  it('reset clears count and overflow; en=0 holds count', () => {
+    let s = makeCounter(4)
+    for (let i = 0; i < 5; i++) s = counterNext(s, 0, 1)
+    expect(s.count).toBe(5)
+    s = counterNext(s, 1, 1)   // reset
+    expect(s.count).toBe(0)
+    expect(s.overflow).toBe(false)
+    s = counterNext(s, 0, 1)   // count to 1
+    const held = counterNext(s, 0, 0)   // en=0: hold
+    expect(held.count).toBe(1)
+  })
+
+  it('counterReference matches the model over 1000 cycles', () => {
+    let s = makeCounter(8)
+    for (let i = 0; i < 1000; i++) {
+      expect(s.count).toBe(counterReference(8, i))
+      s = counterNext(s, 0, 1)
+    }
+  })
+})
+
+describe('W-06 CP-023 digital hardware lab — multiplexer', () => {
+  it('selects the correct input for every sel value (2-to-1 and 4-to-1)', () => {
+    // 2-to-1: sel=[0] → inputs[0], sel=[1] → inputs[1]
+    expect(mux([10, 20], [0])).toBe(10)
+    expect(mux([10, 20], [1])).toBe(20)
+    // 4-to-1: sel is 2-bit LSB-first
+    const inputs4 = [100, 200, 300, 400]
+    for (let i = 0; i < 4; i++) {
+      const sel = uintToBits(i, 2)
+      expect(mux(inputs4, sel)).toBe(muxReference(inputs4, i))
+    }
+  })
+
+  it('matches the independent reference for all sel values of an 8-to-1 mux', () => {
+    const inputs8 = Array.from({ length: 8 }, (_, i) => i * 11)
+    for (let i = 0; i < 8; i++) {
+      const sel = uintToBits(i, 3)
+      expect(mux(inputs8, sel)).toBe(muxReference(inputs8, i))
+    }
+  })
+
+  it('rejects wrong input count and out-of-range sel width', () => {
+    expect(() => mux([1, 2, 3], [0])).toThrow(/inputs/)
+    expect(() => mux([1], [])).toThrow(/sel width/)
+    expect(() => mux(Array(512).fill(0), Array(9).fill(0) as any)).toThrow(/sel width/)
+  })
+})
+
+describe('W-06 CP-023 digital hardware lab — Moore FSM (sequence detector)', () => {
+  it('detects "11" in a serial bit stream (seqDetectorFsm)', () => {
+    // Input "0110011" → output should be 1 after the second "1" in each "11" run.
+    const trace = fsmTrace(seqDetectorFsm, ['0','1','1','0','0','1','1'])
+    // States: S0→S0→S1→S11→S0→S0→S1→S11
+    expect(trace.map(t => t.state)).toEqual(['S0','S0','S1','S11','S0','S0','S1','S11'])
+    expect(trace.map(t => t.output)).toEqual([0, 0, 0, 1, 0, 0, 0, 1])
+  })
+
+  it('fsmNext and fsmOutput match fsmTrace step by step', () => {
+    const inputs: Array<'0'|'1'> = ['1','1','0','1','1','1']
+    const trace = fsmTrace(seqDetectorFsm, inputs)
+    let state = makeFsm(seqDetectorFsm)
+    expect(fsmOutput(seqDetectorFsm, state)).toBe(trace[0].output)
+    for (let i = 0; i < inputs.length; i++) {
+      state = fsmNext(seqDetectorFsm, state, inputs[i])
+      expect(state.current).toBe(trace[i + 1].state)
+      expect(fsmOutput(seqDetectorFsm, state)).toBe(trace[i + 1].output)
+    }
+  })
+
+  it('rejects unknown inputs and enforces MAX_FSM_STATES', () => {
+    const state = makeFsm(seqDetectorFsm)
+    expect(() => fsmNext(seqDetectorFsm, state, 'X' as any)).toThrow(/unknown input/)
+    // FSM with too many states is rejected.
+    const tooMany = Array.from({ length: 257 }, (_, i) => `S${i}`) as string[]
+    expect(() => makeFsm({ states: tooMany as any, inputs: ['0'], initial: 'S0' as any, transitions: {} as any, outputs: {} as any })).toThrow(/MAX_FSM_STATES/)
+  })
+})
