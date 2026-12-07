@@ -144,8 +144,9 @@ describe('W-06 the lab — trusted, reproducible, tamper-evident (reuses the W-0
 
 import {
   simulateRcStep as rcStep, simulateRcDischarge, simulateRlcStep, resistorNetwork, seriesKirchhoff,
-  rcStepConvergence, MAX_STEPS,
+  rcStepConvergence, rlcStepConvergence, rlcStabilityBound, MAX_STEPS,
 } from '../eelab/circuits'
+import { registerSimModule, APPROVED_SIM_KINDS } from '../eelab/lab'
 import {
   gates, truthTable, halfAdder, fullAdder, rippleAdd, binaryAdd, bitsToUint, uintToBits,
   MAX_TT_INPUTS, MAX_BITS, type Bit,
@@ -217,7 +218,7 @@ describe('W-06 CP-021 resistor networks, Kirchhoff, RC discharge, RLC', () => {
     expect(over.damping).toBe('overdamped')
     expect(over.maxError).toBeLessThan(0.1)
     // An eigenvalue-unstable dt for the same overdamped circuit is refused.
-    expect(() => simulateRlcStep({ vin: 1, r: 5_000, l: 1e-3, c: 1e-6, tEnd: 5e-3, dt: 1e-6 })).toThrow(/stable RLC/)
+    expect(() => simulateRlcStep({ vin: 1, r: 5_000, l: 1e-3, c: 1e-6, tEnd: 5e-3, dt: 1e-6 })).toThrow(/stability bound|forward-Euler-stable/)
   })
 })
 
@@ -261,5 +262,78 @@ describe('W-06 digital logic — gates, truth tables, adders, binary arithmetic'
     expect(rippleAdd(uintToBits(3, 4), uintToBits(4, 4)).sum).toEqual(uintToBits(7, 4))
     expect(() => uintToBits(16, 4)).toThrow(/does not fit/)
     expect(() => uintToBits(1, MAX_BITS + 1)).toThrow(/width/)
+  })
+})
+
+// ── CP-022 engineering corrections ────────────────────────────────────────────────────────────────
+describe('W-06 CP-022 unsigned 32-bit arithmetic', () => {
+  it('converts the full unsigned 32-bit range correctly (bit 31 and all-ones)', () => {
+    expect(bitsToUint(uintToBits(0x80000000, 32))).toBe(0x80000000)   // 2147483648 (bit 31)
+    expect(bitsToUint(uintToBits(0xFFFFFFFF, 32))).toBe(0xFFFFFFFF)   // 4294967295
+    expect(uintToBits(0x80000000, 32)[31]).toBe(1)
+    expect(uintToBits(0x80000000, 32).slice(0, 31).every(b => b === 0)).toBe(true)
+    for (const v of [0, 1, 255, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFE, 0xFFFFFFFF]) {
+      expect(bitsToUint(uintToBits(v, 32))).toBe(v)
+    }
+  })
+
+  it('maximum-width addition: carry, overflow and wraparound', () => {
+    const a = binaryAdd(0x80000000, 0x80000000, 32)   // 2^31 + 2^31 = 2^32 → wraps to 0
+    expect(a.sum).toBe(0)
+    expect(a.carryOut).toBe(1)
+    expect(a.overflow).toBe(true)
+    expect(a.analyticalSum).toBe(0)
+    expect(a.error).toBe(0)
+    const b = binaryAdd(0xFFFFFFFF, 1, 32)            // all-ones + 1 → 0, carry out
+    expect(b.sum).toBe(0)
+    expect(b.overflow).toBe(true)
+    const c = binaryAdd(0xFFFFFFFF, 0xFFFFFFFF, 32)   // → 0xFFFFFFFE, carry out
+    expect(c.sum).toBe(0xFFFFFFFE)
+    expect(c.carryOut).toBe(1)
+    expect(c.error).toBe(0)
+    const d = binaryAdd(0x12345678, 0x00000001, 32)   // no overflow
+    expect(d.sum).toBe(0x12345679)
+    expect(d.overflow).toBe(false)
+    // Ripple-carry at full width agrees with integer arithmetic.
+    expect(bitsToUint(rippleAdd(uintToBits(0xFFFFFFFF, 32), uintToBits(0xFFFFFFFF, 32)).sum)).toBe(0xFFFFFFFE)
+  })
+})
+
+describe('W-06 CP-022 RLC stability (actual eigenvalues, incl. lightly damped) & convergence', () => {
+  it('computes the eigenvalue stability bound and refuses an unstable lightly-damped dt', () => {
+    // Underdamped bound = 2α/ω0². R=2, L=1e-3, C=1e-6 → α=1000, ω0≈31623 → bound ≈ 2e-6 s.
+    const alpha = 2 / (2 * 1e-3), omega0 = 1 / Math.sqrt(1e-3 * 1e-6)
+    const bound = rlcStabilityBound(alpha, omega0)
+    expect(bound).toBeCloseTo((2 * alpha) / (omega0 * omega0), 12)
+    // dt = 5e-6 would pass the old ω0·dt<0.2 heuristic (ω0·dt≈0.16) but is UNSTABLE here → refused.
+    expect(() => simulateRlcStep({ vin: 1, r: 2, l: 1e-3, c: 1e-6, tEnd: 1e-3, dt: 5e-6 })).toThrow(/stability bound|forward-Euler-stable/)
+    // A dt below the bound runs and stays accurate.
+    const ok = simulateRlcStep({ vin: 1, r: 2, l: 1e-3, c: 1e-6, tEnd: 1e-3, dt: 2e-7 })
+    expect(ok.damping).toBe('underdamped')
+    expect(ok.maxError).toBeLessThan(0.1)
+  })
+
+  it('the overdamped bound uses the fast real pole', () => {
+    const alpha = 5000 / (2 * 1e-3), omega0 = 1 / Math.sqrt(1e-3 * 1e-6)   // α≈2.5e6 > ω0
+    expect(rlcStabilityBound(alpha, omega0)).toBeCloseTo(2 / (alpha + Math.sqrt(alpha * alpha - omega0 * omega0)), 18)
+  })
+
+  it('converges against the analytical RLC reference as dt decreases', () => {
+    const conv = rlcStepConvergence({ vin: 1, r: 20, l: 1e-3, c: 1e-6, tEnd: 5e-4 }, [1e-6, 5e-7, 2e-7, 1e-7])
+    const errs = conv.map(c => c.maxError).filter((e): e is number => e !== null)
+    expect(errs.length).toBeGreaterThanOrEqual(3)
+    for (let i = 1; i < errs.length; i++) expect(errs[i]).toBeLessThanOrEqual(errs[i - 1])
+  })
+})
+
+describe('W-06 CP-022 immutable EE modules + approved registration', () => {
+  it('freezes registered modules and restricts registration to approved kinds', () => {
+    expect(Object.isFrozen(resistorDividerModule)).toBe(true)
+    expect(Object.isFrozen(rcStepModule)).toBe(true)
+    expect(() => { (resistorDividerModule as { simulate: unknown }).simulate = () => ({ payload: {}, error: 0 }) }).toThrow()
+    expect(APPROVED_SIM_KINDS.has('resistor-divider')).toBe(true)
+    expect(APPROVED_SIM_KINDS.has('malware-sim')).toBe(false)
+    expect(() => registerSimModule({ kind: 'malware-sim', title: 'x', tolerance: 1, simulate: () => ({ payload: {}, error: 0 }) })).toThrow(/not an approved kind/)
+    expect(() => registerSimModule({ kind: 'resistor-divider', title: 'impostor', tolerance: 1, simulate: () => ({ payload: {}, error: 0 }) })).toThrow(/already registered/)
   })
 })

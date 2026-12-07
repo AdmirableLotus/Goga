@@ -172,6 +172,17 @@ export interface RlcStepResult {
   finalNumeric: number; finalAnalytic: number; maxError: number
 }
 
+/**
+ * The exact forward-Euler stability bound (max dt) for a series RLC from its eigenvalues:
+ *   - overdamped (α>ω0): dt < 2/(α+√(α²−ω0²)) — resolve the fast real pole;
+ *   - under/critically damped (α≤ω0): dt < 2α/ω0² — the complex-pole condition |1+dt·s|≤1.
+ * α=0 (no damping) gives 0 — forward Euler is never stable for an undamped oscillator.
+ */
+export function rlcStabilityBound(alpha: number, omega0: number): number {
+  if (alpha > omega0) return 2 / (alpha + Math.sqrt(alpha * alpha - omega0 * omega0))
+  return (2 * alpha) / (omega0 * omega0)
+}
+
 /** The analytical series-RLC step response of the capacitor voltage for any damping regime. */
 function rlcAnalytic(vin: number, alpha: number, omega0: number, t: number): number {
   if (alpha < omega0) {   // underdamped
@@ -199,11 +210,15 @@ export function simulateRlcStep(input: RlcStepInput): RlcStepResult {
   if (dt > tEnd) throw new Error('dt must be no larger than tEnd')
   const omega0 = assertFinite('omega0', 1 / Math.sqrt(lh * c))
   const alpha = assertFinite('alpha', r / (2 * lh))
-  // Stability/accuracy guard: forward Euler must resolve the FASTEST eigenvalue. For an overdamped
-  // circuit the fast pole is ≈ α + √(α²−ω0²) (≈ 2α for large R), far faster than ω0; using ω0 alone
-  // would admit an unstable step. Refuse dt that does not resolve the fast eigenvalue.
-  const fastEig = alpha > omega0 ? alpha + Math.sqrt(alpha * alpha - omega0 * omega0) : omega0
-  if (fastEig * dt >= 0.2) throw new Error(`dt too large for a stable RLC integration (fast-eigenvalue·dt = ${fastEig * dt} must be < 0.2); use a smaller dt`)
+  // Stability from the ACTUAL eigenvalues. Forward Euler is stable iff |1 + dt·s| ≤ 1 for every
+  // eigenvalue s of the system. The exact bound (see rlcStabilityBound):
+  //   - overdamped (α>ω0): real poles; the fast one is −(α+√(α²−ω0²)); dt < 2/(α+√(α²−ω0²));
+  //   - under/critically damped (α≤ω0): complex poles −α±jωd with |s|=ω0; dt < 2α/ω0².
+  // For a LIGHTLY damped circuit (small α), 2α/ω0² is tiny — forward Euler on a near-oscillator is
+  // only stable for a very small dt — so this refuses a dt the old ω0·dt<0.2 heuristic wrongly let
+  // through (it would grow without bound).
+  const bound = rlcStabilityBound(alpha, omega0)
+  if (!(dt < bound)) throw new Error(`dt (${dt}) is not forward-Euler-stable for this RLC circuit; the eigenvalue stability bound is dt < ${bound.toExponential(3)} s — use a smaller dt`)
   const damping: Damping = alpha < omega0 ? 'underdamped' : alpha > omega0 ? 'overdamped' : 'critically-damped'
   const times = sampleTimes(tEnd, dt)
   const samples: RlcStepResult['samples'] = []
@@ -232,4 +247,14 @@ export function simulateRlcStep(input: RlcStepInput): RlcStepResult {
  *  can verify the error shrinks as dt decreases (numerical convergence). */
 export function rcStepConvergence(base: Omit<RcStepInput, 'dt'>, dts: number[]): { dt: number; maxError: number }[] {
   return dts.map(dt => ({ dt, maxError: simulateRcStep({ ...base, dt }).maxError }))
+}
+
+/** Run the RLC step at a list of (decreasing) time steps, reporting the max error vs the analytical
+ *  reference at each — so a test can verify convergence. Steps that violate the stability bound are
+ *  skipped (reported with maxError = null). */
+export function rlcStepConvergence(base: Omit<RlcStepInput, 'dt'>, dts: number[]): { dt: number; maxError: number | null }[] {
+  return dts.map(dt => {
+    try { return { dt, maxError: simulateRlcStep({ ...base, dt }).maxError } }
+    catch { return { dt, maxError: null } }
+  })
 }

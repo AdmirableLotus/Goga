@@ -54,13 +54,25 @@ export interface SimModule<I = unknown, P = unknown> {
 
 const REGISTRY = new Map<string, SimModule<any, any>>()
 
+/** Registration is restricted to this allow-list of APPROVED simulation kinds. A module whose kind
+ *  is not approved is refused, so no arbitrary simulator can join the trusted set. */
+export const APPROVED_SIM_KINDS: ReadonlySet<string> = new Set([
+  'resistor-divider', 'resistor-network', 'series-kirchhoff', 'rc-step', 'rc-discharge', 'rlc-step',
+])
+
 /** Register a trusted simulation module. A kind cannot be re-registered to a different module. */
 export function registerSimModule<I, P>(module: SimModule<I, P>): SimModule<I, P> {
   if (!module || typeof module.simulate !== 'function' || !module.kind) throw new Error('a sim module needs a kind and a simulate function')
+  if (!APPROVED_SIM_KINDS.has(module.kind)) throw new Error(`refusing to register sim module "${module.kind}": it is not an approved kind`)
   const existing = REGISTRY.get(module.kind)
-  if (existing && existing !== module) throw new Error(`a different module is already registered for kind "${module.kind}"`)
-  REGISTRY.set(module.kind, module)
-  return module
+  if (existing) {
+    if (existing !== module) throw new Error(`a different module is already registered for kind "${module.kind}"`)
+    return existing as SimModule<I, P>
+  }
+  // Freeze the module so its kind/simulate cannot be swapped after registration (immutable).
+  const frozen = Object.freeze({ ...module }) as SimModule<I, P>
+  REGISTRY.set(module.kind, frozen)
+  return frozen
 }
 export function trustedSimModules(): SimModule[] { return [...REGISTRY.values()] }
 export function isTrusted(module: SimModule<any, any>): boolean { return !!module && REGISTRY.get(module.kind) === module }

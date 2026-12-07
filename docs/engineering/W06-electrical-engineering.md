@@ -80,6 +80,25 @@ bounded by `MAX_BITS`. This is the on-ramp to Verilog / FPGA / AI-accelerator wo
 Evidence (2026-12-06): `w06-electrical-engineering.test.ts` **25/25** (12 + 13; the behavioral circuit
 defects demonstrated failing on `0b0396e`); full suite **1641/1641**; tsc main+renderer 0; build:main 0.
 
+## CP-022 engineering corrections
+
+Each behavioral defect has a regression test that fails against `c1a697e` and passes after:
+
+- **Unsigned 32-bit conversion.** `bitsToUint`/`uintToBits` use arithmetic (`2**i`, `Math.floor(v/2**i)%2`)
+  instead of JS's signed bit-shifts, so the full `0..0xFFFFFFFF` range (bit 31, all-ones) is exact.
+  Tested: `0x80000000`, `0xFFFFFFFF`, maximum-width addition, carry, overflow and wraparound.
+- **RLC stability from actual eigenvalues.** `rlcStabilityBound(α, ω0)` gives the exact forward-Euler
+  bound — `2/(α+√(α²−ω0²))` overdamped, `2α/ω0²` under/critically damped. A LIGHTLY damped circuit
+  (small α) now correctly requires a very small dt; a dt the old `ω0·dt<0.2` heuristic wrongly admitted
+  (and that would grow without bound) is refused.
+- **Convergence vs analytical.** `rlcStepConvergence` confirms the RLC error shrinks as dt decreases,
+  against the analytical reference (alongside `rcStepConvergence`).
+- **Immutable, approved modules.** `registerSimModule` freezes the module (immutable) and refuses any
+  kind not in `APPROVED_SIM_KINDS`, restricting the trusted set to approved simulators.
+
+Evidence (2026-12-06): `w06-electrical-engineering.test.ts` **31/31** (25 + 6; the CP-022 defects
+demonstrated failing on `c1a697e`); full suite **1647/1647**; tsc main+renderer 0; build:main 0.
+
 ## Next increments (the stated roadmap)
 
 SPICE-style transient simulation (nodal analysis, more components), digital logic, Verilog/

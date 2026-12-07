@@ -72,7 +72,10 @@ export function rippleAdd(a: Bit[], b: Bit[]): RippleAddResult {
 // ── Binary arithmetic (with an independent analytical reference) ──────────────────────────────────
 /** Little-endian (LSB first) bits → unsigned integer. */
 export function bitsToUint(bits: Bit[]): number {
-  return bits.reduce<number>((acc, b, i) => acc + (bit(b) << i), 0)
+  // Arithmetic, NOT the bitwise `<<`: JS bit-shifts operate on SIGNED 32-bit ints, so `1 << 31`
+  // is negative and `bit << 31` would corrupt bit 31 (0x80000000..0xFFFFFFFF). `2 ** i` stays
+  // unsigned and correct for the full 32-bit range (values up to 2^32−1 are exact doubles).
+  return bits.reduce<number>((acc, b, i) => acc + bit(b) * 2 ** i, 0)
 }
 /** Unsigned integer → little-endian bits of the given width (throws if it does not fit). */
 export function uintToBits(value: number, width: number): Bit[] {
@@ -80,7 +83,8 @@ export function uintToBits(value: number, width: number): Bit[] {
   if (!Number.isInteger(width) || width < 1 || width > MAX_BITS) throw new Error(`width must be 1..${MAX_BITS} (got ${width})`)
   if (value >= 2 ** width) throw new Error(`value ${value} does not fit in ${width} bits`)
   const bits: Bit[] = []
-  for (let i = 0; i < width; i++) bits.push(((value >> i) & 1) as Bit)
+  // Arithmetic extraction (not signed `>>`) so bit 31 of a value ≥ 0x80000000 is read correctly.
+  for (let i = 0; i < width; i++) bits.push((Math.floor(value / 2 ** i) % 2) as Bit)
   return bits
 }
 
