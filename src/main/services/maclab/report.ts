@@ -21,7 +21,10 @@ import {
  *     report (rtlSupported field).
  */
 
-/** Semantic version of the reference model being verified. Bump when mac.ts changes. */
+/** Maximum total steps across all cases in a single stepVerify run (CP-026 P3 D6). */
+export const MAX_STEP_VERIFY_TOTAL = 500_000
+
+
 export const MODEL_VERSION = '0.3.0'
 
 export interface MacCase { name: string; a: number[]; b: number[] }
@@ -154,6 +157,12 @@ export function verifyMac(
       if (typeof c.b[i] !== 'number' || !Number.isInteger(c.b[i]))
         throw new Error(`case "${c.name}" b[${i}]: must be an integer (got ${String(c.b[i])})`)
     }
+  }
+  // CP-026 P3 D6: bound aggregate step-verification work across all cases.
+  if (opts.stepVerify) {
+    const totalSteps = cases.reduce((a, c) => a + c.a.length, 0)
+    if (totalSteps > MAX_STEP_VERIFY_TOTAL)
+      throw new Error(`total step-verification work ${totalSteps} exceeds MAX_STEP_VERIFY_TOTAL (${MAX_STEP_VERIFY_TOTAL})`)
   }
   const rtlSupported = mode === 'wrap'
   const results: MacCaseResult[] = cases.map(c => {

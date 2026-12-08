@@ -72,9 +72,14 @@ export function accumulateInt32(acc: number, addend: number, mode: OverflowMode 
   if (arguments.length >= 3) assertMode(arguments[2])
   // D4: validate acc is an integer in INT32 range (not just a/b in macStep).
   assertInt('acc', acc, INT32_MIN, INT32_MAX)
-  // CP-025 P2: reject a fractional / non-finite addend (the previous code validated only `acc`).
+  // CP-025 P2: reject a fractional / non-finite addend.
+  // CP-026 P3 D1: also reject an addend outside the INT32 range — a value like 2^53 is a valid
+  // JS integer but is NOT a valid MAC addend (max product is 127*127=16129); accepting it would
+  // silently produce wrong results due to IEEE 754 precision loss at that scale.
   if (typeof addend !== 'number' || !Number.isInteger(addend))
     throw new Error(`addend must be an integer (got ${String(addend)})`)
+  if (addend < INT32_MIN || addend > INT32_MAX)
+    throw new Error(`addend out of range [${INT32_MIN}, ${INT32_MAX}] (got ${addend})`)
   const exact = acc + addend
   if (exact >= INT32_MIN && exact <= INT32_MAX) return { value: exact, overflow: false, saturated: false }
   if (mode === 'saturate') return { value: exact > INT32_MAX ? INT32_MAX : INT32_MIN, overflow: true, saturated: true }
