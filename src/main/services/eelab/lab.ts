@@ -72,10 +72,13 @@ export function registerSimModule<I, P>(module: SimModule<I, P>): SimModule<I, P
     return existing as SimModule<I, P>
   }
   // Freeze the module so its kind/simulate cannot be swapped after registration (immutable).
+  if (_sealed) throw new Error(`registry is sealed — cannot register "${module.kind}" after EE_MODULES was built`)
   const frozen = Object.freeze({ ...module }) as SimModule<I, P>
   REGISTRY.set(module.kind, frozen)
   return frozen
 }
+let _sealed = false
+export function sealRegistry(): void { _sealed = true }
 export function trustedSimModules(): SimModule[] { return [...REGISTRY.values()] }
 export function isTrusted(module: SimModule<any, any>): boolean { return !!module && REGISTRY.get(module.kind) === module }
 
@@ -188,6 +191,9 @@ export const nodalDcModule: SimModule<Netlist, NodalDcResult> = registerSimModul
   tolerance: NODAL_TOLERANCE,
   simulate: (input: Netlist) => { const payload = solveNodalDc(input); return { payload, error: Math.max(payload.residual, payload.kclError) } },
 })
+
+// Seal the registry — no new modules can be injected after this point (D5).
+sealRegistry()
 
 /** The simulation modules available in the EE lab today (immutable — use trustedSimModules() to enumerate). */
 export const EE_MODULES: ReadonlyArray<SimModule<any, any>> = Object.freeze([

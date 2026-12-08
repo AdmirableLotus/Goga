@@ -13,7 +13,7 @@ export type Unit = 'ohm' | 'farad' | 'volt' | 'second' | 'hertz' | 'ampere' | 'r
 
 interface UnitSpec { positive: boolean; min: number; max: number; label: string }
 const SPECS: Record<Unit, UnitSpec> = {
-  ohm: { positive: true, min: 1e-6, max: 1e12, label: 'resistance (Ω)' },
+  ohm: { positive: true, min: 1e-6, max: 1e15, label: 'resistance (Ω)' },   // D2: raised to 1 PΩ to support TΩ-range circuits
   farad: { positive: true, min: 1e-18, max: 1, label: 'capacitance (F)' },
   volt: { positive: false, min: -1e6, max: 1e6, label: 'voltage (V)' },
   second: { positive: false, min: 0, max: 1e6, label: 'time (s)' },

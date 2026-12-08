@@ -1,26 +1,29 @@
 /**
  * W-08: Modified Nodal Analysis (MNA) — DC operating-point solver.
  *
- * Builds the MNA stamp matrix [G|B; C|D] · [v; i] = [I; E] for a netlist of resistors (R),
- * independent voltage sources (V), independent current sources (I), capacitors (C, DC open-circuit),
- * and inductors (L, DC short-circuit), then solves with Gaussian elimination with partial pivoting.
+ * CP-024 P1 corrections:
+ *   D1 — Scale-aware pivot: relative threshold (|pivot|/max_row < 1e-10) replaces the old
+ *        absolute 1e-12, so a 10 TΩ resistor (G=1e-13) is not falsely flagged as singular.
+ *   D2 — units.ts ohm max raised to 1e15 (see units.ts); nodal.ts itself is unchanged for D2.
+ *   D3 — KVL verification: kvlResiduals and kvlError added to NodalDcResult.
+ *   D4 — Power-balance verification: powerDelivered, powerDissipated, powerError added.
+ *   D6 — ok uses <= NODAL_TOLERANCE (consistent with SimulationReport.ok).
  *
- * Every result is verified against an independent analytical reference (Ohm's law / KVL / KCL)
- * and the residual ‖Ax − b‖∞ is reported so accuracy is always quantified.
+ * Builds the MNA stamp matrix [G|B; C|D] · [v; i] = [I; E] for R, V, I, C (DC open), L (DC short),
+ * solves with Gaussian elimination with partial pivoting, then verifies via:
+ *   - ‖Ax − b‖∞ residual
+ *   - KCL residual at each node
+ *   - KVL residual around each voltage-source loop   (D3)
+ *   - Power balance: P_delivered = P_dissipated      (D4)
  *
- * Bounds enforced:
- *   - MAX_NODES: 64 (keeps the matrix small and the solver fast)
- *   - MAX_ELEMENTS: 256
- *   - Singular / near-singular matrices are detected and reported honestly.
- *
+ * Bounds: MAX_NODES=64, MAX_ELEMENTS=256.
  * Pure arithmetic — no I/O, no hardware, no external dependencies.
  */
 
 import { validateValue } from './units'
 
-export const MAX_NODES     = 64
-export const MAX_ELEMENTS  = 256
-const PIVOT_THRESHOLD      = 1e-12   // below this a pivot is treated as singular
+export const MAX_NODES    = 64
+export const MAX_ELEMENTS = 256
 
 // ── Element types ─────────────────────────────────────────────────────────────────────────────────
 
@@ -34,7 +37,6 @@ export interface Element {
   n2: number
   /** Value: resistance (Ω), voltage (V), current (A), capacitance (F), inductance (H). */
   value: number
-  /** Optional label for diagnostics. */
   label?: string
 }
 
@@ -53,11 +55,21 @@ export interface NodalDcResult {
   branchCurrents: number[]
   /** ‖Ax − b‖∞ residual — how well the solution satisfies the MNA equations. */
   residual: number
-  /** Independent analytical check: KCL residual at each node (should be ≈ 0). */
+  /** KCL residual at each non-ground node (should be ≈ 0). */
   kclResiduals: number[]
   /** Max |KCL residual| across all nodes. */
   kclError: number
-  /** True when residual and kclError are both below NODAL_TOLERANCE. */
+  /** KVL residual for each voltage-source loop (V_source − ΔV_across_source ≈ 0). */
+  kvlResiduals: number[]   // D3
+  /** Max |KVL residual|. */
+  kvlError: number         // D3
+  /** Total power delivered by all independent sources (W). */
+  powerDelivered: number   // D4
+  /** Total power dissipated by all resistors (W). */
+  powerDissipated: number  // D4
+  /** |powerDelivered − powerDissipated| — conservation of energy check. */
+  powerError: number       // D4
+  /** True when residual, kclError, kvlError and powerError are all <= NODAL_TOLERANCE. */
   ok: boolean
 }
 
@@ -87,27 +99,39 @@ function validateNetlist(nl: Netlist): void {
   }
 }
 
-// ── Gaussian elimination with partial pivoting ────────────────────────────────────────────────────
+// ── Gaussian elimination with partial pivoting (scale-aware, D1) ──────────────────────────────────
 
-/** Solve Ax = b in-place (A and b are modified). Returns x, or throws if singular. */
+/**
+ * Solve Ax = b. Returns x, or throws if the matrix is singular.
+ * D1: uses a RELATIVE pivot threshold — |pivot| / max(|row|) < 1e-10 — so circuits with
+ * very small conductances (e.g. TΩ resistors) are not falsely flagged as singular.
+ */
 function gaussianSolve(A: number[][], b: number[]): number[] {
   const n = b.length
-  // Augmented matrix [A|b]
   const M = A.map((row, i) => [...row, b[i]])
   for (let col = 0; col < n; col++) {
-    // Partial pivot
+    // Partial pivot: find the row with the largest absolute value in this column.
     let maxRow = col
     for (let row = col + 1; row < n; row++)
       if (Math.abs(M[row][col]) > Math.abs(M[maxRow][col])) maxRow = row;
     [M[col], M[maxRow]] = [M[maxRow], M[col]]
-    if (Math.abs(M[col][col]) < PIVOT_THRESHOLD)
-      throw new Error(`MNA matrix is singular or near-singular at column ${col} (pivot = ${M[col][col].toExponential(3)}); check for floating nodes or conflicting voltage sources`)
+
+    // D1: relative singularity check — compare pivot to the largest entry in its row.
+    const pivot = M[col][col]
+    const rowMax = M[col].slice(0, n).reduce((m, v) => Math.max(m, Math.abs(v)), 0)
+    const relPivot = rowMax > 0 ? Math.abs(pivot) / rowMax : Math.abs(pivot)
+    if (relPivot < 1e-10)
+      throw new Error(
+        `MNA matrix is singular or near-singular at column ${col} ` +
+        `(pivot=${pivot.toExponential(3)}, row_max=${rowMax.toExponential(3)}); ` +
+        `check for floating nodes or conflicting voltage sources`
+      )
+
     for (let row = col + 1; row < n; row++) {
-      const f = M[row][col] / M[col][col]
+      const f = M[row][col] / pivot
       for (let k = col; k <= n; k++) M[row][k] -= f * M[col][k]
     }
   }
-  // Back-substitution
   const x = new Array<number>(n).fill(0)
   for (let i = n - 1; i >= 0; i--) {
     x[i] = M[i][n]
@@ -121,25 +145,19 @@ function gaussianSolve(A: number[][], b: number[]): number[] {
 
 /**
  * Solve the DC operating point of a netlist using Modified Nodal Analysis.
- *
- * DC treatment of reactive elements:
- *   - Capacitor (C): open circuit (no stamp — infinite impedance at DC).
- *   - Inductor (L): short circuit (treated as a 0 V voltage source).
+ * DC treatment: C = open circuit (no stamp); L = short circuit (0 V voltage source).
  */
 export function solveNodalDc(nl: Netlist): NodalDcResult {
   validateNetlist(nl)
 
-  const N = nl.nodeCount   // number of non-ground nodes
-  // Voltage sources + inductors each add one extra variable (branch current).
+  const N = nl.nodeCount
   const vsElements = nl.elements.filter(e => e.kind === 'V' || e.kind === 'L')
-  const M = vsElements.length   // number of extra variables
+  const M = vsElements.length
   const size = N + M
 
-  // MNA matrix and RHS, all zeros.
   const A: number[][] = Array.from({ length: size }, () => new Array<number>(size).fill(0))
   const b: number[] = new Array<number>(size).fill(0)
 
-  // Helper: stamp conductance between nodes n1 and n2 (0 = ground).
   const stampG = (n1: number, n2: number, g: number) => {
     if (n1 > 0) A[n1 - 1][n1 - 1] += g
     if (n2 > 0) A[n2 - 1][n2 - 1] += g
@@ -151,16 +169,13 @@ export function solveNodalDc(nl: Netlist): NodalDcResult {
     if (el.kind === 'R') {
       stampG(el.n1, el.n2, 1 / el.value)
     } else if (el.kind === 'I') {
-      // Current source: inject current into n1, extract from n2.
       if (el.n1 > 0) b[el.n1 - 1] -= el.value
       if (el.n2 > 0) b[el.n2 - 1] += el.value
     } else if (el.kind === 'C') {
       // DC open circuit: no stamp.
     } else if (el.kind === 'V' || el.kind === 'L') {
-      // Voltage source (or inductor = 0 V source at DC).
       const vVal = el.kind === 'L' ? 0 : el.value
-      const row = N + vsIdx   // extra row/col for this branch current
-      // B matrix: +1 at n1, -1 at n2 in the extra column.
+      const row = N + vsIdx
       if (el.n1 > 0) { A[el.n1 - 1][row] += 1; A[row][el.n1 - 1] += 1 }
       if (el.n2 > 0) { A[el.n2 - 1][row] -= 1; A[row][el.n2 - 1] -= 1 }
       b[row] = vVal
@@ -170,62 +185,73 @@ export function solveNodalDc(nl: Netlist): NodalDcResult {
 
   const x = gaussianSolve(A, b)
 
-  // Extract node voltages (1-indexed; v[0] = 0 = ground).
   const nodeVoltages = [0, ...x.slice(0, N)]
   const branchCurrents = x.slice(N)
 
-  // Residual ‖Ax − b‖∞ (recompute from original stamps).
-  const Aorig: number[][] = Array.from({ length: size }, () => new Array<number>(size).fill(0))
-  const borig: number[] = new Array<number>(size).fill(0)
-  vsIdx = 0
-  for (const el of nl.elements) {
-    if (el.kind === 'R') {
-      const g = 1 / el.value
-      const r1 = el.n1 - 1, r2 = el.n2 - 1
-      if (el.n1 > 0) Aorig[r1][r1] += g
-      if (el.n2 > 0) Aorig[r2][r2] += g
-      if (el.n1 > 0 && el.n2 > 0) { Aorig[r1][r2] -= g; Aorig[r2][r1] -= g }
-    } else if (el.kind === 'I') {
-      if (el.n1 > 0) borig[el.n1 - 1] -= el.value
-      if (el.n2 > 0) borig[el.n2 - 1] += el.value
-    } else if (el.kind === 'V' || el.kind === 'L') {
-      const vVal = el.kind === 'L' ? 0 : el.value
-      const row = N + vsIdx
-      if (el.n1 > 0) { Aorig[el.n1 - 1][row] += 1; Aorig[row][el.n1 - 1] += 1 }
-      if (el.n2 > 0) { Aorig[el.n2 - 1][row] -= 1; Aorig[row][el.n2 - 1] -= 1 }
-      borig[row] = vVal
-      vsIdx++
-    }
-  }
+  // ── Residual ‖Ax − b‖∞ ──────────────────────────────────────────────────────────────────────
   let residual = 0
   for (let i = 0; i < size; i++) {
     let ax = 0
-    for (let j = 0; j < size; j++) ax += Aorig[i][j] * x[j]
-    residual = Math.max(residual, Math.abs(ax - borig[i]))
+    for (let j = 0; j < size; j++) ax += A[i][j] * x[j]
+    residual = Math.max(residual, Math.abs(ax - b[i]))
   }
 
-  // KCL check: for each non-ground node, sum of currents leaving = 0.
+  // ── KCL check ────────────────────────────────────────────────────────────────────────────────
   const kclResiduals = new Array<number>(N).fill(0)
   for (const el of nl.elements) {
-    let current = 0
-    if (el.kind === 'R') {
-      current = (nodeVoltages[el.n1] - nodeVoltages[el.n2]) / el.value
-    } else if (el.kind === 'I') {
-      // Current source: MNA stamps b[n2-1] += value (inject into n2), b[n1-1] -= value (extract from n1).
+    if (el.kind === 'I') {
       if (el.n2 > 0) kclResiduals[el.n2 - 1] += el.value
       if (el.n1 > 0) kclResiduals[el.n1 - 1] -= el.value
       continue
-    } else if (el.kind === 'C') {
-      continue   // open circuit at DC
+    }
+    if (el.kind === 'C') continue
+    let current: number
+    if (el.kind === 'R') {
+      current = (nodeVoltages[el.n1] - nodeVoltages[el.n2]) / el.value
     } else {
-      // V or L: use the solved branch current (current flows from n1 to n2).
-      const idx = vsElements.indexOf(el)
-      current = branchCurrents[idx]
+      current = branchCurrents[vsElements.indexOf(el)]
     }
     if (el.n1 > 0) kclResiduals[el.n1 - 1] -= current
     if (el.n2 > 0) kclResiduals[el.n2 - 1] += current
   }
   const kclError = kclResiduals.reduce((m, r) => Math.max(m, Math.abs(r)), 0)
+
+  // ── KVL check (D3): for each V/L source, V_source − (V_n1 − V_n2) ≈ 0 ─────────────────────
+  const kvlResiduals: number[] = []
+  for (let i = 0; i < vsElements.length; i++) {
+    const el = vsElements[i]
+    const vVal = el.kind === 'L' ? 0 : el.value
+    const vDrop = nodeVoltages[el.n1] - nodeVoltages[el.n2]
+    kvlResiduals.push(vVal - vDrop)
+  }
+  const kvlError = kvlResiduals.reduce((m, r) => Math.max(m, Math.abs(r)), 0)
+
+  // ── Power balance (D4) ────────────────────────────────────────────────────────────────────────
+  // Power delivered by independent sources (V and I).
+  let powerDelivered = 0
+  for (let i = 0; i < vsElements.length; i++) {
+    const el = vsElements[i]
+    if (el.kind === 'V') {
+      // P = V × I_branch (current flows from n1 to n2 through the source; sign convention).
+      powerDelivered += el.value * (-branchCurrents[i])
+    }
+  }
+  for (const el of nl.elements) {
+    if (el.kind === 'I') {
+      // P = V_node × I (current source delivers power = V_n2 × I, since current enters n2).
+      const vNode = nodeVoltages[el.n2] - nodeVoltages[el.n1]
+      powerDelivered += el.value * vNode
+    }
+  }
+  // Power dissipated by resistors: P = (V_n1 − V_n2)² / R.
+  let powerDissipated = 0
+  for (const el of nl.elements) {
+    if (el.kind === 'R') {
+      const vDrop = nodeVoltages[el.n1] - nodeVoltages[el.n2]
+      powerDissipated += (vDrop * vDrop) / el.value
+    }
+  }
+  const powerError = Math.abs(powerDelivered - powerDissipated)
 
   return {
     nodeVoltages,
@@ -233,7 +259,14 @@ export function solveNodalDc(nl: Netlist): NodalDcResult {
     residual,
     kclResiduals,
     kclError,
-    ok: residual < NODAL_TOLERANCE && kclError < NODAL_TOLERANCE,
+    kvlResiduals,   // D3
+    kvlError,       // D3
+    powerDelivered, // D4
+    powerDissipated,// D4
+    powerError,     // D4
+    // D6: use <= (consistent with SimulationReport.ok which uses error <= tolerance).
+    ok: residual <= NODAL_TOLERANCE && kclError <= NODAL_TOLERANCE &&
+        kvlError <= NODAL_TOLERANCE && powerError <= NODAL_TOLERANCE,
   }
 }
 
@@ -244,13 +277,12 @@ export function analyticalDivider(v1: number, r1: number, r2: number): number {
   return v1 * r2 / (r1 + r2)
 }
 
-/** Analytical: two resistors in parallel driven by a current source I into node 1 → GND.
- *  V = I · (R1‖R2). */
+/** Analytical: current source I into R1‖R2 → GND. Returns node voltage V = I·(R1‖R2). */
 export function analyticalCurrentDivider(i: number, r1: number, r2: number): number {
   return i * (r1 * r2) / (r1 + r2)
 }
 
-/** Analytical: Thevenin equivalent seen from two nodes of a simple resistor ladder. */
+/** Analytical: Thevenin equivalent. */
 export function analyticalThevenin(vth: number, rth: number, rload: number): { vload: number; iload: number } {
   const iload = vth / (rth + rload)
   return { vload: iload * rload, iload }
