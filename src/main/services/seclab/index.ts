@@ -11,12 +11,8 @@ export * from './logAnalysis'
 export * from './codeReview'
 export * from './incidentReport'
 
-import { logAnalysisModule } from './logAnalysis'
-import { codeReviewModule } from './codeReview'
-import { sealLabRegistry, type LabModule } from './lab'
+import { trustedModules, type LabModule } from './lab'
 
-/** The analysis modules available in the lab today. */
-export const LAB_MODULES: LabModule[] = [logAnalysisModule, codeReviewModule]
-
-// CP-025 P4: close the trusted-registration boundary once the built-in modules are registered.
-sealLabRegistry()
+/** The analysis modules available in the lab today — the fixed built-ins from the closed registry
+ *  (CP-027 P5: no open registration, so this is exactly the trusted set). */
+export const LAB_MODULES: LabModule[] = trustedModules()

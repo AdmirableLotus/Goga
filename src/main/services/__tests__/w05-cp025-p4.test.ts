@@ -14,22 +14,20 @@ import { codeReviewModule } from '../seclab/codeReview'
  * load time), so it is already sealed when this test runs. The test is updated to verify the
  * sealed state rather than the open-then-seal sequence.
  */
-describe('W-05 CP-025 P4 — sealed trusted-module boundary', () => {
-  it('the registry is sealed at module load time (auto-sealed when all built-ins register)', () => {
-    // CP-026 P5: the registry seals itself once all built-in kinds are present.
+describe('W-05 CP-025 P4 — closed trusted-module boundary', () => {
+  it('the registry is closed by construction; no new module can be registered', () => {
+    // CP-027 P5: the registry is built from fixed built-ins at load — always closed, no open window.
     expect(isLabRegistrySealed()).toBe(true)
-    expect(() => registerLabModule({ kind: 'cp025-after-seal', title: 'x', analyzer: () => [] })).toThrow(/sealed/)
-
-    // Re-registering an already-registered module stays a harmless no-op, even when sealed.
+    expect(() => registerLabModule({ kind: 'cp025-after-seal', title: 'x', analyzer: () => [] })).toThrow(/closed/)
+    // Re-registering the exact built-in is a harmless no-op.
     expect(registerLabModule(logAnalysisModule)).toBe(logAnalysisModule)
     expect(registerLabModule(codeReviewModule)).toBe(codeReviewModule)
-    // The built-in trusted modules keep working.
     expect(isTrusted(logAnalysisModule)).toBe(true)
     expect(isTrusted(codeReviewModule)).toBe(true)
   })
 
-  it('the public barrel also calls sealLabRegistry() explicitly', () => {
+  it('the barrel exposes exactly the fixed built-in trusted set', () => {
     const src = fs.readFileSync(path.join(__dirname, '../seclab/index.ts'), 'utf8')
-    expect(src).toMatch(/sealLabRegistry\(\)/)   // belt-and-suspenders: index.ts still seals explicitly
+    expect(src).toMatch(/trustedModules\(\)/)   // LAB_MODULES comes straight from the closed registry
   })
 })

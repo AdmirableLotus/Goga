@@ -1,5 +1,5 @@
 import { makeFinding, type Finding, type LabInput, type Severity, type Confidence } from './evidence'
-import { registerLabModule, type LabModule } from './lab'
+import type { LabModule } from './lab'
 
 /**
  * W-05: secure-code review and vulnerability classification over SYNTHETIC code fixtures.
@@ -93,8 +93,8 @@ export function reviewCode(files: LabInput[]): Finding[] {
   return findings
 }
 
-/** The secure-code-review lab module (registered as trusted). */
-export const codeReviewModule: LabModule = registerLabModule({
+/** The secure-code-review lab module — a FIXED, FROZEN built-in definition (CP-027 P5). */
+export const codeReviewModule: LabModule = Object.freeze({
   kind: 'code-review',
   title: 'Secure-code review & vulnerability classification',
   analyzer: (inputs: LabInput[]) => reviewCode(inputs),

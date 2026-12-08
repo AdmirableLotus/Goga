@@ -1,5 +1,5 @@
 import { makeFinding, type Finding, type LabInput } from './evidence'
-import { registerLabModule, type LabModule } from './lab'
+import type { LabModule } from './lab'
 
 /**
  * W-05: log analysis and incident detection over SYNTHETIC logs.
@@ -173,8 +173,9 @@ export function detectIncidents(entries: LogEntry[], options: IncidentOptions = 
   return findings
 }
 
-/** The log-analysis lab module: parses each input fixture SEPARATELY (preserving filename + line). */
-export const logAnalysisModule: LabModule = registerLabModule({
+/** The log-analysis lab module — a FIXED, FROZEN built-in definition (CP-027 P5): the trusted
+ *  registry in lab.ts is built from this exact object; there is no self-registration. */
+export const logAnalysisModule: LabModule = Object.freeze({
   kind: 'log-analysis',
   title: 'Log analysis & incident detection',
   analyzer: (inputs: LabInput[]) => detectIncidents(inputs.flatMap(i => parseSyntheticLog(i.content, i.name))),

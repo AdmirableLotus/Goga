@@ -2,6 +2,8 @@ import {
   buildEvidenceReport, computeReportFingerprint, fingerprintInputs, findingIdIntact, validateLabInputs,
   type EvidenceReport, type Finding, type LabInput,
 } from './evidence'
+import { logAnalysisModule } from './logAnalysis'
+import { codeReviewModule } from './codeReview'
 
 /**
  * W-05: the SAFE ENGINEERING LABORATORY.
@@ -32,7 +34,7 @@ import {
 export const LAB_CONSTRAINTS = [
   'synthetic inputs only — a pure function of the fixtures handed in',
   'offline by construction — pure modules, no network/filesystem/shell IO (NOT OS-enforced containment)',
-  'trusted registry — only modules registered with registerLabModule may be executed',
+  'trusted registry — fixed at load from private built-ins; no open registration (CP-027 P5)',
   'no external targets — analyses given text, never scans or acts on a real system',
   'reproducible — every report is fingerprinted and independently re-runnable',
 ] as const
@@ -48,51 +50,36 @@ export interface LabModule {
   analyzer: Analyzer
 }
 
-/** The registry of trusted modules. A module must register itself before `runInLab` will run it. */
-const REGISTRY = new Map<string, LabModule>()
-let _sealed = false
-
 /**
- * The fixed set of built-in module kinds (CP-026 P5 D1/D2). The registry auto-seals once all
- * built-in kinds are present, so no import-order window exists: the moment the last built-in
- * registers, the registry is closed against any further additions.
+ * The trusted registry (CP-027 P5). It is constructed ONCE, at module load, EXCLUSIVELY from the
+ * fixed, private, frozen built-in definitions — there is NO public, initially-open registration
+ * boundary and no import-order window: a direct import of this module always yields a fully
+ * populated, closed registry. The Map is module-private, so external code cannot mutate it, replace a
+ * built-in, or add a module.
  */
-const BUILT_IN_KINDS: ReadonlySet<string> = new Set(['log-analysis', 'code-review'])
+const BUILT_INS: ReadonlyArray<LabModule> = [logAnalysisModule, codeReviewModule]
+const REGISTRY: ReadonlyMap<string, LabModule> = new Map(BUILT_INS.map(m => [m.kind, m] as const))
+
+/** The registry is inherently closed — it is built only from fixed built-ins (CP-027 P5). */
+export function isLabRegistrySealed(): boolean { return true }
+/** Back-compat no-op: the registry is already closed by construction; nothing to seal. */
+export function sealLabRegistry(): void { /* registry is fixed at load — no-op */ }
 
 /**
- * Seal the registration boundary. Once sealed, NO new module may be registered — the set
- * of trusted analyzers is closed. Re-registering an already-registered module stays a harmless no-op.
- * Called automatically when all built-in kinds are registered; may also be called explicitly.
- */
-export function sealLabRegistry(): void { _sealed = true }
-export function isLabRegistrySealed(): boolean { return _sealed }
-
-/**
- * Register a trusted lab module (by kind) and return the FROZEN definition. The module is frozen so
- * its kind and analyzer cannot be swapped after registration; a kind already registered cannot be
- * re-registered to a different module; and after `sealLabRegistry()` no NEW kind may be added.
- * Together these close the trusted-registration boundary against unauthorized substitution.
- * Auto-seals the registry once all built-in kinds are registered (CP-026 P5 D2).
+ * There is no open registration path. The only "registration" accepted is the IDENTITY of an
+ * existing built-in (an idempotent no-op); anything else — a new kind, or a different object for an
+ * existing kind (a substitution attempt) — is refused. Unauthorized registration and built-in
+ * substitution are therefore impossible.
  */
 export function registerLabModule(module: LabModule): LabModule {
-  if (!module || typeof module.analyzer !== 'function' || !module.kind) throw new Error('a lab module needs a kind and an analyzer function')
-  const existing = REGISTRY.get(module.kind)
-  if (existing) {
-    if (existing !== module) throw new Error(`a different module is already registered for kind "${module.kind}"`)
-    return existing
-  }
-  if (_sealed) throw new Error(`the lab registry is sealed — cannot register a new module "${module.kind}"`)
-  const frozen = Object.freeze({ ...module })
-  REGISTRY.set(module.kind, frozen)
-  // Auto-seal once all built-in kinds are present — eliminates the pre-seal registration window.
-  if ([...BUILT_IN_KINDS].every(k => REGISTRY.has(k))) _sealed = true
-  return frozen
+  if (module && REGISTRY.get(module.kind) === module) return module
+  throw new Error(`the lab registry is closed — it is built only from fixed built-in modules; cannot register "${module?.kind ?? '?'}"`)
 }
 
-/** The trusted modules currently registered (a snapshot — mutating it cannot change the registry). */
+/** The trusted modules (a snapshot — mutating it cannot change the registry). */
 export function trustedModules(): LabModule[] { return [...REGISTRY.values()] }
 
-/** True when this exact module object is the one registered for its kind. */
+/** True when this exact module object is the one in the fixed registry for its kind. */
 export function isTrusted(module: LabModule): boolean { return !!module && REGISTRY.get(module.kind) === module }
 
 /**

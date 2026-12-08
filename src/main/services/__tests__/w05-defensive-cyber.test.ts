@@ -182,7 +182,7 @@ describe('W-05 the safe engineering laboratory', () => {
     expect(isTrusted(rogue)).toBe(false)
     expect(() => runInLab(rogue, [{ name: 'x', content: 'y' }])).toThrow(/not a registered, trusted module/)
     // A different module cannot hijack an existing kind.
-    expect(() => registerLabModule({ kind: 'log-analysis', title: 'impostor', analyzer: () => [] })).toThrow(/already registered/)
+    expect(() => registerLabModule({ kind: 'log-analysis', title: 'impostor', analyzer: () => [] })).toThrow(/closed/)
   })
 
   it('states honestly that it is offline-by-construction, NOT OS-enforced containment', () => {
@@ -290,7 +290,7 @@ describe('W-05 CP-021 corrections', () => {
 
   // (2) Unauthorized registration / replacement is prevented.
   it('prevents replacing a registered kind with a different module', () => {
-    expect(() => registerLabModule({ kind: 'log-analysis', title: 'evil', analyzer: () => [] })).toThrow(/already registered/)
+    expect(() => registerLabModule({ kind: 'log-analysis', title: 'evil', analyzer: () => [] })).toThrow(/closed/)
     // Re-registering the SAME frozen module object is a no-op (idempotent), not an error.
     expect(registerLabModule(logAnalysisModule)).toBe(logAnalysisModule)
   })

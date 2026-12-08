@@ -51,7 +51,7 @@ describe('W-05 CP-026 P5 — D2: registry is sealed at module load (not deferred
 
   it('no new module can be registered after the registry is sealed at load time', () => {
     expect(() => registerLabModule({ kind: 'cp026-unauthorized', title: 'x', analyzer: () => [] }))
-      .toThrow(/sealed/)
+      .toThrow(/closed/)
   })
 })
 
@@ -60,7 +60,7 @@ describe('W-05 CP-026 P5 — D3: unauthorized registration after seal throws cle
     let msg = ''
     try { registerLabModule({ kind: 'cp026-after-seal', title: 'x', analyzer: () => [] }) }
     catch (e) { msg = e instanceof Error ? e.message : String(e) }
-    expect(msg).toMatch(/sealed/)
+    expect(msg).toMatch(/closed/)
     expect(msg).toMatch(/cp026-after-seal/)
   })
 })
@@ -72,7 +72,7 @@ describe('W-05 CP-026 P5 — D4: substituting a different module for a registere
 
   it('registering a different object for an already-registered kind throws', () => {
     const imposter: LabModule = { kind: 'log-analysis', title: 'imposter', analyzer: () => [] }
-    expect(() => registerLabModule(imposter)).toThrow(/already registered/)
+    expect(() => registerLabModule(imposter)).toThrow(/closed/)
   })
 })
 
