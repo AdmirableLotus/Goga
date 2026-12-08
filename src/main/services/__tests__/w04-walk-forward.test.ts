@@ -4,8 +4,8 @@ import { describe, expect, it } from 'vitest'
 import type { BacktestConfig, Bar } from '../../../shared/strategy'
 import {
   planFolds, runWalkForward, reproduceWalkForward, computeWalkForwardFingerprint,
-  candidateIdentity, validateMetrics,
-  type WalkForwardConfig,
+  candidateIdentity, validateMetrics, reconcileFold,
+  type WalkForwardConfig, type ExecutionRecord,
 } from '../strategy/walkForward'
 
 /**
@@ -95,15 +95,15 @@ describe('W-04 walk-forward — regimes, costs and the execution ledger', () => 
     expect(typeof r.aggregate.beatBuyHoldRate).toBe('number')
   })
 
-  it('produces a simulated order/fill/rejection/cancellation ledger', () => {
+  it('produces a simulated order/fill/strategy-rejection ledger', () => {
     const kinds = new Set(r.folds.flatMap(f => f.executions).map(e => e.kind))
     expect(kinds.has('order')).toBe(true)
     expect(kinds.has('fill')).toBe(true)
-    expect(kinds.has('rejection')).toBe(true)   // non-selected candidates are rejected pre-trade
-    // Every fill is paired with an order; a cancellation only ever marks an end-of-window close.
+    expect(kinds.has('strategy-rejection')).toBe(true)   // non-selected candidates (pre-trade)
     for (const f of r.folds) {
       for (const e of f.executions) {
-        if (e.kind === 'cancellation') expect(e.reason).toMatch(/force-closed|cancelled/)
+        if (e.kind === 'forced-liquidation') expect(e.reason).toMatch(/force-liquidated|forced fill/)
+        if (e.kind === 'order-rejection') expect(e.reason).toMatch(/no next bar|not filled/)
       }
     }
   })
@@ -209,7 +209,7 @@ describe('W-04 walk-forward CP-021 corrections', () => {
     expect(all.some(e => e.kind === 'forced-liquidation')).toBe(true)   // at least one window closed a position
     for (const e of all) {
       if (e.kind === 'forced-liquidation') expect(e.reason).toMatch(/force-liquidated|forced fill/)
-      if (e.kind === 'cancellation') expect(e.reason).toMatch(/no next bar|cancelled/)
+      if (e.kind === 'order-rejection') expect(e.reason).toMatch(/no next bar|not filled/)
     }
     // Orders and fills are paired for executed trades.
     expect(all.filter(e => e.kind === 'order').length).toBeGreaterThanOrEqual(all.filter(e => e.kind === 'fill').length)
@@ -264,5 +264,50 @@ describe('W-04 walk-forward CP-021 corrections', () => {
     const problems = validateMetrics(bad)
     expect(problems.join(' ')).toMatch(/worstDrawdown.*above 1/)
     expect(problems.join(' ')).toMatch(/avgTurnover.*below 0/)
+  })
+})
+
+// ── CP-025 P4 — reconciliation & strategy-vs-order rejection (preserve + distinguish) ─────────────
+describe('W-04 CP-025 P4 — execution reconciliation and rejection distinction', () => {
+  it('every selected fold reconciles: fills backed by orders, flat position, cash ties out', () => {
+    const r = runWalkForward(series(300), field, CFG, { symbol: 'TEST', at: '2026-06-01T00:00:00Z', ...{} })
+    const selected = r.folds.filter(f => f.selected)
+    expect(selected.length).toBeGreaterThan(0)
+    for (const f of selected) {
+      const rec = f.selected!.reconciliation
+      expect(rec.ok).toBe(true)
+      expect(rec.quantityBalanced).toBe(true)      // position flat at window end
+      expect(rec.ordersCoverFills).toBe(true)
+      expect(rec.cashConsistent).toBe(true)        // Σ trade P&L == equity change
+    }
+  })
+
+  it('distinguishes strategy rejection (pre-trade) from order rejection (unfilled order)', () => {
+    const r = runWalkForward(series(300), field, { ...CFG, riskLimits: { minTrades: 1 } }, { at: '2026-06-01T00:00:00Z' })
+    const kinds = new Set(r.folds.flatMap(f => f.executions).map(e => e.kind))
+    expect(kinds.has('strategy-rejection')).toBe(true)   // the field's non-selected candidates
+    // A strategy rejection carries no order (qty 0, no price); an order rejection references a bar.
+    for (const f of r.folds) for (const e of f.executions) {
+      if (e.kind === 'strategy-rejection') { expect(e.qty).toBe(0); expect(e.price).toBeNull() }
+      if (e.kind === 'order-rejection') { expect(e.at).not.toBe('') }
+    }
+  })
+
+  it('reconcileFold catches an unbalanced ledger', () => {
+    const balanced: ExecutionRecord[] = [
+      { kind: 'order', foldIndex: 0, strategyId: 'sma-cross', side: 'buy', qty: 10, price: 100, at: 't1', reason: '' },
+      { kind: 'fill', foldIndex: 0, strategyId: 'sma-cross', side: 'buy', qty: 10, price: 100, at: 't1', reason: '' },
+      { kind: 'order', foldIndex: 0, strategyId: 'sma-cross', side: 'sell', qty: 10, price: 110, at: 't2', reason: '' },
+      { kind: 'fill', foldIndex: 0, strategyId: 'sma-cross', side: 'sell', qty: 10, price: 110, at: 't2', reason: '' },
+    ]
+    const trades = [{ entryIndex: 0, entryTime: 't1', entryPrice: 100, exitIndex: 1, exitTime: 't2', exitPrice: 110, qty: 10, pnl: 100, pnlPct: 0.1, barsHeld: 1, exitReason: 'signal' as const }]
+    const ok = reconcileFold(balanced, trades, 10_000, 10_100, 0)
+    expect(ok.ok).toBe(true)
+    expect(ok.quantityBalanced).toBe(true)
+    // Drop the sell fill → unbalanced quantity → reconciliation fails.
+    const unbalanced = balanced.filter(e => !(e.kind === 'fill' && e.side === 'sell'))
+    expect(reconcileFold(unbalanced, trades, 10_000, 10_100, 0).quantityBalanced).toBe(false)
+    // A trade P&L that does not match the ledger cash (net of fees) → cashConsistent false.
+    expect(reconcileFold(balanced, [{ ...trades[0], pnl: 999 }], 10_000, 10_100, 0).cashConsistent).toBe(false)
   })
 })

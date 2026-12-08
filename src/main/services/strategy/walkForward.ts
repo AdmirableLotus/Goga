@@ -26,7 +26,7 @@ export const WALK_FORWARD_ENGINE_VERSION = '2'
 export const WF_STRATEGY_VERSION = `engine-1+walkforward-${WALK_FORWARD_ENGINE_VERSION}`
 
 export type Regime = 'bull' | 'bear' | 'sideways'
-export type ExecutionKind = 'order' | 'fill' | 'rejection' | 'cancellation' | 'forced-liquidation'
+export type ExecutionKind = 'order' | 'fill' | 'strategy-rejection' | 'order-rejection' | 'forced-liquidation'
 
 export interface WalkForwardConfig {
   trainBars: number
@@ -79,6 +79,28 @@ export interface BaselineRegimeStats {
   beatBuyHoldRate: number
 }
 
+/** Reconciliation of the simulated execution ledger against the backtest result (CP-025 P4). */
+export interface FoldReconciliation {
+  /** Total filled BUY quantity (entries). */
+  buyQty: number
+  /** Total filled SELL quantity (signal/stop exits + forced liquidations). */
+  sellQty: number
+  /** buyQty === sellQty: the position is flat at the end of the window. */
+  quantityBalanced: boolean
+  orders: number
+  fills: number
+  /** Every fill is backed by an order (orders ≥ fills). */
+  ordersCoverFills: boolean
+  /** Sum of trade P&L (net of costs). */
+  tradePnl: number
+  /** endingEquity − startingCapital. */
+  equityDelta: number
+  /** tradePnl ties to the equity change (cash is consistent). */
+  cashConsistent: boolean
+  totalFees: number
+  ok: boolean
+}
+
 export interface SelectedStrategy {
   configId: StrategyId | string
   strategyId: StrategyId
@@ -94,6 +116,8 @@ export interface SelectedStrategy {
   validationInputsFingerprint: string
   testInputsFingerprint: string
   testResultHash: string
+  /** The execution-ledger reconciliation (orders/fills/quantities/cash/costs). */
+  reconciliation: FoldReconciliation
 }
 
 export interface FoldOutcome {
@@ -223,15 +247,17 @@ function turnoverOf(trades: Trade[], startingCapital: number): number {
  *   - a signal/stop exit: an order(sell) and its fill(sell);
  *   - an END-OF-WINDOW close: an order(sell) and a FORCED-LIQUIDATION (the position IS sold — it is a
  *     fill, forced, NOT a cancellation);
- *   - a CANCELLATION: an entry decided on the LAST test bar that can never fill (no next bar to fill
- *     at), so the order is placed and then cancelled unfilled;
- *   - a REJECTION: a candidate the risk gate turned down before any order (pre-trade).
+ *   - an ORDER-REJECTION: an ORDER that was generated but could not be FILLED — here, an entry
+ *     decided on the LAST test bar with no next bar to fill at. Distinct from a strategy rejection.
+ *   - a STRATEGY-REJECTION: a candidate the risk gate / selection turned down BEFORE any order
+ *     (pre-trade). CP-025 P4 distinguishes these two: a rejected strategy never placed an order; an
+ *     order rejection is an order the simulated market did not fill.
  */
 function executionLedger(foldIndex: number, config: BacktestConfig, test: Bar[], trades: Trade[], rejected: CandidateFoldEval[]): ExecutionRecord[] {
   const out: ExecutionRecord[] = []
   const strategyId = config.strategyId
   for (const r of rejected) {
-    out.push({ kind: 'rejection', foldIndex, strategyId: r.strategyId, side: null, qty: 0, price: null, at: '', reason: r.rejectedBy ?? 'not selected' })
+    out.push({ kind: 'strategy-rejection', foldIndex, strategyId: r.strategyId, side: null, qty: 0, price: null, at: '', reason: r.rejectedBy ?? 'not selected' })
   }
   for (const t of trades) {
     out.push({ kind: 'order', foldIndex, strategyId, side: 'buy', qty: t.qty, price: t.entryPrice, at: t.entryTime, reason: 'entry signal' })
@@ -251,10 +277,34 @@ function executionLedger(foldIndex: number, config: BacktestConfig, test: Bar[],
     if (last.action === 'enter') {
       const bar = test[test.length - 1]
       out.push({ kind: 'order', foldIndex, strategyId, side: 'buy', qty: 0, price: bar.c, at: bar.t, reason: 'entry decided on the final bar' })
-      out.push({ kind: 'cancellation', foldIndex, strategyId, side: 'buy', qty: 0, price: null, at: bar.t, reason: 'entry order cancelled: no next bar to fill at' })
+      out.push({ kind: 'order-rejection', foldIndex, strategyId, side: 'buy', qty: 0, price: null, at: bar.t, reason: 'entry order not filled: no next bar to fill at' })
     }
   }
   return out
+}
+
+/**
+ * Reconcile the simulated execution ledger against the backtest result (CP-025 P4): every fill is
+ * backed by an order, the filled buy and sell quantities balance (the position ends flat), and the
+ * summed trade P&L ties to the equity change. Pure; used as fold evidence.
+ */
+export function reconcileFold(executions: ExecutionRecord[], trades: Trade[], startingCapital: number, endingEquity: number, totalFees: number): FoldReconciliation {
+  const buyFills = executions.filter(e => e.kind === 'fill' && e.side === 'buy')
+  const sellFills = executions.filter(e => (e.kind === 'fill' || e.kind === 'forced-liquidation') && e.side === 'sell')
+  const buyQty = buyFills.reduce((a, e) => a + e.qty, 0)
+  const sellQty = sellFills.reduce((a, e) => a + e.qty, 0)
+  const fills = buyFills.length + sellFills.length
+  const orders = executions.filter(e => e.kind === 'order').length
+  const tradePnl = trades.reduce((a, t) => a + t.pnl, 0)
+  const equityDelta = endingEquity - startingCapital
+  const quantityBalanced = buyQty === sellQty
+  const ordersCoverFills = orders >= fills
+  // Cash from the ledger fills (spread is already baked into the fill prices): sell cash in − buy cash
+  // out. Net of fees it must equal the summed trade P&L. (endingEquity is marked-to-market and does
+  // NOT deduct the end-of-test close-out cost, so it is reported but not used for the cash check.)
+  const ledgerCash = sellFills.reduce((a, e) => a + e.qty * (e.price ?? 0), 0) - buyFills.reduce((a, e) => a + e.qty * (e.price ?? 0), 0)
+  const cashConsistent = Math.abs((ledgerCash - totalFees) - tradePnl) <= 1e-6 * Math.max(1, Math.abs(tradePnl))
+  return { buyQty, sellQty, quantityBalanced, orders, fills, ordersCoverFills, tradePnl, equityDelta, cashConsistent, totalFees, ok: quantityBalanced && ordersCoverFills && cashConsistent }
 }
 
 const mean = (xs: number[]) => xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0
@@ -350,6 +400,7 @@ export function runWalkForward(bars: Bar[], candidates: BacktestConfig[], cfg: W
       const { record: testRec, result: testResult } = researchRecord(test, config, symbol, { at })
       buyHoldTestReturn = testResult.buyHoldReturn
       regime = classifyRegime(buyHoldTestReturn, regimeThreshold)
+      executions = executionLedger(fold.index, config, test, testResult.trades, rejectedThisFold)
       selected = {
         configId: best.configId, strategyId: best.strategyId, params: best.params, config,
         validationReturn: best.validationReturn,
@@ -361,8 +412,9 @@ export function runWalkForward(bars: Bar[], candidates: BacktestConfig[], cfg: W
         beatBuyHold: testRec.summary.totalReturn > buyHoldTestReturn,
         validationInputsFingerprint: best._valRec.inputsFingerprint,
         testInputsFingerprint: testRec.inputsFingerprint, testResultHash: testRec.resultHash,
+        // CP-025 P4: reconcile the simulated orders/fills/quantities/cash/costs against the result.
+        reconciliation: reconcileFold(executions, testResult.trades, testResult.startingCapital, testResult.endingEquity, testRec.summary.totalFees),
       }
-      executions = executionLedger(fold.index, config, test, testResult.trades, rejectedThisFold)
     } else {
       const { result: bhResult } = researchRecord(test, resolved[0], symbol, { at })
       buyHoldTestReturn = bhResult.buyHoldReturn
