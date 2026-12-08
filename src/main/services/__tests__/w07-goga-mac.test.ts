@@ -187,7 +187,7 @@ describe('W-07 reproducible verification reports with full fingerprinting (CP-02
     const cases = standardMacCases({ randomCount: 8, seed: 1 })
     const report = verifyMac(cases, 'wrap', { at: '2026-12-07T00:00:00Z' })
     expect(report.allMatch).toBe(true)
-    expect(report.modelVersion).toBe(MODEL_VERSION)
+    expect(report.modelVersion).toBe(MODEL_VERSION)   // '0.3.0' after CP-024 P3
     expect(report.rtlSupported).toBe(true)   // wrap is RTL-supported
     for (const c of report.cases) {
       expect(c.valueMatch).toBe(true)
@@ -285,7 +285,7 @@ describe('W-07 RTL design artifacts (CP-023 corrected testbench)', () => {
     expect(design).toMatch(/\ben\b/)
     // Testbench: clock-race fix (negedge drive), nonzero exit, explicit tests.
     expect(tb).toMatch(/negedge clk/)           // inputs driven at negedge (race fix)
-    expect(tb).toMatch(/\$finish\(.*errors/)    // nonzero exit on mismatch
+    expect(tb).toMatch(/\$fatal/)               // $fatal on mismatch (CP-024 D3)
     expect(tb).toMatch(/test_reset/)
     expect(tb).toMatch(/test_clear/)
     expect(tb).toMatch(/test_enable_gate/)

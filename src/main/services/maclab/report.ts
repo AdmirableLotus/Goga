@@ -22,7 +22,7 @@ import {
  */
 
 /** Semantic version of the reference model being verified. Bump when mac.ts changes. */
-export const MODEL_VERSION = '0.2.0'
+export const MODEL_VERSION = '0.3.0'
 
 export interface MacCase { name: string; a: number[]; b: number[] }
 
@@ -189,8 +189,8 @@ export function computeMacFingerprint(report: MacVerificationReport, cases: MacC
     mode: report.mode,
     modelVersion: report.modelVersion,
     rtlSupported: report.rtlSupported,
-    // Bind the actual input vectors so a different set of cases produces a different fingerprint.
-    inputs: cases.map(c => ({ name: c.name, length: c.a.length, aHead: c.a.slice(0, 4), bHead: c.b.slice(0, 4) })),
+    // Bind the FULL input vectors so any difference anywhere produces a different fingerprint (D1).
+    inputs: cases.map(c => ({ name: c.name, length: c.a.length, a: c.a, b: c.b })),
     cases: report.cases.map(c => ({
       name: c.name, length: c.length,
       modelValue: c.modelValue, modelOverflow: c.modelOverflow, modelSaturated: c.modelSaturated,

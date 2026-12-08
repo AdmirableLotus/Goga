@@ -69,8 +69,9 @@ export interface AccumResult { value: number; overflow: boolean; saturated: bool
 /** INT32 accumulate with explicit overflow behaviour: WRAP (two's complement, flags overflow) or
  *  SATURATE (clamp to the INT32 range, flags saturation). */
 export function accumulateInt32(acc: number, addend: number, mode: OverflowMode = 'wrap'): AccumResult {
-  // assertMode called with the raw argument so undefined/null/invalid strings are caught.
   if (arguments.length >= 3) assertMode(arguments[2])
+  // D4: validate acc is an integer in INT32 range (not just a/b in macStep).
+  assertInt('acc', acc, INT32_MIN, INT32_MAX)
   const exact = acc + addend
   if (exact >= INT32_MIN && exact <= INT32_MAX) return { value: exact, overflow: false, saturated: false }
   if (mode === 'saturate') return { value: exact > INT32_MAX ? INT32_MAX : INT32_MIN, overflow: true, saturated: true }

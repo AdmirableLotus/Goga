@@ -1,13 +1,13 @@
-// Testbench for goga_mac — CP-023 corrected version.
+// Testbench for goga_mac — CP-024 P3 corrected version.
 //
-// Clock-race fix: inputs are driven BEFORE the rising edge (at negedge or after a small delay),
-// and outputs are sampled AFTER the rising edge (after #1), so there is no setup/hold ambiguity.
+// CP-024 corrections:
+//   D2 — Overflow stimulus uses 133,145 steps of 127×127=16,129.
+//        ceil(INT32_MAX / 16129) = 133,145; 133,145 × 16,129 = 2,147,495,705 > INT32_MAX.
+//        Old count (130k) never triggered overflow: 130k × 16,129 = 2,096,770,000 < INT32_MAX.
+//   D3 — $fatal used on every mismatch so the simulator exits immediately on the first failure.
 //
-// Explicit tests: reset, clear, enable gating, signed overflow, sticky overflow flag.
-// Exit status: $finish(1) on any mismatch so the caller sees a nonzero exit code.
-//
-// RTL-supported behaviour: two's-complement WRAP + sticky signed-overflow flag.
-// Saturation is software-only (not in this RTL); the TypeScript reference model covers both.
+// Clock-race fix (CP-023): inputs driven at negedge, outputs sampled at posedge+#1.
+// Exit status: $finish(0) on success; $fatal exits with nonzero on any mismatch.
 //
 // Run on a toolchain-capable host:
 //   iverilog -g2012 -o goga_mac_tb goga_mac.sv goga_mac_tb.sv && vvp goga_mac_tb
@@ -26,10 +26,8 @@ module goga_mac_tb;
 
   goga_mac #(.ACC_W(ACC_W)) dut (.clk, .rst_n, .en, .clr, .a, .b, .acc, .ovf);
 
-  // Clock: period = 10 ns.
   always #5 clk = ~clk;
 
-  // 64-bit exact reference accumulator (no overflow), folded to INT32 wrap for comparison.
   longint exact_acc = 0;
   function automatic logic signed [ACC_W-1:0] wrap32(input longint x);
     return x[ACC_W-1:0];
@@ -37,8 +35,6 @@ module goga_mac_tb;
 
   int errors = 0;
 
-  // Drive inputs at negedge (half-cycle before the next posedge) to avoid setup races.
-  // Sample outputs 1 ns after posedge to avoid hold races.
   task automatic mac_step(input logic signed [7:0] av, input logic signed [7:0] bv);
     @(negedge clk);
     a = av; b = bv; en = 1;
@@ -46,118 +42,101 @@ module goga_mac_tb;
     exact_acc = exact_acc + longint'(av) * longint'(bv);
     en = 0;
     if (acc !== wrap32(exact_acc)) begin
-      $display("MISMATCH step a=%0d b=%0d acc=%0d expected=%0d", av, bv, acc, wrap32(exact_acc));
-      errors++;
+      $fatal(1, "MISMATCH step a=%0d b=%0d acc=%0d expected=%0d", av, bv, acc, wrap32(exact_acc));
     end
   endtask
 
-  // ── Test 1: async reset clears acc and ovf ──────────────────────────────────────────────────
+  // ── T1: async reset ──────────────────────────────────────────────────────────────────────────
   task test_reset;
     @(negedge clk); a = 8'sd10; b = 8'sd10; en = 1;
     @(posedge clk); #1;
     @(negedge clk); rst_n = 0; en = 0;
     @(posedge clk); #1;
     if (acc !== 0 || ovf !== 0) begin
-      $display("FAIL reset: acc=%0d ovf=%0b (expected 0/0)", acc, ovf);
-      errors++;
+      $fatal(1, "FAIL reset: acc=%0d ovf=%0b (expected 0/0)", acc, ovf);
     end
     @(negedge clk); rst_n = 1;
     @(posedge clk); #1;
     exact_acc = 0;
   endtask
 
-  // ── Test 2: sync clear clears acc and ovf ──────────────────────────────────────────────────
+  // ── T2: sync clear ───────────────────────────────────────────────────────────────────────────
   task test_clear;
     @(negedge clk); a = 8'sd5; b = 8'sd5; en = 1;
     @(posedge clk); #1;
     @(negedge clk); clr = 1; en = 0;
     @(posedge clk); #1;
     if (acc !== 0 || ovf !== 0) begin
-      $display("FAIL clear: acc=%0d ovf=%0b (expected 0/0)", acc, ovf);
-      errors++;
+      $fatal(1, "FAIL clear: acc=%0d ovf=%0b (expected 0/0)", acc, ovf);
     end
     @(negedge clk); clr = 0;
     @(posedge clk); #1;
     exact_acc = 0;
   endtask
 
-  // ── Test 3: en=0 does not accumulate ───────────────────────────────────────────────────────
+  // ── T3: enable gate ──────────────────────────────────────────────────────────────────────────
   task test_enable_gate;
     longint acc_before;
     @(negedge clk); a = 8'sd3; b = 8'sd3; en = 1;
     @(posedge clk); #1;
     exact_acc = exact_acc + 9;
     acc_before = acc;
-    @(negedge clk); a = 8'sd99; b = 8'sd99; en = 0;   // en=0: should NOT accumulate
+    @(negedge clk); a = 8'sd99; b = 8'sd99; en = 0;
     @(posedge clk); #1;
     if (acc !== acc_before) begin
-      $display("FAIL enable gate: acc changed from %0d to %0d with en=0", acc_before, acc);
-      errors++;
+      $fatal(1, "FAIL enable gate: acc changed from %0d to %0d with en=0", acc_before, acc);
     end
     en = 0;
   endtask
 
-  // ── Test 4: signed overflow sets ovf, wraps acc ────────────────────────────────────────────
+  // ── T6: signed overflow — D2 corrected step count ────────────────────────────────────────────
+  // ceil(INT32_MAX / 16129) = 133,145 steps guarantees overflow.
+  // 133,145 × 16,129 = 2,147,495,705 > INT32_MAX (2,147,483,647).
+  // Old count (130k): 130k × 16,129 = 2,096,770,000 < INT32_MAX — overflow never triggered.
   task test_signed_overflow;
-    // Load acc close to INT32_MAX: 127*127 = 16129 per step.
-    // After reset, accumulate until we are just below INT32_MAX, then push over.
     @(negedge clk); clr = 1;
     @(posedge clk); #1;
     @(negedge clk); clr = 0;
     @(posedge clk); #1;
     exact_acc = 0;
-    // Accumulate 130,000 steps of 127*127 = 16129 → 2,096,770,000 < INT32_MAX.
-    for (int i = 0; i < 130000; i++) begin
+    // 133,145 steps of 127×127=16,129 → total = 2,147,495,705 > INT32_MAX → overflow guaranteed.
+    for (int i = 0; i < 133145; i++) begin
       @(negedge clk); a = 8'sd127; b = 8'sd127; en = 1;
       @(posedge clk); #1;
       exact_acc = exact_acc + 16129;
       en = 0;
     end
-    // One more step pushes past INT32_MAX → overflow.
-    @(negedge clk); a = 8'sd127; b = 8'sd127; en = 1;
-    @(posedge clk); #1;
-    exact_acc = exact_acc + 16129;
-    en = 0;
     if (ovf !== 1) begin
-      $display("FAIL signed overflow: ovf=%0b (expected 1) acc=%0d", ovf, acc);
-      errors++;
+      $fatal(1, "FAIL signed overflow: ovf=%0b (expected 1) acc=%0d", ovf, acc);
     end
     if (acc !== wrap32(exact_acc)) begin
-      $display("FAIL signed overflow wrap: acc=%0d expected=%0d", acc, wrap32(exact_acc));
-      errors++;
+      $fatal(1, "FAIL signed overflow wrap: acc=%0d expected=%0d", acc, wrap32(exact_acc));
     end
   endtask
 
-  // ── Test 5: sticky overflow — ovf stays set after clr is not asserted ──────────────────────
+  // ── T7: sticky overflow ──────────────────────────────────────────────────────────────────────
   task test_sticky_overflow;
-    // ovf should remain set from test 4 until a reset or clear.
     if (ovf !== 1) begin
-      $display("FAIL sticky: ovf cleared unexpectedly before sticky test");
-      errors++;
+      $fatal(1, "FAIL sticky: ovf cleared unexpectedly before sticky test");
     end
-    // A step with en=1 should NOT clear ovf.
     @(negedge clk); a = 8'sd1; b = 8'sd1; en = 1;
     @(posedge clk); #1;
     exact_acc = exact_acc + 1;
     en = 0;
     if (ovf !== 1) begin
-      $display("FAIL sticky: ovf cleared by a normal step (expected sticky=1)");
-      errors++;
+      $fatal(1, "FAIL sticky: ovf cleared by a normal step (expected sticky=1)");
     end
-    // Clear resets ovf.
     @(negedge clk); clr = 1;
     @(posedge clk); #1;
     @(negedge clk); clr = 0;
     @(posedge clk); #1;
     exact_acc = 0;
     if (ovf !== 0) begin
-      $display("FAIL sticky: ovf not cleared by clr (expected 0)");
-      errors++;
+      $fatal(1, "FAIL sticky: ovf not cleared by clr (expected 0)");
     end
   endtask
 
   initial begin
-    // Release reset cleanly at negedge to avoid races.
     @(negedge clk); rst_n = 0;
     @(posedge clk); #1;
     @(negedge clk); rst_n = 1;
@@ -171,29 +150,22 @@ module goga_mac_tb;
     $display("=== T3: enable gate ===");
     test_enable_gate;
 
-    // Boundary MAC steps.
     $display("=== T4: boundary MAC steps ===");
     mac_step(8'sd127,  8'sd127);
     mac_step(-8'sd128, -8'sd128);
     mac_step(8'sd127,  -8'sd128);
     mac_step(8'sd0,    8'sd0);
 
-    // Randomized vectors (1000 steps).
     $display("=== T5: randomized steps ===");
     for (int i = 0; i < 1000; i++)
       mac_step($signed($random), $signed($random));
 
-    $display("=== T6: signed overflow ===");
+    $display("=== T6: signed overflow (133,145 steps — D2 corrected) ===");
     test_signed_overflow;
     $display("=== T7: sticky overflow ===");
     test_sticky_overflow;
 
-    if (errors == 0)
-      $display("PASS: goga_mac all tests passed (acc=%0d, ovf=%0b)", acc, ovf);
-    else
-      $display("FAIL: %0d error(s) detected", errors);
-
-    // Nonzero exit on any mismatch so the caller sees a failure.
-    $finish(errors > 0 ? 1 : 0);
+    $display("PASS: goga_mac all tests passed (acc=%0d, ovf=%0b)", acc, ovf);
+    $finish(0);
   end
 endmodule
