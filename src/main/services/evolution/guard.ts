@@ -331,17 +331,32 @@ export function classifyDockerSandbox(input: {
 }
 
 /**
+ * True when a command string is a structurally valid no-network Docker container wrapper:
+ * it must contain both `docker run` and `--network=none` or `--network none`.
+ * A bare shell command, a `docker inspect`, or a `docker run` without network isolation
+ * are all rejected — a regex match on the string alone is not proof of containment.
+ */
+export function isValidContainmentCmd(cmd: string): boolean {
+  const c = cmd.trim()
+  if (!c) return false
+  const hasDockerRun = /\bdocker\s+run\b/.test(c)
+  const hasNoNetwork = /--network[= ]none/.test(c)
+  return hasDockerRun && hasNoNetwork
+}
+
+/**
  * The containment the loop will use, or null when none is available (then the loop stays
  * proposal-only and never executes model code). An explicit, enforced `Containment` wins. Else,
- * if the owner has configured a sandbox wrapper command in `GOGA_SELFDEV_SANDBOX_CMD` (for
- * example a `firejail --net=none --private` or a Windows Sandbox launcher), commands are run
- * through it on the host runner and treated as contained — the owner is declaring that wrapper
- * really isolates. With neither, there is no containment: honest and fail-closed.
+ * if the owner has configured a sandbox wrapper command in `GOGA_SELFDEV_SANDBOX_CMD`, it is
+ * accepted ONLY when it passes the structural containment check (`isValidContainmentCmd`): it
+ * must be a `docker run … --network=none …` invocation. A bare shell command, a missing
+ * `--network=none`, or any other non-container wrapper is rejected and returns null — the loop
+ * stays proposal-only. With neither, there is no containment: honest and fail-closed.
  */
 export function resolveContainment(containment: Containment | null | undefined, hostRun: Runner): Containment | null {
   if (containment?.enforced) return containment
   const wrap = (process.env.GOGA_SELFDEV_SANDBOX_CMD ?? '').trim()
-  if (wrap) return {
+  if (wrap && isValidContainmentCmd(wrap)) return {
     enforced: true,
     name: `owner sandbox wrapper (${wrap.split(/\s+/)[0]})`,
     run: (cmd, cwd, ms, signal) => hostRun(`${wrap} ${cmd}`, cwd, ms, signal),
