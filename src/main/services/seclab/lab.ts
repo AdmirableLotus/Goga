@@ -50,12 +50,21 @@ export interface LabModule {
 
 /** The registry of trusted modules. A module must register itself before `runInLab` will run it. */
 const REGISTRY = new Map<string, LabModule>()
+let _sealed = false
+
+/**
+ * Seal the registration boundary (CP-025 P4). Once sealed, NO new module may be registered — the set
+ * of trusted analyzers is closed. Re-registering an already-registered module stays a harmless no-op.
+ * `seclab/index.ts` seals after the built-in modules register, so the production registry is closed.
+ */
+export function sealLabRegistry(): void { _sealed = true }
+export function isLabRegistrySealed(): boolean { return _sealed }
 
 /**
  * Register a trusted lab module (by kind) and return the FROZEN definition. The module is frozen so
  * its kind and analyzer cannot be swapped after registration; a kind already registered cannot be
- * re-registered to a different module. Together these prevent an unauthorized replacement or a
- * post-registration mutation from substituting untrusted analysis.
+ * re-registered to a different module; and after `sealLabRegistry()` no NEW kind may be added.
+ * Together these close the trusted-registration boundary against unauthorized substitution.
  */
 export function registerLabModule(module: LabModule): LabModule {
   if (!module || typeof module.analyzer !== 'function' || !module.kind) throw new Error('a lab module needs a kind and an analyzer function')
@@ -64,12 +73,13 @@ export function registerLabModule(module: LabModule): LabModule {
     if (existing !== module) throw new Error(`a different module is already registered for kind "${module.kind}"`)
     return existing
   }
+  if (_sealed) throw new Error(`the lab registry is sealed — cannot register a new module "${module.kind}"`)
   const frozen = Object.freeze({ ...module })
   REGISTRY.set(module.kind, frozen)
   return frozen
 }
 
-/** The trusted modules currently registered. */
+/** The trusted modules currently registered (a snapshot — mutating it cannot change the registry). */
 export function trustedModules(): LabModule[] { return [...REGISTRY.values()] }
 
 /** True when this exact module object is the one registered for its kind. */

@@ -13,7 +13,10 @@ export * from './incidentReport'
 
 import { logAnalysisModule } from './logAnalysis'
 import { codeReviewModule } from './codeReview'
-import type { LabModule } from './lab'
+import { sealLabRegistry, type LabModule } from './lab'
 
 /** The analysis modules available in the lab today. */
 export const LAB_MODULES: LabModule[] = [logAnalysisModule, codeReviewModule]
+
+// CP-025 P4: close the trusted-registration boundary once the built-in modules are registered.
+sealLabRegistry()
