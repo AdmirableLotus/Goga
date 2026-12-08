@@ -600,3 +600,75 @@ describe('T-103b — CP-022 sandbox hardening: read-only volume and exact locked
     expect(df).not.toMatch(/package-lock\.json\*/)
   })
 })
+
+// ── CP-024 P4 — probeDockerSandbox: precise T-091 blocker reporting ───────────────────────────────
+import { probeDockerSandbox } from '../evolution/guard'
+
+describe('CP-024 P4 — probeDockerSandbox reports the exact T-091 blocker', () => {
+  it('returns a structured probe with all required fields', () => {
+    const p = probeDockerSandbox()
+    expect(typeof p.dockerAvailable).toBe('boolean')
+    expect(typeof p.imagePresent).toBe('boolean')
+    expect(typeof p.volumePresent).toBe('boolean')
+    expect(typeof p.cmdConfigured).toBe('boolean')
+    expect(typeof p.accepted).toBe('boolean')
+    expect(p.nextStep === null || typeof p.nextStep === 'string').toBe(true)
+  })
+
+  it('nextStep is null only when all prerequisites are met', () => {
+    const p = probeDockerSandbox()
+    const allMet = p.dockerAvailable && p.imagePresent && p.volumePresent && p.cmdConfigured && p.accepted
+    if (allMet) {
+      expect(p.nextStep).toBeNull()
+    } else {
+      expect(p.nextStep).not.toBeNull()
+      expect(p.nextStep!.length).toBeGreaterThan(10)
+    }
+  })
+
+  it('on this host (no Docker/image/cmd/accepted): nextStep names the first missing step', () => {
+    const p = probeDockerSandbox()
+    // On this Windows host Docker is not running, so the first blocker is Docker.
+    // If Docker happens to be available, the next blocker is the image.
+    // Either way, nextStep must be a non-empty actionable string.
+    if (!p.dockerAvailable) {
+      expect(p.nextStep).toMatch(/Docker|docker/)
+    } else if (!p.imagePresent || !p.volumePresent) {
+      expect(p.nextStep).toMatch(/build|scripts\/selfdev-sandbox/)
+    } else if (!p.cmdConfigured) {
+      expect(p.nextStep).toMatch(/GOGA_SELFDEV_SANDBOX_CMD|selfdev-sandbox/)
+    } else if (!p.accepted) {
+      expect(p.nextStep).toMatch(/GOGA_SELFDEV_ACCEPTED/)
+    }
+  })
+
+  it('imagePresent and volumePresent are false when Docker is unavailable', () => {
+    const p = probeDockerSandbox()
+    if (!p.dockerAvailable) {
+      expect(p.imagePresent).toBe(false)
+      expect(p.volumePresent).toBe(false)
+    }
+  })
+
+  it('cmdConfigured reflects GOGA_SELFDEV_SANDBOX_CMD env var', () => {
+    const prev = process.env.GOGA_SELFDEV_SANDBOX_CMD
+    delete process.env.GOGA_SELFDEV_SANDBOX_CMD
+    expect(probeDockerSandbox().cmdConfigured).toBe(false)
+    process.env.GOGA_SELFDEV_SANDBOX_CMD = 'docker run --rm test-sandbox'
+    expect(probeDockerSandbox().cmdConfigured).toBe(true)
+    if (prev === undefined) delete process.env.GOGA_SELFDEV_SANDBOX_CMD
+    else process.env.GOGA_SELFDEV_SANDBOX_CMD = prev
+  })
+
+  it('accepted reflects GOGA_SELFDEV_ACCEPTED env var', () => {
+    const prev = process.env.GOGA_SELFDEV_ACCEPTED
+    delete process.env.GOGA_SELFDEV_ACCEPTED
+    expect(probeDockerSandbox().accepted).toBe(false)
+    process.env.GOGA_SELFDEV_ACCEPTED = '1'
+    expect(probeDockerSandbox().accepted).toBe(true)
+    process.env.GOGA_SELFDEV_ACCEPTED = '0'
+    expect(probeDockerSandbox().accepted).toBe(false)
+    if (prev === undefined) delete process.env.GOGA_SELFDEV_ACCEPTED
+    else process.env.GOGA_SELFDEV_ACCEPTED = prev
+  })
+})

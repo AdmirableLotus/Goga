@@ -1,3 +1,4 @@
+import { execFileSync } from 'child_process'
 import fs from 'fs'
 import path from 'path'
 import type { ApprovalToken } from '../../../shared/evolution'
@@ -216,6 +217,66 @@ export interface Containment {
   /** Human description of the mechanism, recorded on the run. */
   name: string
   run(cmd: string, cwd: string, timeoutMs: number, signal?: AbortSignal): Promise<{ code: number; out: string }>
+}
+
+export interface DockerSandboxProbe {
+  /** True when Docker is installed and responding. */
+  dockerAvailable: boolean
+  /** True when the sandbox image is built and present. */
+  imagePresent: boolean
+  /** True when the named volume (baked node_modules) exists. */
+  volumePresent: boolean
+  /** True when GOGA_SELFDEV_SANDBOX_CMD is set. */
+  cmdConfigured: boolean
+  /** True when GOGA_SELFDEV_ACCEPTED is set to '1'. */
+  accepted: boolean
+  /** The exact next step the owner must take, or null when everything is ready. */
+  nextStep: string | null
+}
+
+const SANDBOX_IMAGE  = 'goga-selfdev-sandbox:1'
+const SANDBOX_VOLUME = 'goga-selfdev-sandbox-modules'
+
+/**
+ * Probe the T-091 Docker sandbox and report the exact missing step.
+ * Never throws — a missing tool or failed command is a blocker to report, not an error.
+ */
+export function probeDockerSandbox(): DockerSandboxProbe {
+  let dockerAvailable = false
+  let imagePresent    = false
+  let volumePresent   = false
+
+  try {
+    execFileSync('docker', ['info'], { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'pipe'] })
+    dockerAvailable = true
+  } catch { /* Docker absent or not running */ }
+
+  if (dockerAvailable) {
+    try {
+      const out = execFileSync('docker', ['image', 'inspect', SANDBOX_IMAGE], { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'pipe'] })
+      imagePresent = out.trim().length > 2
+    } catch { /* image not built */ }
+
+    try {
+      const out = execFileSync('docker', ['volume', 'inspect', SANDBOX_VOLUME], { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'pipe'] })
+      volumePresent = out.trim().length > 2
+    } catch { /* volume not created */ }
+  }
+
+  const cmdConfigured = (process.env.GOGA_SELFDEV_SANDBOX_CMD ?? '').trim().length > 0
+  const accepted      = (process.env.GOGA_SELFDEV_ACCEPTED ?? '').trim() === '1'
+
+  let nextStep: string | null = null
+  if (!dockerAvailable)
+    nextStep = 'Install Docker Desktop and start it, then run: scripts/selfdev-sandbox.sh build'
+  else if (!imagePresent || !volumePresent)
+    nextStep = 'Build the sandbox image: scripts/selfdev-sandbox.sh build'
+  else if (!cmdConfigured)
+    nextStep = 'Export the sandbox command: eval $(scripts/selfdev-sandbox.sh print)'
+  else if (!accepted)
+    nextStep = 'After a successful live run, set GOGA_SELFDEV_ACCEPTED=1 to enable installation'
+
+  return { dockerAvailable, imagePresent, volumePresent, cmdConfigured, accepted, nextStep }
 }
 
 /**
