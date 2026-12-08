@@ -53,9 +53,16 @@ const REGISTRY = new Map<string, LabModule>()
 let _sealed = false
 
 /**
- * Seal the registration boundary (CP-025 P4). Once sealed, NO new module may be registered — the set
+ * The fixed set of built-in module kinds (CP-026 P5 D1/D2). The registry auto-seals once all
+ * built-in kinds are present, so no import-order window exists: the moment the last built-in
+ * registers, the registry is closed against any further additions.
+ */
+const BUILT_IN_KINDS: ReadonlySet<string> = new Set(['log-analysis', 'code-review'])
+
+/**
+ * Seal the registration boundary. Once sealed, NO new module may be registered — the set
  * of trusted analyzers is closed. Re-registering an already-registered module stays a harmless no-op.
- * `seclab/index.ts` seals after the built-in modules register, so the production registry is closed.
+ * Called automatically when all built-in kinds are registered; may also be called explicitly.
  */
 export function sealLabRegistry(): void { _sealed = true }
 export function isLabRegistrySealed(): boolean { return _sealed }
@@ -65,6 +72,7 @@ export function isLabRegistrySealed(): boolean { return _sealed }
  * its kind and analyzer cannot be swapped after registration; a kind already registered cannot be
  * re-registered to a different module; and after `sealLabRegistry()` no NEW kind may be added.
  * Together these close the trusted-registration boundary against unauthorized substitution.
+ * Auto-seals the registry once all built-in kinds are registered (CP-026 P5 D2).
  */
 export function registerLabModule(module: LabModule): LabModule {
   if (!module || typeof module.analyzer !== 'function' || !module.kind) throw new Error('a lab module needs a kind and an analyzer function')
@@ -76,6 +84,8 @@ export function registerLabModule(module: LabModule): LabModule {
   if (_sealed) throw new Error(`the lab registry is sealed — cannot register a new module "${module.kind}"`)
   const frozen = Object.freeze({ ...module })
   REGISTRY.set(module.kind, frozen)
+  // Auto-seal once all built-in kinds are present — eliminates the pre-seal registration window.
+  if ([...BUILT_IN_KINDS].every(k => REGISTRY.has(k))) _sealed = true
   return frozen
 }
 
