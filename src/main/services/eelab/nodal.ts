@@ -102,7 +102,11 @@ function validateNetlist(nl: Netlist): void {
     if (el.n1 === el.n2)
       throw new Error(`element has n1 === n2 === ${el.n1} (self-loop)`)
     if (el.kind === 'R') validateValue('R', el.value, 'ohm')
-    else if (!Number.isFinite(el.value))
+    else if (el.kind === 'C') {
+      if (!Number.isFinite(el.value) || el.value <= 0) throw new Error(`C value must be positive finite (got ${el.value})`)
+    } else if (el.kind === 'L') {
+      if (!Number.isFinite(el.value) || el.value <= 0) throw new Error(`L value must be positive finite (got ${el.value})`)
+    } else if (!Number.isFinite(el.value))
       throw new Error(`element value must be finite (got ${el.value})`)
   }
 }

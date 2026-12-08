@@ -211,11 +211,29 @@ export function simulateTran(nl: TranNetlist, opts: TranOptions): TranResult {
   const size = N + nVs
   validateTranOptions(opts, N, size)
 
-  // Exact time grid: 0, dt, 2dt, … then EXACTLY tEnd (CP-025 P1 defect 2 — index-based, no drift).
+  // Waveform-event-aware time grid (CP-026 P2 D1):
+  // Build the regular grid 0, dt, 2dt, … tEnd, then INSERT the exact rising and falling edges of
+  // every pulse waveform so a short pulse that falls entirely between two regular samples is never
+  // missed. Duplicate times and times outside (0, tEnd] are discarded; the grid is sorted.
   const nSteps = Math.ceil(tEnd / opts.dt)
-  const times: number[] = []
-  for (let k = 1; k < nSteps; k++) { const tk = k * opts.dt; if (tk < tEnd) times.push(tk) }
-  times.push(tEnd)
+  const timeSet = new Set<number>()
+  for (let k = 1; k < nSteps; k++) { const tk = k * opts.dt; if (tk < tEnd) timeSet.add(tk) }
+  timeSet.add(tEnd)
+  // Insert pulse edges: for each pulse waveform, add tRise, tRise+tWidth, and subsequent period
+  // boundaries that fall within (0, tEnd].
+  for (const el of nl.elements) {
+    if (!el.waveform || el.waveform.kind !== 'pulse') continue
+    const { tRise, tWidth, tPeriod } = el.waveform
+    // First period: rising edge at tRise, falling edge at tRise+tWidth.
+    for (let period = 0; ; period++) {
+      const rise = tRise + period * tPeriod
+      const fall = rise + tWidth
+      if (rise > tEnd && fall > tEnd) break
+      if (rise > 0 && rise <= tEnd) timeSet.add(rise)
+      if (fall > 0 && fall <= tEnd) timeSet.add(fall)
+    }
+  }
+  const times = [...timeSet].sort((a, b) => a - b)
 
   // Initial node voltages.
   const vPrev: number[] = new Array<number>(N + 1).fill(0)
@@ -347,7 +365,11 @@ export function simulateTran(nl: TranNetlist, opts: TranOptions): TranResult {
   const fingerprint = exactHash({
     netlist: { nodeCount: nl.nodeCount, elements: nl.elements.map(e => ({ kind: e.kind, n1: e.n1, n2: e.n2, value: e.value, waveform: e.waveform ?? null })) },
     tEnd, dt: opts.dt, steps: samples.length - 1,
+    // CP-026 P2 D6: bind initial conditions so different starting states produce different fingerprints.
+    initialVoltages: opts.initialVoltages ?? null,
+    initialCurrents: opts.initialCurrents ? [...opts.initialCurrents.entries()].sort((a, b) => a[0] - b[0]) : null,
     samples: samples.map(s => ({ t: s.t, v: s.v })),
+    branchCurrents: branchCurrents.map(b => ({ index: b.index, kind: b.kind, current: b.current })),
   })
 
   return { samples, steps: samples.length - 1, dt: opts.dt, tEnd, maxResidual, branchCurrents, energy, fingerprint }
