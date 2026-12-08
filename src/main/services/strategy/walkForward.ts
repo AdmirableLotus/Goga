@@ -100,6 +100,15 @@ export interface FoldReconciliation {
   /** tradePnl ties to the equity change (cash is consistent). */
   cashConsistent: boolean
   totalFees: number
+  /** CP-027 P4: every fill is backed by an ORDER sharing its exact tradeId, side and quantity —
+   *  mismatched identities fail even when aggregate quantities and cash balance. */
+  identitiesValid: boolean
+  /** CP-027 P4: every order reaches a terminal state (a matching fill/forced-liquidation, or an
+   *  order-rejection) sharing its tradeId — no order is left dangling. */
+  terminalStatesValid: boolean
+  /** CP-027 P4: each record's own fields are valid (side, quantity, price, non-empty timestamp,
+   *  and finite non-negative fees). */
+  recordsValid: boolean
   ok: boolean
 }
 
@@ -159,6 +168,9 @@ export interface WalkForwardResult {
     testWindowsOverlap: boolean
     /** How many folds (disjoint test windows) the averages were computed over. */
     aggregatedFoldCount: number
+    /** CP-027 P4: selected folds whose execution ledger FAILED reconciliation. These are excluded
+     *  from the success metrics below (their results are untrustworthy) and surfaced as a warning. */
+    reconciliationFailures: number
     avgTestReturn: number
     /** No-selection folds counted as a flat (cash, 0%) outcome — the honest process-level return. */
     avgTestReturnInclNoSelection: number
@@ -255,12 +267,18 @@ function turnoverOf(trades: Trade[], startingCapital: number): number {
  *     (pre-trade). CP-025 P4 distinguishes these two: a rejected strategy never placed an order; an
  *     order rejection is an order the simulated market did not fill.
  */
+/** Pre-trade strategy rejections — candidates the risk gate / selection turned down BEFORE any order
+ *  was generated. They carry NO order (qty 0, no price). A fold with no selection emits ONLY these. */
+function strategyRejectionRecords(foldIndex: number, rejected: CandidateFoldEval[]): ExecutionRecord[] {
+  return rejected.map(r => ({
+    kind: 'strategy-rejection' as const, foldIndex, strategyId: r.strategyId,
+    side: null, qty: 0, price: null, at: '', reason: r.rejectedBy ?? 'not selected',
+  }))
+}
+
 function executionLedger(foldIndex: number, config: BacktestConfig, test: Bar[], trades: Trade[], rejected: CandidateFoldEval[]): ExecutionRecord[] {
-  const out: ExecutionRecord[] = []
+  const out: ExecutionRecord[] = strategyRejectionRecords(foldIndex, rejected)
   const strategyId = config.strategyId
-  for (const r of rejected) {
-    out.push({ kind: 'strategy-rejection', foldIndex, strategyId: r.strategyId, side: null, qty: 0, price: null, at: '', reason: r.rejectedBy ?? 'not selected' })
-  }
   for (const t of trades) {
     // CP-026 P4 D2: assign a stable tradeId connecting the entry order, entry fill, exit order and exit fill.
     const tradeId = `${foldIndex}-${t.entryTime}-${t.entryIndex}`
@@ -325,15 +343,55 @@ export function reconcileFold(executions: ExecutionRecord[], trades: Trade[], st
   // endingEquity is marked-to-market so it is NOT used here — cashConsistent already covers it.
   // We additionally verify that equityDelta (endingEquity − startingCapital) is finite.
   const equityConsistent = Number.isFinite(equityDelta)
+
+  // CP-027 P4: EXACT per-record identity, terminal-state and field validation. Aggregate balance is
+  // not enough — every individual fill must be backed by an order that shares its exact tradeId,
+  // side AND quantity, every order must reach a terminal state, and each record's own fields must be
+  // well-formed. A ledger that balances in aggregate but whose orders and fills do not line up by
+  // identity is rejected.
+  const orderRecs = executions.filter(e => e.kind === 'order')
+  const fillRecs = executions.filter(e => e.kind === 'fill' || e.kind === 'forced-liquidation')
+  const rejectionRecs = executions.filter(e => e.kind === 'order-rejection')
+  // Identity: every fill is backed by an order with the same tradeId, side and quantity.
+  const identitiesValid = fillRecs.every(f =>
+    orderRecs.some(o => o.tradeId === f.tradeId && o.side === f.side && o.qty === f.qty))
+  // Terminal states: every order reaches a terminal outcome sharing its tradeId — a matching fill /
+  // forced-liquidation, or an explicit order-rejection. No order is left dangling.
+  const terminalStatesValid = orderRecs.every(o =>
+    fillRecs.some(f => f.tradeId === o.tradeId && f.side === o.side && f.qty === o.qty) ||
+    rejectionRecs.some(r => r.tradeId === o.tradeId))
+  // Record fields: fills need a positive quantity, a finite non-negative price, a side and a non-empty
+  // timestamp; orders need a non-empty timestamp and a non-negative quantity; strategy-rejections
+  // carry no order (qty 0, null price). Fees must be finite and non-negative.
+  const recordsValid = Number.isFinite(totalFees) && totalFees >= 0 && executions.every(e => {
+    if (e.kind === 'fill' || e.kind === 'forced-liquidation')
+      return e.qty > 0 && typeof e.price === 'number' && Number.isFinite(e.price) && e.price >= 0
+        && (e.side === 'buy' || e.side === 'sell') && typeof e.at === 'string' && e.at !== ''
+    if (e.kind === 'order')
+      return e.qty >= 0 && typeof e.at === 'string' && e.at !== ''
+    if (e.kind === 'strategy-rejection') return e.qty === 0 && e.price === null
+    return true
+  })
+
   return {
     buyQty, sellQty, quantityBalanced, orders, fills, ordersCoverFills,
     tradePnl, equityDelta, cashConsistent: cashConsistent && chronologicallyValid && equityConsistent,
-    totalFees,
-    ok: quantityBalanced && ordersCoverFills && cashConsistent && chronologicallyValid && equityConsistent,
+    totalFees, identitiesValid, terminalStatesValid, recordsValid,
+    ok: quantityBalanced && ordersCoverFills && cashConsistent && chronologicallyValid && equityConsistent
+      && identitiesValid && terminalStatesValid && recordsValid,
   }
 }
 
 const mean = (xs: number[]) => xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0
+
+/**
+ * CP-027 P4: the folds that may enter the SUCCESS aggregates — selected AND reconciled. A fold that
+ * was selected but whose execution ledger failed reconciliation is excluded, so a failed
+ * reconciliation can never be counted as a successful research result.
+ */
+export function successFolds(folds: FoldOutcome[]): FoldOutcome[] {
+  return folds.filter(f => !!f.selected && f.selected.reconciliation.ok)
+}
 
 /** Greedily pick folds whose TEST windows do not overlap, so aggregates never double-count bars. */
 function disjointTestFolds(folds: FoldOutcome[], planned: Map<number, Fold>): FoldOutcome[] {
@@ -442,10 +500,14 @@ export function runWalkForward(bars: Bar[], candidates: BacktestConfig[], cfg: W
         reconciliation: reconcileFold(executions, testResult.trades, testResult.startingCapital, testResult.endingEquity, testRec.summary.totalFees),
       }
     } else {
+      // NO candidate was selected: no strategy acted, so the fold places ZERO orders and ZERO fills.
+      // Only the pre-trade strategy rejections are evidence here. (The old code ran resolved[0]'s
+      // final-bar probe and could emit a spurious order for a candidate that was never selected —
+      // CP-027 P4.) buy-and-hold is still computed for regime classification only.
       const { result: bhResult } = researchRecord(test, resolved[0], symbol, { at })
       buyHoldTestReturn = bhResult.buyHoldReturn
       regime = classifyRegime(buyHoldTestReturn, regimeThreshold)
-      executions = executionLedger(fold.index, resolved[0], test, [], rejectedThisFold)
+      executions = strategyRejectionRecords(fold.index, rejectedThisFold)
     }
 
     foldOutcomes.push({
@@ -463,13 +525,17 @@ export function runWalkForward(bars: Bar[], candidates: BacktestConfig[], cfg: W
   // Aggregation over NON-OVERLAPPING test windows, so overlapping folds never double-count.
   const testWindowsOverlap = step < cfg.testBars
   const disjoint = disjointTestFolds(foldOutcomes, plannedById)
-  const disjointSelected = disjoint.filter(f => f.selected)
+  // CP-027 P4: success metrics are computed ONLY over selected folds whose execution ledger
+  // RECONCILED. A fold that was selected but whose ledger failed reconciliation is untrustworthy and
+  // must never flow into the success aggregates — it is counted as a reconciliation failure instead.
+  const disjointSelected = successFolds(disjoint)
+  const reconciliationFailures = disjoint.filter(f => f.selected && !f.selected.reconciliation.ok).length
   const selectedAll = foldOutcomes.filter(f => f.selected)
   const noSelectionFolds = foldOutcomes.length - selectedAll.length
 
   const regimes: BaselineRegimeStats[] = (['bull', 'bear', 'sideways'] as Regime[]).map(r => {
     const inR = disjoint.filter(f => f.regime === r)
-    const withSel = inR.filter(f => f.selected)
+    const withSel = inR.filter(f => f.selected && f.selected.reconciliation.ok)
     return {
       regime: r, folds: inR.length,
       avgTestReturn: mean(withSel.map(f => f.selected!.testReturn)),
@@ -484,9 +550,11 @@ export function runWalkForward(bars: Bar[], candidates: BacktestConfig[], cfg: W
     noSelectionFolds,
     testWindowsOverlap,
     aggregatedFoldCount: disjoint.length,
+    reconciliationFailures,
     avgTestReturn: checkMetric('avgTestReturn', mean(disjointSelected.map(f => f.selected!.testReturn))),
-    // No-selection folds are a flat (cash, 0%) outcome — the honest process-level return across folds.
-    avgTestReturnInclNoSelection: checkMetric('avgTestReturnInclNoSelection', mean(disjoint.map(f => f.selected ? f.selected.testReturn : 0))),
+    // No-selection AND failed-reconciliation folds are a flat (cash, 0%) outcome — the honest
+    // process-level return across folds (an untrustworthy fold must not inject a fabricated return).
+    avgTestReturnInclNoSelection: checkMetric('avgTestReturnInclNoSelection', mean(disjoint.map(f => f.selected && f.selected.reconciliation.ok ? f.selected.testReturn : 0))),
     avgTurnover: checkMetric('avgTurnover', mean(disjointSelected.map(f => f.selected!.turnover)), { min: 0 }),
     totalFees: checkMetric('totalFees', disjointSelected.reduce((a, f) => a + f.selected!.totalFees, 0), { min: 0 }),
     worstDrawdown: checkMetric('worstDrawdown', disjointSelected.reduce((a, f) => Math.max(a, f.selected!.testDrawdown), 0), { min: 0, max: 1 }),
@@ -502,6 +570,7 @@ export function runWalkForward(bars: Bar[], candidates: BacktestConfig[], cfg: W
   if (foldOutcomes.length < 3) warnings.push(`Only ${foldOutcomes.length} fold(s): a walk-forward wants more rolls to be meaningful.`)
   if (!selectedAll.length) warnings.push('No candidate was selected in any fold (all rejected by risk limits).')
   if (noSelectionFolds > 0) warnings.push(`${noSelectionFolds} fold(s) had NO selection and are reported as flat (0%) in the inclusive average.`)
+  if (reconciliationFailures > 0) warnings.push(`${reconciliationFailures} selected fold(s) FAILED execution-ledger reconciliation and were EXCLUDED from the success aggregates (their results are untrustworthy).`)
   if (testWindowsOverlap) warnings.push(`Test windows OVERLAP (step ${step} < testBars ${cfg.testBars}); averages use ${disjoint.length} disjoint fold(s) of ${foldOutcomes.length} to avoid double-counting.`)
 
   const result: WalkForwardResult = {
