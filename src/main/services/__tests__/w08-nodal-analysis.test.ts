@@ -310,10 +310,10 @@ describe('W-08 MNA: lab integration (trusted module, reproducible report)', () =
     expect(reproduceSimulation(tampered, nodalDcModule, divider).reasons.join(' ')).toMatch(/tamper|altered/i)
   })
 
-  it('EE_MODULES now contains seven modules (six W-06 + nodal-dc)', () => {
-    expect(EE_MODULES).toHaveLength(7)
+  it('EE_MODULES contains eight modules (six W-06 + nodal-dc + transient)', () => {
+    expect(EE_MODULES).toHaveLength(8)
     expect(EE_MODULES.map(m => m.kind).sort()).toEqual([
-      'nodal-dc', 'rc-discharge', 'rc-step', 'resistor-divider', 'resistor-network', 'rlc-step', 'series-kirchhoff',
+      'nodal-dc', 'rc-discharge', 'rc-step', 'resistor-divider', 'resistor-network', 'rlc-step', 'series-kirchhoff', 'transient',
     ])
   })
 })

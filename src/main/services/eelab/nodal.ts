@@ -69,11 +69,19 @@ export interface NodalDcResult {
   powerDissipated: number  // D4
   /** |powerDelivered − powerDissipated| — conservation of energy check. */
   powerError: number       // D4
-  /** True when residual, kclError, kvlError and powerError are all <= NODAL_TOLERANCE. */
+  /** The single normalised acceptance error: max over {residual, KCL, KVL, power} of
+   *  err / (NODAL_ABSTOL + NODAL_RELTOL · scale). ≤ 1 means every check passed its abs+rel tolerance.
+   *  The lab module uses THIS SAME metric, so solver.ok and lab acceptance always agree (CP-025 P1). */
+  acceptanceError: number
+  /** True when acceptanceError ≤ 1 — i.e. residual, KCL, KVL and power all within abs+rel tolerance. */
   ok: boolean
 }
 
+/** Legacy absolute tolerance (kept for callers); acceptance now uses abs+rel below. */
 export const NODAL_TOLERANCE = 1e-9
+/** Absolute and relative tolerances for acceptance — large circuits need a relative component (CP-025 P1). */
+export const NODAL_ABSTOL = 1e-9
+export const NODAL_RELTOL = 1e-6
 
 // ── Input validation ──────────────────────────────────────────────────────────────────────────────
 
@@ -189,11 +197,12 @@ export function solveNodalDc(nl: Netlist): NodalDcResult {
   const branchCurrents = x.slice(N)
 
   // ── Residual ‖Ax − b‖∞ ──────────────────────────────────────────────────────────────────────
-  let residual = 0
+  let residual = 0, residScale = 0
   for (let i = 0; i < size; i++) {
-    let ax = 0
-    for (let j = 0; j < size; j++) ax += A[i][j] * x[j]
+    let ax = 0, rowScale = Math.abs(b[i])
+    for (let j = 0; j < size; j++) { const term = A[i][j] * x[j]; ax += term; rowScale = Math.max(rowScale, Math.abs(term)) }
     residual = Math.max(residual, Math.abs(ax - b[i]))
+    residScale = Math.max(residScale, rowScale)
   }
 
   // ── KCL check ────────────────────────────────────────────────────────────────────────────────
@@ -253,6 +262,21 @@ export function solveNodalDc(nl: Netlist): NodalDcResult {
   }
   const powerError = Math.abs(powerDelivered - powerDissipated)
 
+  // ── Single normalised acceptance error (abs + rel), shared with the lab (CP-025 P1 defects 6, 7) ──
+  // Each check is normalised by (ABSTOL + RELTOL·scale); the worst normalised value is the acceptance
+  // error, and ok ⇔ acceptanceError ≤ 1. The lab's nodal module returns this exact value against a
+  // tolerance of 1, so the DC solver and the laboratory can never disagree.
+  const kclScale = branchCurrents.reduce((m, i) => Math.max(m, Math.abs(i)), 0)
+  const kvlScale = vsElements.reduce((m, el) => Math.max(m, Math.abs(el.kind === 'L' ? 0 : el.value)), 0)
+  const powerScale = Math.max(Math.abs(powerDelivered), Math.abs(powerDissipated))
+  const norm = (err: number, scale: number) => err / (NODAL_ABSTOL + NODAL_RELTOL * scale)
+  const acceptanceError = Math.max(
+    norm(residual, residScale),
+    norm(kclError, kclScale),
+    norm(kvlError, kvlScale),
+    norm(powerError, powerScale),
+  )
+
   return {
     nodeVoltages,
     branchCurrents,
@@ -264,9 +288,8 @@ export function solveNodalDc(nl: Netlist): NodalDcResult {
     powerDelivered, // D4
     powerDissipated,// D4
     powerError,     // D4
-    // D6: use <= (consistent with SimulationReport.ok which uses error <= tolerance).
-    ok: residual <= NODAL_TOLERANCE && kclError <= NODAL_TOLERANCE &&
-        kvlError <= NODAL_TOLERANCE && powerError <= NODAL_TOLERANCE,
+    acceptanceError,
+    ok: acceptanceError <= 1,
   }
 }
 

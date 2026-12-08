@@ -181,7 +181,19 @@ describe('W-08 CP-024 D6: ok consistency — NodalDcResult.ok and SimulationRepo
     expect(report.ok).toBe(raw.ok)
   })
 
-  it('nodalDcModule.tolerance equals NODAL_TOLERANCE (D6)', () => {
-    expect(nodalDcModule.tolerance).toBe(NODAL_TOLERANCE)
+  it('CP-025: lab acceptance IS the solver acceptanceError, agreeing even on a large circuit', () => {
+    // A high-voltage/high-current circuit: an absolute-only 1e-9 power tolerance would have made the
+    // lab report and the DC solver disagree. The shared abs+rel acceptanceError keeps them identical.
+    expect(NODAL_TOLERANCE).toBe(1e-9)                 // legacy constant still exported
+    expect(nodalDcModule.tolerance).toBe(1)            // tolerance is now the normalised bound
+    const big: Netlist = { nodeCount: 1, elements: [
+      { kind: 'V', n1: 1, n2: 0, value: 100_000 },
+      { kind: 'R', n1: 1, n2: 0, value: 10 },          // I = 10 kA, P = 1 GW
+    ] }
+    const raw = solveNodalDc(big)
+    const report = runSimulation(nodalDcModule, big)
+    expect(report.error).toBe(raw.acceptanceError)     // lab error IS the solver's acceptance error
+    expect(report.ok).toBe(raw.ok)                     // they agree
+    expect(raw.ok).toBe(true)
   })
 })

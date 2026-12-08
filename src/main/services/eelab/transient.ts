@@ -5,15 +5,24 @@
  *   C: G_eq = C/dt,  I_eq = (C/dt)·v(t-dt)   — current injected from n1 to n2
  *   L: G_eq = dt/L,  I_eq = i_L(t-dt)         — current injected from n1 to n2
  *
- * Source waveforms: dc, step, pulse.
- * Bounds: MAX_TRAN_STEPS=100_000, MAX_TRAN_NODES=32.
+ * Source waveforms: dc, step, pulse (a pulse is LOW before its start delay — CP-025 P1).
+ * Bounds: steps, nodes, element count, matrix dimension and total work are all capped (CP-025 P1).
+ * Records branch currents, an energy balance and a reproducible fingerprint (CP-025 P1).
  * Pure arithmetic — no I/O, no hardware, no external dependencies.
  */
 
+import { exactHash } from '../seclab/evidence'
 import { validateValue } from './units'
 
 export const MAX_TRAN_STEPS = 100_000
 export const MAX_TRAN_NODES = 32
+export const MAX_TRAN_ELEMENTS = 256
+export const MAX_TRAN_MATRIX = 96
+/** Cap on total solver work ≈ steps · size³, so a large circuit × many steps cannot hang the lab. */
+export const MAX_TRAN_WORK = 2e9
+/** Absolute and relative tolerances for the per-step residual / derived-value checks. */
+export const TRAN_ABSTOL = 1e-9
+export const TRAN_RELTOL = 1e-6
 
 // ── Source waveforms ──────────────────────────────────────────────────────────────────────────────
 
@@ -22,11 +31,30 @@ export type SourceWaveform =
   | { kind: 'step';  vLow: number; vHigh: number; tRise?: number }
   | { kind: 'pulse'; vLow: number; vHigh: number; tRise: number; tWidth: number; tPeriod: number }
 
+/**
+ * Evaluate a source waveform at time t. A PULSE is LOW before its start delay `tRise` and only then
+ * becomes periodic — the previous code used a periodic modulo that extended BACKWARD and could
+ * return the high level before the start time (CP-025 P1 defect 1).
+ */
 export function evalWaveform(w: SourceWaveform, t: number): number {
   if (w.kind === 'dc') return w.value
   if (w.kind === 'step') return t >= (w.tRise ?? 0) ? w.vHigh : w.vLow
-  const tMod = ((t - w.tRise) % w.tPeriod + w.tPeriod) % w.tPeriod
+  if (t < w.tRise) return w.vLow                       // delayed start: strictly low before tRise
+  const tMod = (t - w.tRise) % w.tPeriod               // t ≥ tRise ⇒ non-negative, no backward wrap
   return tMod < w.tWidth ? w.vHigh : w.vLow
+}
+
+function validateWaveform(w: SourceWaveform, label: string): void {
+  const fin = (name: string, v: number) => { if (!Number.isFinite(v)) throw new Error(`${label} waveform ${name} must be finite (got ${v})`) }
+  if (w.kind === 'dc') { fin('value', w.value); return }
+  fin('vLow', w.vLow); fin('vHigh', w.vHigh)
+  if (w.kind === 'step') { if (w.tRise !== undefined) { fin('tRise', w.tRise); if (w.tRise < 0) throw new Error(`${label} step tRise must be ≥ 0`) } return }
+  // pulse
+  fin('tRise', w.tRise); fin('tWidth', w.tWidth); fin('tPeriod', w.tPeriod)
+  if (w.tRise < 0) throw new Error(`${label} pulse tRise (start delay) must be ≥ 0 (got ${w.tRise})`)
+  if (!(w.tWidth > 0)) throw new Error(`${label} pulse tWidth must be > 0 (got ${w.tWidth})`)
+  if (!(w.tPeriod > 0)) throw new Error(`${label} pulse tPeriod must be > 0 (got ${w.tPeriod})`)
+  if (w.tWidth > w.tPeriod) throw new Error(`${label} pulse tWidth (${w.tWidth}) must not exceed tPeriod (${w.tPeriod})`)
 }
 
 // ── Element and netlist types ─────────────────────────────────────────────────────────────────────
@@ -61,12 +89,27 @@ export interface TranSample {
   v: number[]   // v[0]=0=ground, v[1..N]=node voltages
 }
 
+export interface BranchCurrent {
+  index: number
+  kind: TranElementKind
+  label?: string
+  /** Current from n1 to n2 at the final step (A). */
+  current: number
+}
+
 export interface TranResult {
   samples: TranSample[]
   steps: number
   dt: number
   tEnd: number
   maxResidual: number
+  /** Branch current (n1→n2) through every element at the final step. */
+  branchCurrents: BranchCurrent[]
+  /** Energy accounting over the run (J): source-delivered, resistor-dissipated, net stored, and the
+   *  conservation error |delivered − dissipated − Δstored|. */
+  energy: { delivered: number; dissipated: number; storedFinal: number; storedInitial: number; error: number }
+  /** Exact fingerprint over the inputs and the sampled result — reproducible evidence. */
+  fingerprint: string
 }
 
 // ── Validation ────────────────────────────────────────────────────────────────────────────────────
@@ -76,6 +119,9 @@ function validateTranNetlist(nl: TranNetlist): void {
     throw new Error(`nodeCount must be 1..${MAX_TRAN_NODES} (got ${nl.nodeCount})`)
   if (!Array.isArray(nl.elements) || nl.elements.length === 0)
     throw new Error('netlist must have at least one element')
+  if (nl.elements.length > MAX_TRAN_ELEMENTS)
+    throw new Error(`element count ${nl.elements.length} exceeds MAX_TRAN_ELEMENTS (${MAX_TRAN_ELEMENTS})`)
+  let nVs = 0
   for (const el of nl.elements) {
     if (!['R','V','I','C','L'].includes(el.kind))
       throw new Error(`unknown element kind "${el.kind}"`)
@@ -85,12 +131,23 @@ function validateTranNetlist(nl: TranNetlist): void {
       throw new Error(`element n2=${el.n2} out of range`)
     if (el.n1 === el.n2) throw new Error(`element self-loop at node ${el.n1}`)
     if (el.kind === 'R') validateValue('R', el.value, 'ohm')
-    else if (!Number.isFinite(el.value) || el.value <= 0)
-      throw new Error(`${el.kind} value must be positive finite (got ${el.value})`)
+    else if (el.kind === 'C' || el.kind === 'L') {
+      if (!Number.isFinite(el.value) || el.value <= 0) throw new Error(`${el.kind} value must be positive finite (got ${el.value})`)
+    } else {
+      // V and I sources may be ZERO or NEGATIVE — only non-finite is rejected (CP-025 P1 defect 4).
+      if (!Number.isFinite(el.value)) throw new Error(`${el.kind} value must be finite (got ${el.value})`)
+    }
+    if (el.waveform) {
+      if (el.kind !== 'V' && el.kind !== 'I') throw new Error(`only V/I sources may carry a waveform (got ${el.kind})`)
+      validateWaveform(el.waveform, el.label ?? el.kind)
+    }
+    if (el.kind === 'V') nVs++
   }
+  const size = nl.nodeCount + nVs
+  if (size > MAX_TRAN_MATRIX) throw new Error(`MNA matrix dimension ${size} exceeds MAX_TRAN_MATRIX (${MAX_TRAN_MATRIX})`)
 }
 
-function validateTranOptions(opts: TranOptions): void {
+function validateTranOptions(opts: TranOptions, nodeCount: number, size: number): void {
   if (!Number.isFinite(opts.tEnd) || opts.tEnd <= 0)
     throw new Error(`tEnd must be positive finite (got ${opts.tEnd})`)
   if (!Number.isFinite(opts.dt) || opts.dt <= 0)
@@ -100,6 +157,16 @@ function validateTranOptions(opts: TranOptions): void {
   const nSteps = Math.ceil(opts.tEnd / opts.dt)
   if (nSteps > MAX_TRAN_STEPS)
     throw new Error(`tEnd/dt = ${nSteps} exceeds MAX_TRAN_STEPS (${MAX_TRAN_STEPS})`)
+  const work = nSteps * size * size * size
+  if (work > MAX_TRAN_WORK)
+    throw new Error(`estimated solver work ${work.toExponential(2)} (steps·size³) exceeds MAX_TRAN_WORK (${MAX_TRAN_WORK.toExponential(2)})`)
+  if (opts.initialVoltages) for (let i = 1; i <= nodeCount; i++) {
+    const v = opts.initialVoltages[i]
+    if (v !== undefined && !Number.isFinite(v)) throw new Error(`initial voltage at node ${i} must be finite (got ${v})`)
+  }
+  if (opts.initialCurrents) for (const [idx, v] of opts.initialCurrents) {
+    if (!Number.isFinite(v)) throw new Error(`initial inductor current for element ${idx} must be finite (got ${v})`)
+  }
 }
 
 // ── Gaussian elimination (relative pivot) ────────────────────────────────────────────────────────
@@ -133,53 +200,54 @@ function gaussSolve(A: number[][], b: number[]): number[] {
 
 // ── Transient solver ──────────────────────────────────────────────────────────────────────────────
 
-/**
- * Backward Euler transient simulation.
- *
- * Companion models (Norton form):
- *   C: G_eq = C/dt,  I_eq = (C/dt)·v_prev  — Norton current from n1 to n2
- *   L: G_eq = dt/L,  I_eq = i_L_prev       — Norton current from n1 to n2
- *
- * After each step, inductor current is updated:
- *   i_L(t) = G_eq·(v_n1(t) − v_n2(t)) + i_L(t-dt)
- */
 export function simulateTran(nl: TranNetlist, opts: TranOptions): TranResult {
   validateTranNetlist(nl)
-  validateTranOptions(opts)
 
   const N = nl.nodeCount
-  const { dt, tEnd } = opts
-
-  // Initial node voltages.
-  const vPrev: number[] = new Array<number>(N + 1).fill(0)
-  if (opts.initialVoltages) {
-    for (let i = 1; i <= N; i++) vPrev[i] = opts.initialVoltages[i] ?? 0
-  }
-
-  // Initial inductor currents.
-  const iL = new Map<number, number>()
-  nl.elements.forEach((el, idx) => {
-    if (el.kind === 'L') iL.set(idx, opts.initialCurrents?.get(idx) ?? 0)
-  })
-
-  // Voltage sources add extra variables (branch currents).
+  const { tEnd } = opts
   const vsIndices: number[] = []
   nl.elements.forEach((el, idx) => { if (el.kind === 'V') vsIndices.push(idx) })
   const nVs = vsIndices.length
   const size = N + nVs
+  validateTranOptions(opts, N, size)
+
+  // Exact time grid: 0, dt, 2dt, … then EXACTLY tEnd (CP-025 P1 defect 2 — index-based, no drift).
+  const nSteps = Math.ceil(tEnd / opts.dt)
+  const times: number[] = []
+  for (let k = 1; k < nSteps; k++) { const tk = k * opts.dt; if (tk < tEnd) times.push(tk) }
+  times.push(tEnd)
+
+  // Initial node voltages.
+  const vPrev: number[] = new Array<number>(N + 1).fill(0)
+  if (opts.initialVoltages) for (let i = 1; i <= N; i++) vPrev[i] = opts.initialVoltages[i] ?? 0
+
+  // Initial inductor currents.
+  const iL = new Map<number, number>()
+  nl.elements.forEach((el, idx) => { if (el.kind === 'L') iL.set(idx, opts.initialCurrents?.get(idx) ?? 0) })
+
+  // Energy: net stored at t=0 (capacitors ½Cv², inductors ½Li²).
+  const storedEnergy = (volt: number[], ind: Map<number, number>): number => {
+    let e = 0
+    nl.elements.forEach((el, idx) => {
+      if (el.kind === 'C') { const vv = volt[el.n1] - volt[el.n2]; e += 0.5 * el.value * vv * vv }
+      else if (el.kind === 'L') { const ii = ind.get(idx) ?? 0; e += 0.5 * el.value * ii * ii }
+    })
+    return e
+  }
+  const storedInitial = storedEnergy(vPrev, iL)
+  let delivered = 0, dissipated = 0
 
   const samples: TranSample[] = [{ t: 0, v: [...vPrev] }]
   let maxResidual = 0
-  let t = 0
-  let stepCount = 0
+  let tPrev = 0
+  let lastX: number[] = []
+  let lastVNext: number[] = [...vPrev]
 
-  while (t < tEnd - dt * 1e-9) {
-    const tNext = Math.min(t + dt, tEnd)
-    const dtStep = tNext - t
+  for (const tNext of times) {
+    const dtStep = tNext - tPrev
 
     const A: number[][] = Array.from({ length: size }, () => new Array<number>(size).fill(0))
     const b: number[] = new Array<number>(size).fill(0)
-
     const stampG = (n1: number, n2: number, g: number) => {
       if (n1 > 0) A[n1 - 1][n1 - 1] += g
       if (n2 > 0) A[n2 - 1][n2 - 1] += g
@@ -194,16 +262,12 @@ export function simulateTran(nl: TranNetlist, opts: TranOptions): TranResult {
         if (el.n1 > 0) b[el.n1 - 1] -= iVal
         if (el.n2 > 0) b[el.n2 - 1] += iVal
       } else if (el.kind === 'C') {
-        // Norton companion: G_eq = C/dt, I_eq = (C/dt)*v_prev (n1→n2 direction).
         const gEq = el.value / dtStep
         const iEq = gEq * (vPrev[el.n1] - vPrev[el.n2])
         stampG(el.n1, el.n2, gEq)
         if (el.n1 > 0) b[el.n1 - 1] += iEq
         if (el.n2 > 0) b[el.n2 - 1] -= iEq
       } else if (el.kind === 'L') {
-        // Norton companion: G_eq = dt/L, I_eq = i_L_prev.
-        // Current source direction: same as inductor current (n1→n2),
-        // so inject into n2, extract from n1.
         const gEq = dtStep / el.value
         const iEq = iL.get(idx) ?? 0
         stampG(el.n1, el.n2, gEq)
@@ -225,35 +289,68 @@ export function simulateTran(nl: TranNetlist, opts: TranOptions): TranResult {
     } catch (err) {
       throw new Error(`transient solver failed at t=${tNext.toExponential(3)}: ${err instanceof Error ? err.message : String(err)}`)
     }
+    // Validate derived values: the solution must be finite (CP-025 P1 defect 3).
+    for (let i = 0; i < size; i++) if (!Number.isFinite(x[i])) throw new Error(`non-finite solution component at t=${tNext.toExponential(3)}`)
 
-    // Residual.
-    let res = 0
+    // Residual with an absolute+relative tolerance check.
+    let res = 0, scale = 0
     for (let i = 0; i < size; i++) {
-      let ax = 0
-      for (let j = 0; j < size; j++) ax += A[i][j] * x[j]
+      let ax = 0, rowScale = Math.abs(b[i])
+      for (let j = 0; j < size; j++) { ax += A[i][j] * x[j]; rowScale = Math.max(rowScale, Math.abs(A[i][j] * x[j])) }
       res = Math.max(res, Math.abs(ax - b[i]))
+      scale = Math.max(scale, rowScale)
     }
     maxResidual = Math.max(maxResidual, res)
+    if (res > TRAN_ABSTOL + TRAN_RELTOL * scale) throw new Error(`transient residual ${res.toExponential(3)} exceeds tolerance at t=${tNext.toExponential(3)}`)
 
-    // Update state.
     const vNext: number[] = [0, ...x.slice(0, N)]
 
-    // Update inductor currents: i_L(t) = G_eq*(v_n1(t)-v_n2(t)) + i_L(t-dt).
+    // Energy increments over this step (backward Euler: evaluate at the step's end point).
     nl.elements.forEach((el, idx) => {
-      if (el.kind === 'L') {
-        const gEq = dtStep / el.value
-        const iNew = gEq * (vNext[el.n1] - vNext[el.n2]) + (iL.get(idx) ?? 0)
-        iL.set(idx, iNew)
-      }
+      if (el.kind === 'R') { const vd = vNext[el.n1] - vNext[el.n2]; dissipated += (vd * vd / el.value) * dtStep }
+      // MNA sign convention (matches nodal.ts): the V-source branch variable is the NEGATIVE of the
+      // delivered current, and a current source delivers I·(v_n2 − v_n1).
+      else if (el.kind === 'V') { const vi = vsIndices.indexOf(idx); const iBr = x[N + vi]; const vVal = el.waveform ? evalWaveform(el.waveform, tNext) : el.value; delivered += vVal * (-iBr) * dtStep }
+      else if (el.kind === 'I') { const iVal = el.waveform ? evalWaveform(el.waveform, tNext) : el.value; delivered += (vNext[el.n2] - vNext[el.n1]) * iVal * dtStep }
+    })
+
+    // Update inductor currents.
+    nl.elements.forEach((el, idx) => {
+      if (el.kind === 'L') { const gEq = dtStep / el.value; iL.set(idx, gEq * (vNext[el.n1] - vNext[el.n2]) + (iL.get(idx) ?? 0)) }
     })
 
     for (let i = 0; i <= N; i++) vPrev[i] = vNext[i]
-    t = tNext
-    stepCount++
-    samples.push({ t, v: [...vNext] })
+    lastX = x; lastVNext = vNext
+    tPrev = tNext
+    samples.push({ t: tNext, v: [...vNext] })
   }
 
-  return { samples, steps: stepCount, dt, tEnd, maxResidual }
+  // Branch currents at the final step (n1→n2).
+  const branchCurrents: BranchCurrent[] = nl.elements.map((el, idx) => {
+    let current = 0
+    if (el.kind === 'R') current = (lastVNext[el.n1] - lastVNext[el.n2]) / el.value
+    else if (el.kind === 'I') current = el.waveform ? evalWaveform(el.waveform, tEnd) : el.value
+    else if (el.kind === 'V') current = lastX[N + vsIndices.indexOf(idx)]
+    else if (el.kind === 'L') current = iL.get(idx) ?? 0
+    else if (el.kind === 'C') {
+      const prev = samples[samples.length - 2]
+      const dtLast = samples[samples.length - 1].t - prev.t
+      const dv = (lastVNext[el.n1] - lastVNext[el.n2]) - (prev.v[el.n1] - prev.v[el.n2])
+      current = el.value * dv / dtLast
+    }
+    return { index: idx, kind: el.kind, label: el.label, current }
+  })
+
+  const storedFinalE = storedEnergy(lastVNext, iL)
+  const energy = { delivered, dissipated, storedFinal: storedFinalE, storedInitial, error: Math.abs(delivered - dissipated - (storedFinalE - storedInitial)) }
+
+  const fingerprint = exactHash({
+    netlist: { nodeCount: nl.nodeCount, elements: nl.elements.map(e => ({ kind: e.kind, n1: e.n1, n2: e.n2, value: e.value, waveform: e.waveform ?? null })) },
+    tEnd, dt: opts.dt, steps: samples.length - 1,
+    samples: samples.map(s => ({ t: s.t, v: s.v })),
+  })
+
+  return { samples, steps: samples.length - 1, dt: opts.dt, tEnd, maxResidual, branchCurrents, energy, fingerprint }
 }
 
 // ── Analytical references ─────────────────────────────────────────────────────────────────────────
@@ -271,6 +368,25 @@ export function rcDischargeAnalytical(v0: number, r: number, c: number, t: numbe
 /** RL step: i(t) = (V/R)·(1 − e^(−tR/L)). */
 export function rlStepAnalytical(v: number, r: number, l: number, t: number): number {
   return (v / r) * (1 - Math.exp(-t * r / l))
+}
+
+/**
+ * Series-RLC step: capacitor voltage of a V–R–L–C series loop, any damping regime. INDEPENDENT
+ * analytical reference for CP-025 P1 defect 8.
+ */
+export function rlcSeriesCapAnalytical(vin: number, r: number, l: number, c: number, t: number): number {
+  const alpha = r / (2 * l)
+  const omega0 = 1 / Math.sqrt(l * c)
+  if (alpha < omega0) {
+    const wd = Math.sqrt(omega0 * omega0 - alpha * alpha)
+    return vin * (1 - Math.exp(-alpha * t) * (Math.cos(wd * t) + (alpha / wd) * Math.sin(wd * t)))
+  }
+  if (alpha > omega0) {
+    const s = Math.sqrt(alpha * alpha - omega0 * omega0)
+    const s1 = -alpha + s, s2 = -alpha - s
+    return vin * (1 - (s2 * Math.exp(s1 * t) - s1 * Math.exp(s2 * t)) / (s2 - s1))
+  }
+  return vin * (1 - (1 + alpha * t) * Math.exp(-alpha * t))
 }
 
 // ── Convergence helper ────────────────────────────────────────────────────────────────────────────
