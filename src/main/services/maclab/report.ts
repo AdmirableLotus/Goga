@@ -24,6 +24,15 @@ import {
 /** Maximum total steps across all cases in a single stepVerify run (CP-026 P3 D6). */
 export const MAX_STEP_VERIFY_TOTAL = 500_000
 
+/**
+ * CP-027 P3: maximum total elements across all cases in ANY verifyMac run — enforced WITH AND
+ * WITHOUT step verification. The per-case MAX_DOT_LENGTH cap alone does not bound a run with a huge
+ * NUMBER of cases, so a caller could enumerate an unbounded aggregate workload by passing many
+ * max-length cases without ever asking for step verification. This aggregate bound closes that.
+ * It is ≥ MAX_DOT_LENGTH so a single maximal case is still accepted.
+ */
+export const MAX_VERIFY_TOTAL = 2_000_000
+
 
 export const MODEL_VERSION = '0.3.0'
 
@@ -35,6 +44,12 @@ export interface MacStepResult {
   modelValue: number; modelOverflow: boolean; modelSaturated: boolean
   refValue: number; refOverflow: boolean; refSaturated: boolean
   valueMatch: boolean; overflowMatch: boolean; saturatedMatch: boolean
+  /** CP-027 P3: CUMULATIVE (sticky) flags up to and including this step — once set they stay set, as
+   *  the hardware latch does. Verified independently for model and reference so a stickiness defect
+   *  (a flag that fails to latch, or latches spuriously) is caught at the step it occurs. */
+  modelOverflowSticky: boolean; modelSaturatedSticky: boolean
+  refOverflowSticky: boolean; refSaturatedSticky: boolean
+  stickyMatch: boolean
 }
 
 export interface MacCaseResult {
@@ -46,6 +61,10 @@ export interface MacCaseResult {
   valueMatch: boolean; overflowMatch: boolean; saturatedMatch: boolean
   /** Full per-step verification (populated when stepVerify is requested). */
   steps?: MacStepResult[]
+  /** CP-027 P3: true when every per-step comparison (value, flags, sticky flags) matched AND the
+   *  final cumulative sticky flags reconcile with the aggregate flags. Undefined when no step
+   *  verification was requested. An intermediate step mismatch drives this — and `match` — false. */
+  stepsMatch?: boolean
   match: boolean
 }
 
@@ -72,10 +91,15 @@ function caseRef(a: number[], b: number[], mode: OverflowMode): { value: number;
 function verifySteps(a: number[], b: number[], mode: OverflowMode): MacStepResult[] {
   let modelAcc = 0
   let refAcc = 0
+  // CP-027 P3: cumulative (sticky) flags — latched independently for model and reference.
+  let modelOvfSticky = false, modelSatSticky = false
+  let refOvfSticky = false, refSatSticky = false
   const steps: MacStepResult[] = []
   for (let i = 0; i < a.length; i++) {
     const modelR = accumulateInt32(modelAcc, int8Mul(a[i], b[i]), mode)
     const ref: StepRef = macStepRef(refAcc, a[i], b[i], mode)
+    modelOvfSticky ||= modelR.overflow; modelSatSticky ||= modelR.saturated
+    refOvfSticky ||= ref.expectedOverflow; refSatSticky ||= ref.expectedSaturated
     steps.push({
       index: i, a: a[i], b: b[i],
       modelValue: modelR.value, modelOverflow: modelR.overflow, modelSaturated: modelR.saturated,
@@ -83,6 +107,9 @@ function verifySteps(a: number[], b: number[], mode: OverflowMode): MacStepResul
       valueMatch: modelR.value === ref.expectedValue,
       overflowMatch: modelR.overflow === ref.expectedOverflow,
       saturatedMatch: modelR.saturated === ref.expectedSaturated,
+      modelOverflowSticky: modelOvfSticky, modelSaturatedSticky: modelSatSticky,
+      refOverflowSticky: refOvfSticky, refSaturatedSticky: refSatSticky,
+      stickyMatch: modelOvfSticky === refOvfSticky && modelSatSticky === refSatSticky,
     })
     modelAcc = modelR.value
     refAcc = ref.expectedValue
@@ -145,12 +172,23 @@ export function verifyMac(
     throw new Error(`overflow mode must be 'wrap' or 'saturate' (got ${String(mode)})`)
   if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at)))
     throw new Error(`invalid timestamp "${opts.at}"`)
-  // Validate all cases before running any.
+  // PASS 1 — cheap structural validation (array-ness, equal length, per-case MAX_DOT_LENGTH) and the
+  // aggregate-workload bound. This runs BEFORE the O(total-elements) integer scan so an excessive
+  // aggregate is rejected without first iterating millions of elements.
+  let totalElements = 0
   for (const c of cases) {
     if (!Array.isArray(c.a) || !Array.isArray(c.b) || c.a.length !== c.b.length)
       throw new Error(`case "${c.name}": a and b must be equal-length arrays`)
     if (c.a.length > MAX_DOT_LENGTH)
       throw new Error(`case "${c.name}": vector length ${c.a.length} exceeds MAX_DOT_LENGTH (${MAX_DOT_LENGTH})`)
+    totalElements += c.a.length
+  }
+  // CP-027 P3: bound the AGGREGATE workload across all cases — enforced WITH AND WITHOUT step
+  // verification, so a run with many max-length cases cannot enumerate an unbounded total.
+  if (totalElements > MAX_VERIFY_TOTAL)
+    throw new Error(`total verification work ${totalElements} exceeds MAX_VERIFY_TOTAL (${MAX_VERIFY_TOTAL})`)
+  // PASS 2 — per-element integer validation (bounded now that the aggregate is capped).
+  for (const c of cases) {
     for (let i = 0; i < c.a.length; i++) {
       if (typeof c.a[i] !== 'number' || !Number.isInteger(c.a[i]))
         throw new Error(`case "${c.name}" a[${i}]: must be an integer (got ${String(c.a[i])})`)
@@ -158,12 +196,9 @@ export function verifyMac(
         throw new Error(`case "${c.name}" b[${i}]: must be an integer (got ${String(c.b[i])})`)
     }
   }
-  // CP-026 P3 D6: bound aggregate step-verification work across all cases.
-  if (opts.stepVerify) {
-    const totalSteps = cases.reduce((a, c) => a + c.a.length, 0)
-    if (totalSteps > MAX_STEP_VERIFY_TOTAL)
-      throw new Error(`total step-verification work ${totalSteps} exceeds MAX_STEP_VERIFY_TOTAL (${MAX_STEP_VERIFY_TOTAL})`)
-  }
+  // CP-026 P3 D6: step verification is heavier, so it carries a stricter aggregate bound.
+  if (opts.stepVerify && totalElements > MAX_STEP_VERIFY_TOTAL)
+    throw new Error(`total step-verification work ${totalElements} exceeds MAX_STEP_VERIFY_TOTAL (${MAX_STEP_VERIFY_TOTAL})`)
   const rtlSupported = mode === 'wrap'
   const results: MacCaseResult[] = cases.map(c => {
     const m = dotProduct(c.a, c.b, mode)
@@ -172,13 +207,28 @@ export function verifyMac(
     const valueMatch = m.value === ref.value
     const overflowMatch = m.overflow === ref.overflow
     const saturatedMatch = m.saturated === ref.saturated
+    // CP-027 P3: the verdict must fold in EVERY per-step result. An intermediate step mismatch —
+    // value, instantaneous flag, OR cumulative sticky flag — makes the case (and so allMatch) fail,
+    // even if the final aggregate happens to agree. When steps are present, the final cumulative
+    // sticky flags must also reconcile with the aggregate flags (ties per-step evidence to the
+    // aggregate verdict so neither can silently disagree with the other).
+    let stepsMatch: boolean | undefined
+    if (steps) {
+      const perStep = steps.every(s => s.valueMatch && s.overflowMatch && s.saturatedMatch && s.stickyMatch)
+      const last = steps[steps.length - 1]
+      const reconciles = steps.length === 0 || (
+        last.modelOverflowSticky === m.overflow && last.modelSaturatedSticky === m.saturated &&
+        last.refOverflowSticky === ref.overflow && last.refSaturatedSticky === ref.saturated
+      )
+      stepsMatch = perStep && reconciles
+    }
     return {
       name: c.name, length: c.a.length, mode, rtlSupported,
       modelValue: m.value, modelOverflow: m.overflow, modelSaturated: m.saturated,
       referenceValue: ref.value, referenceOverflow: ref.overflow, referenceSaturated: ref.saturated,
       valueMatch, overflowMatch, saturatedMatch,
-      steps,
-      match: valueMatch && overflowMatch && saturatedMatch,
+      steps, stepsMatch,
+      match: valueMatch && overflowMatch && saturatedMatch && (stepsMatch ?? true),
     }
   })
   const report: MacVerificationReport = {
@@ -204,10 +254,13 @@ export function computeMacFingerprint(report: MacVerificationReport, cases: MacC
     // Bind the FULL input vectors so any difference anywhere produces a different fingerprint (D1).
     inputs: cases.map(c => ({ name: c.name, length: c.a.length, a: c.a, b: c.b })),
     cases: report.cases.map(c => ({
-      name: c.name, length: c.length,
+      name: c.name, length: c.length, rtlSupported: c.rtlSupported, mode: c.mode,
       modelValue: c.modelValue, modelOverflow: c.modelOverflow, modelSaturated: c.modelSaturated,
       referenceValue: c.referenceValue, referenceOverflow: c.referenceOverflow, referenceSaturated: c.referenceSaturated,
       valueMatch: c.valueMatch, overflowMatch: c.overflowMatch, saturatedMatch: c.saturatedMatch,
+      // CP-027 P3: bind the per-step verdict and the per-step sticky evidence too, so the fingerprint
+      // certifies the FULL verification (value, flags, sticky flags, reconciliation), not just finals.
+      stepsMatch: c.stepsMatch ?? null,
       match: c.match,
       // CP-025 P2 defect 4: ALL step-verification evidence is bound into the fingerprint.
       steps: (c.steps ?? []).map(s => ({
@@ -215,6 +268,9 @@ export function computeMacFingerprint(report: MacVerificationReport, cases: MacC
         modelValue: s.modelValue, modelOverflow: s.modelOverflow, modelSaturated: s.modelSaturated,
         refValue: s.refValue, refOverflow: s.refOverflow, refSaturated: s.refSaturated,
         valueMatch: s.valueMatch, overflowMatch: s.overflowMatch, saturatedMatch: s.saturatedMatch,
+        modelOverflowSticky: s.modelOverflowSticky, modelSaturatedSticky: s.modelSaturatedSticky,
+        refOverflowSticky: s.refOverflowSticky, refSaturatedSticky: s.refSaturatedSticky,
+        stickyMatch: s.stickyMatch,
       })),
     })),
     allMatch: report.allMatch,
