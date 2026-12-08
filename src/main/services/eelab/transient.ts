@@ -211,6 +211,19 @@ export function simulateTran(nl: TranNetlist, opts: TranOptions): TranResult {
   const size = N + nVs
   validateTranOptions(opts, N, size)
 
+  // CP-027 P2 D1: enforce the EVENT-EXPANDED step count and workload BEFORE building the grid, so a
+  // high-frequency pulse cannot allocate millions of edge events. The expanded count is computed
+  // ANALYTICALLY (ceil(tEnd/tPeriod) per pulse × 2 edges) — no event is allocated to count them.
+  let expandedSteps = Math.ceil(tEnd / opts.dt)
+  for (const el of nl.elements) {
+    if (el.waveform?.kind === 'pulse') expandedSteps += 2 * Math.max(0, Math.ceil(tEnd / el.waveform.tPeriod))
+  }
+  if (!Number.isFinite(expandedSteps) || expandedSteps > MAX_TRAN_STEPS)
+    throw new Error(`event-expanded step count ${expandedSteps} exceeds MAX_TRAN_STEPS (${MAX_TRAN_STEPS}); reduce pulse frequency, raise dt, or shorten tEnd`)
+  const expandedWork = expandedSteps * size * size * size
+  if (!Number.isFinite(expandedWork) || expandedWork > MAX_TRAN_WORK)
+    throw new Error(`event-expanded work ${expandedWork.toExponential(2)} (steps·size³) exceeds MAX_TRAN_WORK (${MAX_TRAN_WORK.toExponential(2)})`)
+
   // Waveform-event-aware time grid (CP-026 P2 D1):
   // Build the regular grid 0, dt, 2dt, … tEnd, then INSERT the exact rising and falling edges of
   // every pulse waveform so a short pulse that falls entirely between two regular samples is never
@@ -263,6 +276,10 @@ export function simulateTran(nl: TranNetlist, opts: TranOptions): TranResult {
 
   for (const tNext of times) {
     const dtStep = tNext - tPrev
+    // CP-027 P2 D2: because the grid includes every waveform edge, the source is CONSTANT over each
+    // step's interior. Evaluate waveforms at the step MIDPOINT — strictly inside one segment — so a
+    // rising/falling discontinuity is integrated on the correct side (not smeared by an endpoint).
+    const tMid = (tPrev + tNext) / 2
 
     const A: number[][] = Array.from({ length: size }, () => new Array<number>(size).fill(0))
     const b: number[] = new Array<number>(size).fill(0)
@@ -276,7 +293,7 @@ export function simulateTran(nl: TranNetlist, opts: TranOptions): TranResult {
       if (el.kind === 'R') {
         stampG(el.n1, el.n2, 1 / el.value)
       } else if (el.kind === 'I') {
-        const iVal = el.waveform ? evalWaveform(el.waveform, tNext) : el.value
+        const iVal = el.waveform ? evalWaveform(el.waveform, tMid) : el.value
         if (el.n1 > 0) b[el.n1 - 1] -= iVal
         if (el.n2 > 0) b[el.n2 - 1] += iVal
       } else if (el.kind === 'C') {
@@ -293,13 +310,20 @@ export function simulateTran(nl: TranNetlist, opts: TranOptions): TranResult {
         if (el.n2 > 0) b[el.n2 - 1] += iEq
       } else if (el.kind === 'V') {
         const vi = vsIndices.indexOf(idx)
-        const vVal = el.waveform ? evalWaveform(el.waveform, tNext) : el.value
+        const vVal = el.waveform ? evalWaveform(el.waveform, tMid) : el.value
         const row = N + vi
         if (el.n1 > 0) { A[el.n1 - 1][row] += 1; A[row][el.n1 - 1] += 1 }
         if (el.n2 > 0) { A[el.n2 - 1][row] -= 1; A[row][el.n2 - 1] -= 1 }
         b[row] = vVal
       }
     })
+
+    // CP-027 P2 D3: reject non-finite matrix/RHS entries BEFORE solving — a NaN/Inf stamp (e.g. from
+    // a degenerate component value) must fail loudly, not silently poison the solution.
+    for (let i = 0; i < size; i++) {
+      if (!Number.isFinite(b[i])) throw new Error(`non-finite RHS entry b[${i}] at t=${tNext.toExponential(3)}`)
+      for (let j = 0; j < size; j++) if (!Number.isFinite(A[i][j])) throw new Error(`non-finite matrix entry A[${i}][${j}] at t=${tNext.toExponential(3)}`)
+    }
 
     let x: number[]
     try {
@@ -328,8 +352,8 @@ export function simulateTran(nl: TranNetlist, opts: TranOptions): TranResult {
       if (el.kind === 'R') { const vd = vNext[el.n1] - vNext[el.n2]; dissipated += (vd * vd / el.value) * dtStep }
       // MNA sign convention (matches nodal.ts): the V-source branch variable is the NEGATIVE of the
       // delivered current, and a current source delivers I·(v_n2 − v_n1).
-      else if (el.kind === 'V') { const vi = vsIndices.indexOf(idx); const iBr = x[N + vi]; const vVal = el.waveform ? evalWaveform(el.waveform, tNext) : el.value; delivered += vVal * (-iBr) * dtStep }
-      else if (el.kind === 'I') { const iVal = el.waveform ? evalWaveform(el.waveform, tNext) : el.value; delivered += (vNext[el.n2] - vNext[el.n1]) * iVal * dtStep }
+      else if (el.kind === 'V') { const vi = vsIndices.indexOf(idx); const iBr = x[N + vi]; const vVal = el.waveform ? evalWaveform(el.waveform, tMid) : el.value; delivered += vVal * (-iBr) * dtStep }
+      else if (el.kind === 'I') { const iVal = el.waveform ? evalWaveform(el.waveform, tMid) : el.value; delivered += (vNext[el.n2] - vNext[el.n1]) * iVal * dtStep }
     })
 
     // Update inductor currents.
@@ -359,8 +383,19 @@ export function simulateTran(nl: TranNetlist, opts: TranOptions): TranResult {
     return { index: idx, kind: el.kind, label: el.label, current }
   })
 
+  // CP-027 P2 D3: every reported branch current must be finite — a NaN/Inf here means the derived
+  // output is not trustworthy and must be rejected, never returned or fingerprinted.
+  for (const bc of branchCurrents) {
+    if (!Number.isFinite(bc.current)) throw new Error(`non-finite branch current for element ${bc.index} (${bc.kind})`)
+  }
+
   const storedFinalE = storedEnergy(lastVNext, iL)
   const energy = { delivered, dissipated, storedFinal: storedFinalE, storedInitial, error: Math.abs(delivered - dissipated - (storedFinalE - storedInitial)) }
+  // CP-027 P2 D3: reject non-finite derived energy. An unbounded/NaN energy term is not a result.
+  for (const [k, v] of Object.entries(energy)) {
+    if (!Number.isFinite(v)) throw new Error(`non-finite derived energy (${k}=${v})`)
+  }
+  if (!Number.isFinite(maxResidual)) throw new Error(`non-finite maximum residual (${maxResidual})`)
 
   const fingerprint = exactHash({
     netlist: { nodeCount: nl.nodeCount, elements: nl.elements.map(e => ({ kind: e.kind, n1: e.n1, n2: e.n2, value: e.value, waveform: e.waveform ?? null })) },
@@ -370,6 +405,9 @@ export function simulateTran(nl: TranNetlist, opts: TranOptions): TranResult {
     initialCurrents: opts.initialCurrents ? [...opts.initialCurrents.entries()].sort((a, b) => a[0] - b[0]) : null,
     samples: samples.map(s => ({ t: s.t, v: s.v })),
     branchCurrents: branchCurrents.map(b => ({ index: b.index, kind: b.kind, current: b.current })),
+    // CP-027 P2 D7: bind the derived energy balance and worst-case residual so a fingerprint match
+    // certifies the full reproducible result, not just the sampled node voltages.
+    energy, maxResidual,
   })
 
   return { samples, steps: samples.length - 1, dt: opts.dt, tEnd, maxResidual, branchCurrents, energy, fingerprint }

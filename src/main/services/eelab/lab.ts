@@ -102,12 +102,19 @@ export function computeSimFingerprint<P>(report: SimulationReport<P>, input: unk
   })
 }
 
-/** Run a REGISTERED simulation module over its input and capture a reproducible report. */
-export function runSimulation<I, P>(module: SimModule<I, P>, input: I, opts: { id?: string; at?: string; tolerance?: number } = {}): SimulationReport<P> {
+/**
+ * Run a REGISTERED simulation module over its input and capture a reproducible report.
+ *
+ * CP-027 P2 D5: acceptance is judged against the MODULE's fixed tolerance only. There is no
+ * caller-supplied tolerance override — a caller cannot widen the acceptance band to force `ok=true`
+ * on a result the module would reject. The tolerance is a property of the trusted module, not of the
+ * call site.
+ */
+export function runSimulation<I, P>(module: SimModule<I, P>, input: I, opts: { id?: string; at?: string } = {}): SimulationReport<P> {
   if (!isTrusted(module)) throw new Error(`refusing to run sim module "${module?.kind ?? '?'}": it is not a registered, trusted module`)
   if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at))) throw new Error(`invalid simulation timestamp "${opts.at}"`)
   const { payload, error } = module.simulate(input)
-  const tolerance = opts.tolerance ?? module.tolerance
+  const tolerance = module.tolerance
   if (!Number.isFinite(tolerance) || tolerance < 0) throw new Error(`tolerance must be a non-negative finite number (got ${tolerance})`)
   const report: SimulationReport<P> = {
     id: newId(opts.id),
@@ -136,7 +143,7 @@ export function reproduceSimulation<I, P>(report: SimulationReport<P>, module: S
     reasons.push('the report does not match its own fingerprint — it was altered after it was recorded (tampering)')
   }
   let fresh: SimulationReport<P>
-  try { fresh = runSimulation(module, input, { tolerance: report.tolerance }) } catch (err) {
+  try { fresh = runSimulation(module, input) } catch (err) {
     return { reproducible: false, reasons: [...reasons, `re-running failed: ${err instanceof Error ? err.message : String(err)}`] }
   }
   if (fresh.reportFingerprint !== report.reportFingerprint) reasons.push('re-running the simulation produced a different report (fingerprint mismatch)')
