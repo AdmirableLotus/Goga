@@ -219,8 +219,23 @@ export interface Containment {
   run(cmd: string, cwd: string, timeoutMs: number, signal?: AbortSignal): Promise<{ code: number; out: string }>
 }
 
+/** The distinct prerequisite states for the T-091 sandbox, in dependency order (CP-025 P3). */
+export type DockerSandboxStatus =
+  | 'ready'
+  | 'docker-not-installed'
+  | 'docker-daemon-stopped'
+  | 'image-missing'
+  | 'volume-missing'
+  | 'config-missing'
+  | 'config-invalid'
+  | 'not-accepted'
+
 export interface DockerSandboxProbe {
-  /** True when Docker is installed and responding. */
+  /** True when the `docker` binary is installed (on PATH), regardless of the daemon. */
+  dockerInstalled: boolean
+  /** True when the Docker daemon is running (`docker info` succeeds). */
+  daemonRunning: boolean
+  /** True when Docker is installed AND the daemon is running (dockerInstalled && daemonRunning). */
   dockerAvailable: boolean
   /** True when the sandbox image is built and present. */
   imagePresent: boolean
@@ -228,8 +243,12 @@ export interface DockerSandboxProbe {
   volumePresent: boolean
   /** True when GOGA_SELFDEV_SANDBOX_CMD is set. */
   cmdConfigured: boolean
+  /** True when the configured command looks like a real containment wrapper (docker run, no network). */
+  configValid: boolean
   /** True when GOGA_SELFDEV_ACCEPTED is set to '1'. */
   accepted: boolean
+  /** The single distinct state — which prerequisite is missing/invalid, or 'ready'. */
+  status: DockerSandboxStatus
   /** The exact next step the owner must take, or null when everything is ready. */
   nextStep: string | null
 }
@@ -242,41 +261,73 @@ const SANDBOX_VOLUME = 'goga-selfdev-sandbox-modules'
  * Never throws — a missing tool or failed command is a blocker to report, not an error.
  */
 export function probeDockerSandbox(): DockerSandboxProbe {
-  let dockerAvailable = false
+  // Distinguish NOT INSTALLED (binary absent) from DAEMON STOPPED (binary present, `docker info`
+  // fails) — the old single `docker info` try/catch collapsed the two (CP-025 P3 defect 2).
+  let dockerInstalled = false
+  let daemonRunning   = false
   let imagePresent    = false
   let volumePresent   = false
 
   try {
-    execFileSync('docker', ['info'], { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'pipe'] })
-    dockerAvailable = true
-  } catch { /* Docker absent or not running */ }
+    execFileSync('docker', ['--version'], { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'pipe'] })
+    dockerInstalled = true
+  } catch (err) {
+    // ENOENT ⇒ the binary is not on PATH (not installed); any other failure means it exists.
+    dockerInstalled = (err as NodeJS.ErrnoException)?.code !== 'ENOENT'
+  }
 
-  if (dockerAvailable) {
+  if (dockerInstalled) {
+    try {
+      execFileSync('docker', ['info'], { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'pipe'] })
+      daemonRunning = true
+    } catch { /* daemon not running */ }
+  }
+
+  if (daemonRunning) {
     try {
       const out = execFileSync('docker', ['image', 'inspect', SANDBOX_IMAGE], { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'pipe'] })
       imagePresent = out.trim().length > 2
     } catch { /* image not built */ }
-
     try {
       const out = execFileSync('docker', ['volume', 'inspect', SANDBOX_VOLUME], { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'pipe'] })
       volumePresent = out.trim().length > 2
     } catch { /* volume not created */ }
   }
 
-  const cmdConfigured = (process.env.GOGA_SELFDEV_SANDBOX_CMD ?? '').trim().length > 0
-  const accepted      = (process.env.GOGA_SELFDEV_ACCEPTED ?? '').trim() === '1'
+  return classifyDockerSandbox({
+    dockerInstalled, daemonRunning, imagePresent, volumePresent,
+    cmd: process.env.GOGA_SELFDEV_SANDBOX_CMD ?? '',
+    accepted: (process.env.GOGA_SELFDEV_ACCEPTED ?? '').trim() === '1',
+  })
+}
 
+/**
+ * Pure classifier for the sandbox prerequisites (CP-025 P3 defect 3 — each state testable in
+ * isolation). Given the probed booleans and the configured command, returns the single distinct
+ * status and the exact next step. A valid containment wrapper runs a container with NO network; a
+ * bare/malformed command that would run model code uncontained is an INVALID configuration.
+ */
+export function classifyDockerSandbox(input: {
+  dockerInstalled: boolean; daemonRunning: boolean; imagePresent: boolean; volumePresent: boolean; cmd: string; accepted: boolean
+}): DockerSandboxProbe {
+  const { dockerInstalled, daemonRunning, imagePresent, volumePresent, accepted } = input
+  const cmd = (input.cmd ?? '').trim()
+  const dockerAvailable = dockerInstalled && daemonRunning
+  const cmdConfigured = cmd.length > 0
+  const configValid = cmdConfigured && /\bdocker\s+run\b/.test(cmd) && /--network[= ]none/.test(cmd)
+
+  let status: DockerSandboxStatus
   let nextStep: string | null = null
-  if (!dockerAvailable)
-    nextStep = 'Install Docker Desktop and start it, then run: scripts/selfdev-sandbox.sh build'
-  else if (!imagePresent || !volumePresent)
-    nextStep = 'Build the sandbox image: scripts/selfdev-sandbox.sh build'
-  else if (!cmdConfigured)
-    nextStep = 'Export the sandbox command: eval $(scripts/selfdev-sandbox.sh print)'
-  else if (!accepted)
-    nextStep = 'After a successful live run, set GOGA_SELFDEV_ACCEPTED=1 to enable installation'
+  if (!dockerInstalled) { status = 'docker-not-installed'; nextStep = 'Install Docker Desktop, then run: scripts/selfdev-sandbox.sh build' }
+  else if (!daemonRunning) { status = 'docker-daemon-stopped'; nextStep = 'Start the Docker daemon (Docker Desktop), then run: scripts/selfdev-sandbox.sh build' }
+  else if (!imagePresent) { status = 'image-missing'; nextStep = 'Build the sandbox image: scripts/selfdev-sandbox.sh build' }
+  else if (!volumePresent) { status = 'volume-missing'; nextStep = 'Create the dependency volume: scripts/selfdev-sandbox.sh build' }
+  else if (!cmdConfigured) { status = 'config-missing'; nextStep = 'Export the sandbox command: eval "$(scripts/selfdev-sandbox.sh print)"' }
+  else if (!configValid) { status = 'config-invalid'; nextStep = 'GOGA_SELFDEV_SANDBOX_CMD is not a no-network container wrapper; re-export with: eval "$(scripts/selfdev-sandbox.sh print)"' }
+  else if (!accepted) { status = 'not-accepted'; nextStep = 'After a genuine verified live run, set GOGA_SELFDEV_ACCEPTED=1 to enable installation' }
+  else status = 'ready'
 
-  return { dockerAvailable, imagePresent, volumePresent, cmdConfigured, accepted, nextStep }
+  return { dockerInstalled, daemonRunning, dockerAvailable, imagePresent, volumePresent, cmdConfigured, configValid, accepted, status, nextStep }
 }
 
 /**

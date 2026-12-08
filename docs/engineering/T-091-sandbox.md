@@ -65,3 +65,19 @@ result independently reviewed before any acceptance.
 - The wrapper trusts the owner's Docker daemon to isolate as configured; the loop requires a wrapper
   be declared but cannot itself verify the daemon's strength (documented limitation).
 - W-01 stays frozen at `760763f`; nothing here is merged to main or deployed.
+
+## CP-025 P3 corrections
+
+- **Eval-safe setup command.** `scripts/selfdev-sandbox.sh print` now writes ONLY the `export
+  GOGA_SELFDEV_SANDBOX_CMD=…` line to stdout (human notes go to stderr), so both
+  `eval "$(… print)"` and the unquoted `eval $(… print)` set the variable. Previously the leading
+  `#` comment lines, under an unquoted substitution, turned the whole thing into a comment and the
+  variable was silently never set.
+- **Distinct prerequisite states.** `probeDockerSandbox()` / `classifyDockerSandbox()` now return a
+  `status` that distinguishes *docker-not-installed*, *docker-daemon-stopped*, *image-missing*,
+  *volume-missing*, *config-missing*, *config-invalid* (a command that is not a no-network container
+  wrapper) and *not-accepted*, each with its own `nextStep`. `classifyDockerSandbox` is pure, so each
+  state is tested in isolation.
+- **No false T-091 pass.** `ready` requires a valid no-network containment wrapper AND recorded
+  acceptance; on this host (no Docker) the status is `docker-not-installed` and acceptance stays
+  unset, so the genuine verified run is reported as blocked, never passed.

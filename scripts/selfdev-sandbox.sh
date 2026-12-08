@@ -42,9 +42,15 @@ case "${1:-check}" in
     if have_docker && docker image inspect "$IMAGE" >/dev/null 2>&1; then echo "Image $IMAGE: present"; else echo "Image $IMAGE: not built (run: scripts/selfdev-sandbox.sh build)"; fi
     ;;
   print)
-    echo "# Export this, then run the live lab; the loop will execute model code inside the container:"
+    # STDOUT carries ONLY the export line, so `eval $(... print)` works whether or not the command
+    # substitution is quoted. The previous version printed leading `#` comment lines on stdout; with
+    # an UNQUOTED $() the newlines collapse and the leading `#` turned the whole thing into a comment,
+    # so the variable was never set (CP-025 P3 defect 1). Human notes now go to STDERR.
+    {
+      echo "# Export this, then run the live lab; the loop executes model code inside the container."
+      echo "# GOGA_SELFDEV_ACCEPTED stays UNSET — acceptance is a separate owner decision."
+    } >&2
     echo "export GOGA_SELFDEV_SANDBOX_CMD='$(wrapper_cmd)'"
-    echo "# GOGA_SELFDEV_ACCEPTED stays UNSET — acceptance is a separate owner decision."
     ;;
   *) echo "usage: $0 {build|check|print}" >&2; exit 1 ;;
 esac
