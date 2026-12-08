@@ -1,9 +1,9 @@
 import crypto from 'crypto'
 import { exactHash } from '../seclab/evidence'
 import {
-  dotProduct, exactDotProductBigInt, bigIntWrapInt32, bigIntSaturateInt32, macStepRef,
+  dotProduct, referenceDotProduct, macStepRef,
   int8Mul, accumulateInt32,
-  INT8_MIN, INT8_MAX, INT32_MIN, INT32_MAX, MAX_DOT_LENGTH,
+  INT8_MIN, INT8_MAX, MAX_DOT_LENGTH,
   type OverflowMode, type StepRef,
 } from './mac'
 
@@ -50,28 +50,29 @@ export interface MacVerificationReport {
   id: string; at: string; mode: OverflowMode; modelVersion: string
   /** True when this mode is directly implemented in the RTL (wrap only). */
   rtlSupported: boolean
+  /** Whether per-step verification was requested — a recorded SETTING, replayed on reproduction. */
+  stepVerify: boolean
   cases: MacCaseResult[]
   allMatch: boolean
-  /** Fingerprint binding: mode, modelVersion, input vectors, config, per-case flag results. */
+  /** Fingerprint binding: mode, modelVersion, stepVerify, input vectors, config, per-case AND
+   *  per-STEP results (CP-025 P2 defect 4). */
   fingerprint: string
 }
 
-/** The independent per-case reference: exact BigInt → mode fold, plus overflow/saturation flags. */
+/** The independent per-case reference: STEPWISE fold (CP-025 P2), correct for wrap and saturate. */
 function caseRef(a: number[], b: number[], mode: OverflowMode): { value: number; overflow: boolean; saturated: boolean } {
-  const exact = exactDotProductBigInt(a, b)
-  const overflows = exact > BigInt(INT32_MAX) || exact < BigInt(INT32_MIN)
-  if (mode === 'saturate') return { value: bigIntSaturateInt32(exact), overflow: overflows, saturated: overflows }
-  return { value: bigIntWrapInt32(exact), overflow: overflows, saturated: false }
+  return referenceDotProduct(a, b, mode)
 }
 
-/** Per-step verification: run the model step-by-step and compare each step against the BigInt reference. */
+/** Per-step verification: run the model step-by-step and compare each step against the independent
+ *  reference, which folds from the PREVIOUS FOLDED value every step (not a never-folded exact sum). */
 function verifySteps(a: number[], b: number[], mode: OverflowMode): MacStepResult[] {
   let modelAcc = 0
-  let refExact = 0n
+  let refAcc = 0
   const steps: MacStepResult[] = []
   for (let i = 0; i < a.length; i++) {
     const modelR = accumulateInt32(modelAcc, int8Mul(a[i], b[i]), mode)
-    const ref: StepRef = macStepRef(refExact, a[i], b[i], mode)
+    const ref: StepRef = macStepRef(refAcc, a[i], b[i], mode)
     steps.push({
       index: i, a: a[i], b: b[i],
       modelValue: modelR.value, modelOverflow: modelR.overflow, modelSaturated: modelR.saturated,
@@ -81,7 +82,7 @@ function verifySteps(a: number[], b: number[], mode: OverflowMode): MacStepResul
       saturatedMatch: modelR.saturated === ref.expectedSaturated,
     })
     modelAcc = modelR.value
-    refExact = ref.exactBigInt
+    refAcc = ref.expectedValue
   }
   return steps
 }
@@ -175,6 +176,7 @@ export function verifyMac(
     id: newId(opts.id),
     at: (opts.at !== undefined ? new Date(opts.at) : new Date()).toISOString(),
     mode, modelVersion: MODEL_VERSION, rtlSupported,
+    stepVerify: !!opts.stepVerify,
     cases: results,
     allMatch: results.every(r => r.match),
     fingerprint: '',
@@ -189,6 +191,7 @@ export function computeMacFingerprint(report: MacVerificationReport, cases: MacC
     mode: report.mode,
     modelVersion: report.modelVersion,
     rtlSupported: report.rtlSupported,
+    stepVerify: report.stepVerify,
     // Bind the FULL input vectors so any difference anywhere produces a different fingerprint (D1).
     inputs: cases.map(c => ({ name: c.name, length: c.a.length, a: c.a, b: c.b })),
     cases: report.cases.map(c => ({
@@ -197,6 +200,13 @@ export function computeMacFingerprint(report: MacVerificationReport, cases: MacC
       referenceValue: c.referenceValue, referenceOverflow: c.referenceOverflow, referenceSaturated: c.referenceSaturated,
       valueMatch: c.valueMatch, overflowMatch: c.overflowMatch, saturatedMatch: c.saturatedMatch,
       match: c.match,
+      // CP-025 P2 defect 4: ALL step-verification evidence is bound into the fingerprint.
+      steps: (c.steps ?? []).map(s => ({
+        index: s.index, a: s.a, b: s.b,
+        modelValue: s.modelValue, modelOverflow: s.modelOverflow, modelSaturated: s.modelSaturated,
+        refValue: s.refValue, refOverflow: s.refOverflow, refSaturated: s.refSaturated,
+        valueMatch: s.valueMatch, overflowMatch: s.overflowMatch, saturatedMatch: s.saturatedMatch,
+      })),
     })),
     allMatch: report.allMatch,
   })
@@ -210,7 +220,8 @@ export function reproduceMac(
   const reasons: string[] = []
   if (computeMacFingerprint(report, cases) !== report.fingerprint)
     reasons.push('the report does not match its own fingerprint — it was altered after it was recorded (tampering)')
-  const fresh = verifyMac(cases, report.mode, { at: report.at })
+  // CP-025 P2 defect 5: reproduce with the ORIGINAL verification settings (mode AND stepVerify).
+  const fresh = verifyMac(cases, report.mode, { at: report.at, stepVerify: report.stepVerify })
   if (fresh.fingerprint !== report.fingerprint)
     reasons.push('re-running the verification produced a different fingerprint — it does not reproduce')
   return { reproducible: reasons.length === 0, reasons }

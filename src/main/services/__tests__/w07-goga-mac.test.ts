@@ -82,23 +82,24 @@ describe('W-07 INT8 multiply and INT32 accumulation', () => {
 describe('W-07 per-step BigInt saturation reference (CP-023)', () => {
   it('macStepRef returns correct expected value, overflow and saturated flags for wrap', () => {
     // No overflow: acc=0, a=10, b=10 → exact=100, no overflow.
-    const r1 = macStepRef(0n, 10, 10, 'wrap')
+    // CP-025 P2: accRef is the previous FOLDED accumulator (a number), not an exact running BigInt.
+    const r1 = macStepRef(0, 10, 10, 'wrap')
     expect(r1.exactBigInt).toBe(100n)
     expect(r1.expectedValue).toBe(100)
     expect(r1.expectedOverflow).toBe(false)
     expect(r1.expectedSaturated).toBe(false)
 
     // Overflow: acc near INT32_MAX, push over.
-    const nearMax = BigInt(INT32_MAX) - 100n
+    const nearMax = INT32_MAX - 100
     const r2 = macStepRef(nearMax, 127, 127, 'wrap')
-    expect(r2.exactBigInt).toBe(nearMax + 16129n)
+    expect(r2.exactBigInt).toBe(BigInt(nearMax) + 16129n)
     expect(r2.expectedOverflow).toBe(true)
     expect(r2.expectedSaturated).toBe(false)
     expect(r2.expectedValue).toBe(bigIntWrapInt32(r2.exactBigInt))
   })
 
   it('macStepRef returns correct saturation flags for saturate mode', () => {
-    const nearMax = BigInt(INT32_MAX) - 100n
+    const nearMax = INT32_MAX - 100
     const r = macStepRef(nearMax, 127, 127, 'saturate')
     expect(r.expectedOverflow).toBe(true)
     expect(r.expectedSaturated).toBe(true)

@@ -1,4 +1,7 @@
 import { execFileSync } from 'child_process'
+import fs from 'fs'
+import os from 'os'
+import path from 'path'
 
 /**
  * W-07 RTL toolchain probe — checks for Icarus Verilog, Verilator and Yosys.
@@ -68,5 +71,39 @@ export function probeRtlToolchain(): RtlToolchainReport {
       '  Yosys (synthesis):        apt install yosys      /  brew install yosys',
       'Then run: iverilog -g2012 -o goga_mac_tb goga_mac.sv goga_mac_tb.sv && vvp goga_mac_tb',
     ].join('\n'),
+  }
+}
+
+export interface RtlSimResult {
+  /** True ONLY when a real simulator compiled and executed the testbench. */
+  ran: boolean
+  /** True ONLY when the executed testbench reported PASS (never set without a real run). */
+  passed: boolean
+  output: string
+  /** Non-null when the simulation could not run or did not pass. */
+  blocker: string | null
+}
+
+/**
+ * Prepare and run the RTL testbench DETERMINISTICALLY using an available isolated toolchain
+ * (Icarus Verilog). iverilog/vvp are deterministic given fixed sources, so repeated runs match.
+ *
+ * CP-025 P2: this NEVER claims RTL verification without a real simulator pass. When no simulator is
+ * present it returns { ran:false, passed:false } with the blocker; it does not fabricate a result.
+ */
+export function runRtlSimulation(rtlDir: string = __dirname): RtlSimResult {
+  const tc = probeRtlToolchain()
+  if (!tc.simulatorAvailable) return { ran: false, passed: false, output: '', blocker: tc.blockerMessage }
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-mac-rtl-'))
+  try {
+    const outBin = path.join(tmp, 'goga_mac_tb.vvp')
+    execFileSync('iverilog', ['-g2012', '-o', outBin, path.join(rtlDir, 'goga_mac.sv'), path.join(rtlDir, 'goga_mac_tb.sv')], { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'] })
+    const sim = execFileSync('vvp', [outBin], { encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'] })
+    const passed = /\bPASS\b/.test(sim) && !/\b(FAIL|MISMATCH|ERROR)\b/i.test(sim)
+    return { ran: true, passed, output: sim.trim(), blocker: passed ? null : 'RTL testbench did not report PASS (mismatch or error)' }
+  } catch (err) {
+    return { ran: false, passed: false, output: '', blocker: `RTL simulation failed to run: ${err instanceof Error ? err.message : String(err)}` }
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
   }
 }

@@ -72,6 +72,9 @@ export function accumulateInt32(acc: number, addend: number, mode: OverflowMode 
   if (arguments.length >= 3) assertMode(arguments[2])
   // D4: validate acc is an integer in INT32 range (not just a/b in macStep).
   assertInt('acc', acc, INT32_MIN, INT32_MAX)
+  // CP-025 P2: reject a fractional / non-finite addend (the previous code validated only `acc`).
+  if (typeof addend !== 'number' || !Number.isInteger(addend))
+    throw new Error(`addend must be an integer (got ${String(addend)})`)
   const exact = acc + addend
   if (exact >= INT32_MIN && exact <= INT32_MAX) return { value: exact, overflow: false, saturated: false }
   if (mode === 'saturate') return { value: exact > INT32_MAX ? INT32_MAX : INT32_MIN, overflow: true, saturated: true }
@@ -125,31 +128,43 @@ export function bigIntSaturateInt32(x: bigint): number {
   return Number(x)
 }
 
-/** Per-step independent reference for a single MAC accumulation step (BigInt, no overflow).
- *  Returns the expected value AND whether overflow/saturation should be flagged for this step. */
+/** Per-step independent reference for a single MAC accumulation step (BigInt).
+ *
+ * CP-025 P2: the reference folds (wraps/saturates) at EVERY step, starting from the PREVIOUS FOLDED
+ * accumulator — exactly as the hardware/model does — not from a never-folded exact running sum.
+ * Saturation is not associative, so the old "accumulate exactly, fold once at the end" reference was
+ * wrong for saturate; this is correct for both modes while staying independent (BigInt product + an
+ * independent fold). `accRef` is the previous step's folded reference accumulator (INT32).
+ */
 export interface StepRef {
+  /** This step's exact BigInt sum: (previous FOLDED acc) + product. */
   exactBigInt: bigint
   expectedValue: number
   expectedOverflow: boolean
   expectedSaturated: boolean
 }
-export function macStepRef(accExact: bigint, a: number, b: number, mode: OverflowMode): StepRef {
+export function macStepRef(accRef: number, a: number, b: number, mode: OverflowMode): StepRef {
   assertMode(mode)
+  assertInt('accRef', accRef, INT32_MIN, INT32_MAX)
   const prod = BigInt(assertInt('a', a, INT8_MIN, INT8_MAX)) * BigInt(assertInt('b', b, INT8_MIN, INT8_MAX))
-  const exactBigInt = accExact + prod
+  const exactBigInt = BigInt(accRef) + prod
   const overflows = exactBigInt > BigInt(INT32_MAX) || exactBigInt < BigInt(INT32_MIN)
   if (mode === 'saturate') {
-    return {
-      exactBigInt,
-      expectedValue: bigIntSaturateInt32(exactBigInt),
-      expectedOverflow: overflows,
-      expectedSaturated: overflows,
-    }
+    return { exactBigInt, expectedValue: bigIntSaturateInt32(exactBigInt), expectedOverflow: overflows, expectedSaturated: overflows }
   }
-  return {
-    exactBigInt,
-    expectedValue: bigIntWrapInt32(exactBigInt),
-    expectedOverflow: overflows,
-    expectedSaturated: false,
+  return { exactBigInt, expectedValue: bigIntWrapInt32(exactBigInt), expectedOverflow: overflows, expectedSaturated: false }
+}
+
+/** The INDEPENDENT stepwise dot-product reference: fold at EVERY step from the previous folded value
+ *  (CP-025 P2). Correct for both wrap and saturate; flags are sticky across steps. */
+export function referenceDotProduct(a: number[], b: number[], mode: OverflowMode): { value: number; overflow: boolean; saturated: boolean } {
+  assertMode(mode)
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) throw new Error('referenceDotProduct needs two equal-length arrays')
+  if (a.length > MAX_DOT_LENGTH) throw new Error(`vector length ${a.length} exceeds MAX_DOT_LENGTH (${MAX_DOT_LENGTH})`)
+  let acc = 0, overflow = false, saturated = false
+  for (let i = 0; i < a.length; i++) {
+    const r = macStepRef(acc, a[i], b[i], mode)
+    acc = r.expectedValue; overflow ||= r.expectedOverflow; saturated ||= r.expectedSaturated
   }
+  return { value: acc, overflow, saturated }
 }
