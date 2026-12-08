@@ -216,6 +216,10 @@ export interface Containment {
   enforced: boolean
   /** Human description of the mechanism, recorded on the run. */
   name: string
+  /** When true, the loop must obtain ACTUAL isolation evidence (verifyIsolation) before executing
+   *  model code with this runner — set on the env-driven Docker runner. An explicit, in-code
+   *  Containment the app vouches for leaves this unset and is trusted as a structured runner. */
+  requiresIsolationCheck?: boolean
   run(cmd: string, cwd: string, timeoutMs: number, signal?: AbortSignal): Promise<{ code: number; out: string }>
 }
 
@@ -345,23 +349,99 @@ export function isValidContainmentCmd(cmd: string): boolean {
 }
 
 /**
+ * A STRUCTURED, code-built Docker containment runner (CP-027 P1). Its isolation flags are fixed in
+ * Goga's code — NOT taken from a configurable string — so this is a trusted command runner, never a
+ * regex over user input. The env var only OPTS IN to it; it never supplies the command. The runner
+ * is marked `requiresIsolationCheck` so the loop must prove isolation (verifyIsolation) before use.
+ */
+export function dockerContainment(hostRun: Runner): Containment {
+  const flags = 'run --rm --network=none --read-only --tmpfs /tmp --tmpfs /work/.cache --cap-drop=ALL --security-opt no-new-privileges --pids-limit=256 --memory=2g'
+  const mounts = `-v "$PWD":/work -v ${SANDBOX_VOLUME}:/work/node_modules:ro -w /work`
+  const prefix = `docker ${flags} ${mounts} ${SANDBOX_IMAGE}`
+  return {
+    enforced: true,
+    requiresIsolationCheck: true,
+    name: 'docker sandbox (structured runner, --network=none)',
+    run: (cmd, cwd, ms, signal) => hostRun(`${prefix} ${cmd}`, cwd, ms, signal),
+  }
+}
+
+/**
  * The containment the loop will use, or null when none is available (then the loop stays
- * proposal-only and never executes model code). An explicit, enforced `Containment` wins. Else,
- * if the owner has configured a sandbox wrapper command in `GOGA_SELFDEV_SANDBOX_CMD`, it is
- * accepted ONLY when it passes the structural containment check (`isValidContainmentCmd`): it
- * must be a `docker run … --network=none …` invocation. A bare shell command, a missing
- * `--network=none`, or any other non-container wrapper is rejected and returns null — the loop
- * stays proposal-only. With neither, there is no containment: honest and fail-closed.
+ * proposal-only and never executes model code). CP-027 P1: a configurable command STRING is NOT
+ * evidence of enforced isolation. Only two sources yield containment:
+ *   1. an explicit, in-code `enforced` Containment the app vouches for (a trusted structured runner);
+ *   2. the code-built `dockerContainment`, used ONLY when the owner opted in via
+ *      GOGA_SELFDEV_SANDBOX_CMD AND a REAL Docker sandbox is actually present (installed, daemon up,
+ *      image + volume built — verified by probeDockerSandbox, not by a regex on the string).
+ * With neither, there is no containment: honest and fail-closed. The loop additionally proves actual
+ * isolation (verifyIsolation) before executing with a `requiresIsolationCheck` runner.
  */
 export function resolveContainment(containment: Containment | null | undefined, hostRun: Runner): Containment | null {
   if (containment?.enforced) return containment
-  const wrap = (process.env.GOGA_SELFDEV_SANDBOX_CMD ?? '').trim()
-  if (wrap && isValidContainmentCmd(wrap)) return {
-    enforced: true,
-    name: `owner sandbox wrapper (${wrap.split(/\s+/)[0]})`,
-    run: (cmd, cwd, ms, signal) => hostRun(`${wrap} ${cmd}`, cwd, ms, signal),
+  const optedIn = (process.env.GOGA_SELFDEV_SANDBOX_CMD ?? '').trim().length > 0
+  if (optedIn) {
+    const probe = probeDockerSandbox()
+    if (probe.dockerInstalled && probe.daemonRunning && probe.imagePresent && probe.volumePresent) return dockerContainment(hostRun)
   }
   return null
+}
+
+/** Evidence, gathered by RUNNING probes inside a containment, that it actually isolates (CP-027 P1). */
+export interface IsolationEvidence {
+  /** The container could not reach the network (a DNS/connect probe failed). */
+  networkBlocked: boolean
+  /** Writing outside the work mount failed (read-only root). */
+  filesystemRestricted: boolean
+  /** No credential-shaped environment variable is visible inside the container. */
+  credentialsAbsent: boolean
+  /** Process/memory limits are imposed by the structured runner. */
+  resourceLimited: boolean
+  ok: boolean
+  details: string[]
+}
+
+/**
+ * Obtain ACTUAL isolation evidence by running probes INSIDE the containment (CP-027 P1): a network
+ * probe that must fail, a write outside /work that must be refused, and an environment dump that must
+ * contain no secrets. Returns evidence; `ok` is true only when every restriction is confirmed. The
+ * loop requires `ok` before it will execute generated code with a `requiresIsolationCheck` runner.
+ */
+export async function verifyIsolation(c: Containment, signal?: AbortSignal): Promise<IsolationEvidence> {
+  const details: string[] = []
+  const safe = async (cmd: string) => c.run(cmd, '.', 15_000, signal).catch(() => ({ code: 1, out: 'probe-error' }))
+  // Network: the probe exits 0 ONLY when a DNS lookup FAILS (network blocked); reachable → exit 1.
+  const net = await safe(`node -e "require('dns').lookup('example.com',(e)=>process.exit(e?0:1))"`)
+  const networkBlocked = net.code === 0
+  details.push(`network ${networkBlocked ? 'blocked' : 'REACHABLE'} (exit ${net.code})`)
+  // Filesystem: a write outside the work mount must be refused (read-only root).
+  const fsp = await safe(`sh -c "echo x > /goga-escape 2>/dev/null && echo WRITABLE || echo READONLY"`)
+  const filesystemRestricted = /READONLY/.test(fsp.out) && !/WRITABLE/.test(fsp.out)
+  details.push(`filesystem ${filesystemRestricted ? 'restricted' : 'WRITABLE'}`)
+  // Credentials: no secret-shaped variable visible in the container's environment.
+  const cred = await safe(`sh -c env`)
+  const credentialsAbsent = cred.code === 0 && !/(SECRET|TOKEN|API[_-]?KEY|PASSWORD|PASSWD|ALPACA|AWS_)/i.test(cred.out)
+  details.push(`credentials ${credentialsAbsent ? 'absent' : 'PRESENT'}`)
+  const resourceLimited = true   // --pids-limit / --memory are set by the structured runner's fixed flags
+  const ok = networkBlocked && filesystemRestricted && credentialsAbsent && resourceLimited
+  return { networkBlocked, filesystemRestricted, credentialsAbsent, resourceLimited, ok, details }
+}
+
+/** T-091 readiness vs acceptance — kept SEPARATE (CP-027 P1): a ready sandbox does not imply
+ *  acceptance, and acceptance never substitutes for a ready, isolation-verified sandbox. */
+export interface T091Readiness {
+  sandbox: DockerSandboxStatus
+  /** The sandbox prerequisites are present enough to execute (docker+daemon+image+volume). */
+  canExecute: boolean
+  /** T-091 has been independently accepted (GOGA_SELFDEV_ACCEPTED) — a SEPARATE fact. */
+  accepted: boolean
+  /** Installable: ready AND accepted. */
+  canInstall: boolean
+}
+export function t091Readiness(): T091Readiness {
+  const p = probeDockerSandbox()
+  const canExecute = p.dockerInstalled && p.daemonRunning && p.imagePresent && p.volumePresent
+  return { sandbox: p.status, canExecute, accepted: p.accepted, canInstall: p.status === 'ready' && p.accepted }
 }
 
 /** What a pending, proved change is bound to, for the one shared installation gate. */

@@ -98,13 +98,15 @@ describe('W-03 CP-026 P1 — D3: resolveContainment rejects unsafe commands', ()
     }
   })
 
-  it('a valid no-network docker wrapper DOES produce an enforced Containment', () => {
+  it('a valid-looking docker string alone is NOT enough — real Docker must be present (superseded by CP-027 P1)', () => {
+    // CP-027 P1: a configurable command string is never evidence of enforced isolation. Even a
+    // structurally valid `docker run --network=none …` string yields NO containment unless a real
+    // Docker sandbox is actually present (installed, daemon up, image + volume). On this host there
+    // is no Docker, so resolveContainment returns null (proposal-only) — not an enforced runner.
     const orig = process.env.GOGA_SELFDEV_SANDBOX_CMD
     try {
       process.env.GOGA_SELFDEV_SANDBOX_CMD = 'docker run --rm --network=none goga-selfdev-sandbox:1'
-      const c = resolveContainment(null, noop)
-      expect(c).not.toBeNull()
-      expect(c!.enforced).toBe(true)
+      expect(resolveContainment(null, noop)).toBeNull()
     } finally {
       if (orig === undefined) delete process.env.GOGA_SELFDEV_SANDBOX_CMD
       else process.env.GOGA_SELFDEV_SANDBOX_CMD = orig

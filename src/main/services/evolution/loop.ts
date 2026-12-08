@@ -5,7 +5,7 @@ import { execFileSync, spawn } from 'child_process'
 import { app } from 'electron'
 import type { ApprovalToken, EvolutionEvent, EvolutionRun, RegressionReport, RunStage, SelfReview, SelfReviewFinding, Weakness } from '../../../shared/evolution'
 import type { Containment, PendingBinding, Runner } from './guard'
-import { changeRefusals, changedPathRefusals, contentProblems, guardHits, inside, installRefusal, matchKey, normalise, resolveContainment, sandboxEnv } from './guard'
+import { changeRefusals, changedPathRefusals, contentProblems, guardHits, inside, installRefusal, matchKey, normalise, resolveContainment, sandboxEnv, verifyIsolation } from './guard'
 import { buildRegressionReport, classifyTestRun, redGreenVerdict } from './redgreen'
 import { remember } from './learning'
 import { LogService } from '../logs'
@@ -513,6 +513,21 @@ export class EvolutionLoop {
       run.files = [...new Set([...plan.edits.map(e => e.file), test.file])]
       run.evidence!.regressionTest = test.file
       this.log(`proposed: ${plan.summary} (${run.files.join(', ')})`)
+
+      // CP-027 P1: before executing model code with an env-driven Docker runner, obtain ACTUAL
+      // isolation evidence (network blocked, filesystem read-only, no credentials). Without that
+      // evidence we drop to proposal-only — a configured command is never trusted on faith.
+      if (this.contained?.requiresIsolationCheck) {
+        this.deps.status('Verifying sandbox isolation (network, filesystem, credentials) before executing…')
+        const evidence = await verifyIsolation(this.contained, signal)
+        if (!evidence.ok) {
+          this.log(`isolation NOT verified (${evidence.details.join('; ')}); staying proposal-only`)
+          this.contained = null
+          run.containment = null
+        } else {
+          this.log(`isolation verified: ${evidence.details.join('; ')}`)
+        }
+      }
 
       if (this.contained) {
         await this.proveUnderContainment(run, plan, test, signal)
