@@ -771,6 +771,15 @@ export class EvolutionLoop {
     // OS containment — fail closed if none is available right now.
     this.contained = resolveContainment(this.deps.containment, (file, args, cwd, ms, sig) => this.execHost(file, args, cwd, ms, sig))
     if (!this.contained) throw new Error('installation verification needs OS-enforced containment to run the build and tests, and none is configured; refusing to install')
+    // CP-029 P1: re-verify isolation BEFORE executing model code against the real tree. The initial
+    // verifyIsolation call in run() proved the sandbox at proposal time; the install path must prove
+    // it again now, because the sandbox state may have changed between run() and install().
+    if (this.contained.requiresIsolationCheck) {
+      this.deps.status('Re-verifying sandbox isolation before installation-verification…')
+      const evidence = await verifyIsolation(this.contained, this.deps.projectRoot, signal)
+      if (!evidence.ok) throw new Error(`isolation NOT verified before installation-verification (${evidence.details.join('; ')}); refusing to install`)
+      this.log(`isolation re-verified for install: ${evidence.details.join('; ')}`)
+    }
 
     // Consume up front: a failed or rolled-back install cannot be retried with the same approval.
     run.approvalConsumed = true

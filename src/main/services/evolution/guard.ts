@@ -503,6 +503,96 @@ export async function verifyIsolation(c: Containment, workspaceDir: string, sign
   return { networkBlocked, filesystemRestricted, credentialsAbsent, resourceLimited, ok, details }
 }
 
+/** A single missing prerequisite with the exact owner instruction to resolve it. */
+export interface HostPrerequisiteStep {
+  what: string
+  instruction: string
+}
+
+/** Read-only diagnostic of the host's Docker, WSL and virtualisation prerequisites (CP-029 P1). */
+export interface HostPrerequisiteReport {
+  dockerInstalled: boolean
+  dockerDaemonRunning: boolean
+  wslAvailable: boolean
+  virtualizationEnabled: boolean
+  /** Every missing or misconfigured prerequisite, in dependency order, with exact owner instructions. */
+  missingSteps: HostPrerequisiteStep[]
+  /** Human-readable summary of the overall state. */
+  summary: string
+}
+
+/**
+ * Probe the host's Docker, WSL and virtualisation prerequisites using READ-ONLY diagnostics
+ * (CP-029 P1). Never installs anything. Returns exact owner instructions for anything missing.
+ */
+export function probeHostPrerequisites(): HostPrerequisiteReport {
+  let dockerInstalled = false
+  let dockerDaemonRunning = false
+  let wslAvailable = false
+  let virtualizationEnabled = false
+
+  try {
+    execFileSync('docker', ['--version'], { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'pipe'] })
+    dockerInstalled = true
+  } catch (err) {
+    dockerInstalled = (err as NodeJS.ErrnoException)?.code !== 'ENOENT'
+  }
+
+  if (dockerInstalled) {
+    try {
+      execFileSync('docker', ['info'], { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'pipe'] })
+      dockerDaemonRunning = true
+    } catch { /* daemon not running */ }
+  }
+
+  // WSL: check for wsl.exe on PATH (Windows) or /proc/version containing 'microsoft' (inside WSL).
+  try {
+    execFileSync('wsl', ['--status'], { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'pipe'] })
+    wslAvailable = true
+  } catch {
+    try {
+      const v = fs.readFileSync('/proc/version', 'utf8')
+      wslAvailable = /microsoft/i.test(v)
+    } catch { /* not WSL */ }
+  }
+
+  // Virtualisation: on Windows, wmic; on Linux, /proc/cpuinfo vmx/svm flags.
+  try {
+    const out = execFileSync('wmic', ['cpu', 'get', 'VirtualizationFirmwareEnabled'], { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'pipe'] })
+    virtualizationEnabled = /true/i.test(out)
+  } catch {
+    try {
+      const cpuinfo = fs.readFileSync('/proc/cpuinfo', 'utf8')
+      virtualizationEnabled = /\b(vmx|svm)\b/.test(cpuinfo)
+    } catch { /* cannot determine */ }
+  }
+
+  const missingSteps: HostPrerequisiteStep[] = []
+  if (!dockerInstalled) missingSteps.push({
+    what: 'Docker Desktop not installed',
+    instruction: 'Install Docker Desktop from https://www.docker.com/products/docker-desktop/ then restart your terminal.',
+  })
+  else if (!dockerDaemonRunning) missingSteps.push({
+    what: 'Docker daemon not running',
+    instruction: 'Start Docker Desktop and wait for the whale icon to show "Docker Desktop is running".',
+  })
+  if (!wslAvailable) missingSteps.push({
+    what: 'WSL 2 not available',
+    instruction: 'Enable WSL 2: run in an elevated PowerShell: wsl --install  (then reboot). Docker Desktop requires WSL 2 on Windows.',
+  })
+  if (!virtualizationEnabled) missingSteps.push({
+    what: 'Hardware virtualisation not enabled',
+    instruction: 'Enable Intel VT-x / AMD-V in your BIOS/UEFI firmware settings. Required for Docker Desktop and WSL 2.',
+  })
+
+  const ready = dockerInstalled && dockerDaemonRunning
+  const summary = ready
+    ? 'Docker is installed and running. WSL and virtualisation status noted above.'
+    : `Docker prerequisites not met: ${missingSteps.map(s => s.what).join('; ')}.`
+
+  return { dockerInstalled, dockerDaemonRunning, wslAvailable, virtualizationEnabled, missingSteps, summary }
+}
+
 /** T-091 readiness vs acceptance — kept SEPARATE (CP-027 P1): a ready sandbox does not imply
  *  acceptance, and acceptance never substitutes for a ready, isolation-verified sandbox. */
 export interface T091Readiness {
