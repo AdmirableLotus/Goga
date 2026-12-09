@@ -76,10 +76,10 @@ describe('W-04 CP-026 P4 — D2: stable tradeId connects order and fill', () => 
 describe('W-04 CP-026 P4 — D4: failed reconciliation is enforced, not silently ignored', () => {
   it('unbalanced quantities produce ok=false', () => {
     const execs: ExecutionRecord[] = [
-      { kind: 'order', foldIndex: 0, strategyId: 'sma-cross', side: 'buy', qty: 10, price: 100, at: 't1', reason: '' },
-      { kind: 'fill', foldIndex: 0, strategyId: 'sma-cross', side: 'buy', qty: 10, price: 100, at: 't1', reason: '' },
-      { kind: 'order', foldIndex: 0, strategyId: 'sma-cross', side: 'sell', qty: 5, price: 110, at: 't2', reason: '' },
-      { kind: 'fill', foldIndex: 0, strategyId: 'sma-cross', side: 'sell', qty: 5, price: 110, at: 't2', reason: '' },
+      { kind: 'order', foldIndex: 0, strategyId: 'sma-cross', side: 'buy', qty: 10, price: 100, at: '2026-01-01T00:00:00Z', reason: '', orderId: 'o1', tradeId: 'A' },
+      { kind: 'fill', foldIndex: 0, strategyId: 'sma-cross', side: 'buy', qty: 10, price: 100, at: '2026-01-01T00:00:00Z', reason: '', orderId: 'o1', tradeId: 'A' },
+      { kind: 'order', foldIndex: 0, strategyId: 'sma-cross', side: 'sell', qty: 5, price: 110, at: '2026-01-02T00:00:00Z', reason: '', orderId: 'o2', tradeId: 'A' },
+      { kind: 'fill', foldIndex: 0, strategyId: 'sma-cross', side: 'sell', qty: 5, price: 110, at: '2026-01-02T00:00:00Z', reason: '', orderId: 'o2', tradeId: 'A' },
     ]
     const trades = [{ entryIndex: 0, entryTime: 't1', entryPrice: 100, exitIndex: 1, exitTime: 't2', exitPrice: 110, qty: 10, pnl: 100, pnlPct: 0.1, barsHeld: 1, exitReason: 'signal' as const }]
     const rec = reconcileFold(execs, trades, 10_000, 10_100, 0)
@@ -102,10 +102,10 @@ describe('W-04 CP-026 P4 — D4: failed reconciliation is enforced, not silently
 describe('W-04 CP-026 P4 — D5: chronological position changes are verified', () => {
   it('a sell fill before a buy fill (negative running position) is detected', () => {
     const reversed: ExecutionRecord[] = [
-      { kind: 'order', foldIndex: 0, strategyId: 'sma-cross', side: 'sell', qty: 10, price: 110, at: 't1', reason: '' },
-      { kind: 'fill', foldIndex: 0, strategyId: 'sma-cross', side: 'sell', qty: 10, price: 110, at: 't1', reason: '' },
-      { kind: 'order', foldIndex: 0, strategyId: 'sma-cross', side: 'buy', qty: 10, price: 100, at: 't2', reason: '' },
-      { kind: 'fill', foldIndex: 0, strategyId: 'sma-cross', side: 'buy', qty: 10, price: 100, at: 't2', reason: '' },
+      { kind: 'order', foldIndex: 0, strategyId: 'sma-cross', side: 'sell', qty: 10, price: 110, at: '2026-01-01T00:00:00Z', reason: '', orderId: 'o1', tradeId: 'A' },
+      { kind: 'fill', foldIndex: 0, strategyId: 'sma-cross', side: 'sell', qty: 10, price: 110, at: '2026-01-01T00:00:00Z', reason: '', orderId: 'o1', tradeId: 'A' },
+      { kind: 'order', foldIndex: 0, strategyId: 'sma-cross', side: 'buy', qty: 10, price: 100, at: '2026-01-02T00:00:00Z', reason: '', orderId: 'o2', tradeId: 'A' },
+      { kind: 'fill', foldIndex: 0, strategyId: 'sma-cross', side: 'buy', qty: 10, price: 100, at: '2026-01-02T00:00:00Z', reason: '', orderId: 'o2', tradeId: 'A' },
     ]
     const trades = [{ entryIndex: 0, entryTime: 't2', entryPrice: 100, exitIndex: 1, exitTime: 't1', exitPrice: 110, qty: 10, pnl: 100, pnlPct: 0.1, barsHeld: 1, exitReason: 'signal' as const }]
     const rec = reconcileFold(reversed, trades, 10_000, 10_100, 0)
@@ -118,10 +118,10 @@ describe('W-04 CP-026 P4 — D5: chronological position changes are verified', (
 describe('W-04 CP-026 P4 — D6: ledger cash consistency is verified against trade P&L', () => {
   it('a balanced ledger with correct P&L is ok', () => {
     const execs: ExecutionRecord[] = [
-      { kind: 'order', foldIndex: 0, strategyId: 'sma-cross', side: 'buy', qty: 10, price: 100, at: 't1', reason: '' },
-      { kind: 'fill', foldIndex: 0, strategyId: 'sma-cross', side: 'buy', qty: 10, price: 100, at: 't1', reason: '' },
-      { kind: 'order', foldIndex: 0, strategyId: 'sma-cross', side: 'sell', qty: 10, price: 110, at: 't2', reason: '' },
-      { kind: 'fill', foldIndex: 0, strategyId: 'sma-cross', side: 'sell', qty: 10, price: 110, at: 't2', reason: '' },
+      { kind: 'order', foldIndex: 0, strategyId: 'sma-cross', side: 'buy', qty: 10, price: 100, at: '2026-01-01T00:00:00Z', reason: '', orderId: 'o1', tradeId: 'A' },
+      { kind: 'fill', foldIndex: 0, strategyId: 'sma-cross', side: 'buy', qty: 10, price: 100, at: '2026-01-01T00:00:00Z', reason: '', orderId: 'o1', tradeId: 'A' },
+      { kind: 'order', foldIndex: 0, strategyId: 'sma-cross', side: 'sell', qty: 10, price: 110, at: '2026-01-02T00:00:00Z', reason: '', orderId: 'o2', tradeId: 'A' },
+      { kind: 'fill', foldIndex: 0, strategyId: 'sma-cross', side: 'sell', qty: 10, price: 110, at: '2026-01-02T00:00:00Z', reason: '', orderId: 'o2', tradeId: 'A' },
     ]
     const trades = [{ entryIndex: 0, entryTime: 't1', entryPrice: 100, exitIndex: 1, exitTime: 't2', exitPrice: 110, qty: 10, pnl: 100, pnlPct: 0.1, barsHeld: 1, exitReason: 'signal' as const }]
     expect(reconcileFold(execs, trades, 10_000, 10_100, 0).ok).toBe(true)
@@ -129,10 +129,10 @@ describe('W-04 CP-026 P4 — D6: ledger cash consistency is verified against tra
 
   it('a ledger where trade P&L does not match ledger cash is detected', () => {
     const execs: ExecutionRecord[] = [
-      { kind: 'order', foldIndex: 0, strategyId: 'sma-cross', side: 'buy', qty: 10, price: 100, at: 't1', reason: '' },
-      { kind: 'fill', foldIndex: 0, strategyId: 'sma-cross', side: 'buy', qty: 10, price: 100, at: 't1', reason: '' },
-      { kind: 'order', foldIndex: 0, strategyId: 'sma-cross', side: 'sell', qty: 10, price: 110, at: 't2', reason: '' },
-      { kind: 'fill', foldIndex: 0, strategyId: 'sma-cross', side: 'sell', qty: 10, price: 110, at: 't2', reason: '' },
+      { kind: 'order', foldIndex: 0, strategyId: 'sma-cross', side: 'buy', qty: 10, price: 100, at: '2026-01-01T00:00:00Z', reason: '', orderId: 'o1', tradeId: 'A' },
+      { kind: 'fill', foldIndex: 0, strategyId: 'sma-cross', side: 'buy', qty: 10, price: 100, at: '2026-01-01T00:00:00Z', reason: '', orderId: 'o1', tradeId: 'A' },
+      { kind: 'order', foldIndex: 0, strategyId: 'sma-cross', side: 'sell', qty: 10, price: 110, at: '2026-01-02T00:00:00Z', reason: '', orderId: 'o2', tradeId: 'A' },
+      { kind: 'fill', foldIndex: 0, strategyId: 'sma-cross', side: 'sell', qty: 10, price: 110, at: '2026-01-02T00:00:00Z', reason: '', orderId: 'o2', tradeId: 'A' },
     ]
     const trades = [{ entryIndex: 0, entryTime: 't1', entryPrice: 100, exitIndex: 1, exitTime: 't2', exitPrice: 110, qty: 10, pnl: 9999, pnlPct: 0.1, barsHeld: 1, exitReason: 'signal' as const }]
     const rec = reconcileFold(execs, trades, 10_000, 10_100, 0)

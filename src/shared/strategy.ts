@@ -66,6 +66,26 @@ export interface Trade {
 }
 
 /**
+ * W-04 CP-028: a single simulated execution EVENT emitted directly by the backtest engine as it runs.
+ * Each `order` carries a UNIQUE `orderId` (distinct from the `tradeId` of the trade it belongs to); a
+ * `fill` / `forced-liquidation` / `order-rejection` references the `orderId` it resolves, 1:1. A
+ * never-filled final-bar entry has no trade, so its `tradeId` is null. Timestamps are real bar times.
+ */
+export interface ExecutionEvent {
+  kind: 'order' | 'fill' | 'forced-liquidation' | 'order-rejection'
+  /** Unique identity of the ORDER this event concerns. */
+  orderId: string
+  /** The trade the order belongs to, or null for an order that never became a trade. */
+  tradeId: string | null
+  side: 'buy' | 'sell'
+  qty: number
+  price: number | null
+  /** The bar timestamp of the event (ISO). */
+  at: string
+  reason: string
+}
+
+/**
  * How trading fees are charged in a backtest.
  *   - 'per-share': a fixed dollar amount per share on each side — the right shape for US
  *     equities (e.g. $0.005/share). On crypto this is near-zero and understates real cost.
@@ -127,6 +147,10 @@ export interface BacktestResult {
   /** Total cost attributable to the bid/ask spread across all fills, reported separately from fees. */
   totalSpreadCost: number
   trades: Trade[]
+  /** W-04 CP-028: the execution ledger produced BY the engine as it filled orders (orders, fills,
+   *  forced-liquidations and the order-rejection of a never-fillable final-bar entry). Authoritative
+   *  evidence for reconciliation — not reconstructed after the fact. Excluded from resultHash. */
+  executions: ExecutionEvent[]
   equityCurve: { t: string; equity: number }[]
   /** What the numbers assume. Shown in the UI next to the result. */
   assumptions: string[]

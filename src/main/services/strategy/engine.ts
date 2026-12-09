@@ -1,5 +1,5 @@
 import type {
-  BacktestConfig, BacktestResult, Bar, FeeMode, Signal, StrategyDefinition, StrategyId, StrategyParams, Trade,
+  BacktestConfig, BacktestResult, Bar, ExecutionEvent, FeeMode, Signal, StrategyDefinition, StrategyId, StrategyParams, Trade,
 } from '../../../shared/strategy'
 import { atr, rsi, sma } from '../trading/indicators'
 import { instrument } from '../trading/marketData'
@@ -247,6 +247,13 @@ export function runBacktest(bars: Bar[], config: BacktestConfig, symbol = ''): B
   const equityCurve: { t: string; equity: number }[] = []
   let barsInMarket = 0
 
+  // W-04 CP-028: the engine emits the execution ledger as it fills. Each order gets a UNIQUE orderId
+  // (deterministic counter — reproducible); the trade it belongs to carries a stable tradeId.
+  const executions: ExecutionEvent[] = []
+  let orderSeq = 0
+  let currentTradeId: string | null = null
+  const nextOrderId = () => `ord-${orderSeq++}`
+
   const closePosition = (i: number, price: number, reason: Trade['exitReason']) => {
     const mid = price * (1 - slip)
     const spreadPerShare = mid * halfSpread      // a sell fills half the spread BELOW the mid
@@ -257,13 +264,20 @@ export function runBacktest(bars: Bar[], config: BacktestConfig, symbol = ''): B
     totalFees += fee
     totalSpreadCost += qty * spreadPerShare
     const pnl = proceeds - entryCost
+    const exitQty = qty
     trades.push({
       entryIndex, entryTime: bars[entryIndex].t, entryPrice,
       exitIndex: i, exitTime: bars[i].t, exitPrice: fill,
-      qty, pnl, pnlPct: entryCost > 0 ? pnl / entryCost : 0,
+      qty: exitQty, pnl, pnlPct: entryCost > 0 ? pnl / entryCost : 0,
       barsHeld: i - entryIndex, exitReason: reason,
     })
-    qty = 0; entryPrice = 0; entryIndex = -1; entryCost = 0; stopPrice = 0
+    // Exit order and its terminal (a fill, or a forced-liquidation at end of window) share one orderId.
+    const orderId = nextOrderId()
+    executions.push({ kind: 'order', orderId, tradeId: currentTradeId, side: 'sell', qty: exitQty, price: fill, at: bars[i].t, reason: `exit (${reason})` })
+    executions.push(reason === 'end-of-test'
+      ? { kind: 'forced-liquidation', orderId, tradeId: currentTradeId, side: 'sell', qty: exitQty, price: fill, at: bars[i].t, reason: 'position force-liquidated at end of window (a forced fill, not a cancellation)' }
+      : { kind: 'fill', orderId, tradeId: currentTradeId, side: 'sell', qty: exitQty, price: fill, at: bars[i].t, reason: `filled on ${reason}` })
+    qty = 0; entryPrice = 0; entryIndex = -1; entryCost = 0; stopPrice = 0; currentTradeId = null
   }
 
   for (let i = 0; i < bars.length; i++) {
@@ -291,6 +305,11 @@ export function runBacktest(bars: Bar[], config: BacktestConfig, symbol = ''): B
           stopPrice = stopDistance > 0 ? fill - stopDistance : 0
           totalFees += fee
           totalSpreadCost += size * spreadPerShare
+          // Entry order and its fill share one orderId; the trade gets a stable tradeId.
+          currentTradeId = `trade-${i}`
+          const orderId = nextOrderId()
+          executions.push({ kind: 'order', orderId, tradeId: currentTradeId, side: 'buy', qty: size, price: fill, at: bar.t, reason: 'entry signal' })
+          executions.push({ kind: 'fill', orderId, tradeId: currentTradeId, side: 'buy', qty: size, price: fill, at: bar.t, reason: 'filled at next open' })
         }
       }
     } else if (pending?.action === 'exit' && qty > 0) {
@@ -310,8 +329,18 @@ export function runBacktest(bars: Bar[], config: BacktestConfig, symbol = ''): B
     if (i >= warmup) pending = decide(id, params, bars, i, qty > 0)
   }
 
+  // A pending entry decided on the LAST bar can never be filled (there is no next bar): the engine
+  // records the order and its rejection, with no trade (tradeId null). Captured BEFORE the end-of-test
+  // close (which only affects an OPEN position, not this never-held entry).
+  const unfilledFinalEntry = pending?.action === 'enter' && qty === 0
   // Close anything still open at the last close, so the trade list is complete.
   if (qty > 0) closePosition(bars.length - 1, bars[bars.length - 1].c, 'end-of-test')
+  if (unfilledFinalEntry && bars.length >= 2) {
+    const li = bars.length - 1
+    const orderId = nextOrderId()
+    executions.push({ kind: 'order', orderId, tradeId: null, side: 'buy', qty: 0, price: bars[li].c, at: bars[li].t, reason: 'entry decided on the final bar' })
+    executions.push({ kind: 'order-rejection', orderId, tradeId: null, side: 'buy', qty: 0, price: null, at: bars[li].t, reason: 'entry order not filled: no next bar to fill at' })
+  }
 
   const endingEquity = equityCurve.length ? equityCurve[equityCurve.length - 1].equity : cfg.startingCapital
   const wins = trades.filter(t => t.pnl > 0)
@@ -348,6 +377,7 @@ export function runBacktest(bars: Bar[], config: BacktestConfig, symbol = ''): B
     totalFees,
     totalSpreadCost,
     trades,
+    executions,
     equityCurve,
     assumptions: [
       `Signals are decided on a bar's close and filled at the next bar's open — a decision never uses a bar it could not have seen.`,

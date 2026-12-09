@@ -1,6 +1,6 @@
 import { randomUUID } from 'crypto'
-import type { BacktestConfig, Bar, StrategyId, StrategyParams, Trade } from '../../../shared/strategy'
-import { DEFAULT_BACKTEST, decide, resolveParams, warmupBars } from './engine'
+import type { BacktestConfig, Bar, ExecutionEvent, StrategyId, StrategyParams, Trade } from '../../../shared/strategy'
+import { DEFAULT_BACKTEST, resolveParams, warmupBars } from './engine'
 import { exactHash, fingerprintBars, researchRecord, type ResearchRecord } from './research'
 import { assertValidBars, resolveRiskLimits, type RiskLimits } from './experiment'
 import { recordDecision, type DecisionRecord } from '../aitrader/decisionRecord'
@@ -53,7 +53,10 @@ export interface ExecutionRecord {
   at: string
   reason: string
   /** Stable identity connecting the order, fill, and exit for a single trade (CP-026 P4 D2). */
-  tradeId?: string
+  tradeId?: string | null
+  /** CP-028 P2: the UNIQUE identity of the order this record concerns (distinct from tradeId). An
+   *  order and its one terminal outcome (fill / forced-liquidation / order-rejection) share it. */
+  orderId?: string
 }
 
 export interface CandidateFoldEval {
@@ -255,18 +258,6 @@ function turnoverOf(trades: Trade[], startingCapital: number): number {
   return trades.reduce((a, t) => a + t.qty * t.entryPrice, 0) / startingCapital
 }
 
-/**
- * A SIMULATED execution ledger for one fold. Correct accounting:
- *   - entry: an order(buy) and its fill(buy);
- *   - a signal/stop exit: an order(sell) and its fill(sell);
- *   - an END-OF-WINDOW close: an order(sell) and a FORCED-LIQUIDATION (the position IS sold — it is a
- *     fill, forced, NOT a cancellation);
- *   - an ORDER-REJECTION: an ORDER that was generated but could not be FILLED — here, an entry
- *     decided on the LAST test bar with no next bar to fill at. Distinct from a strategy rejection.
- *   - a STRATEGY-REJECTION: a candidate the risk gate / selection turned down BEFORE any order
- *     (pre-trade). CP-025 P4 distinguishes these two: a rejected strategy never placed an order; an
- *     order rejection is an order the simulated market did not fill.
- */
 /** Pre-trade strategy rejections — candidates the risk gate / selection turned down BEFORE any order
  *  was generated. They carry NO order (qty 0, no price). A fold with no selection emits ONLY these. */
 function strategyRejectionRecords(foldIndex: number, rejected: CandidateFoldEval[]): ExecutionRecord[] {
@@ -276,32 +267,16 @@ function strategyRejectionRecords(foldIndex: number, rejected: CandidateFoldEval
   }))
 }
 
-function executionLedger(foldIndex: number, config: BacktestConfig, test: Bar[], trades: Trade[], rejected: CandidateFoldEval[]): ExecutionRecord[] {
+/**
+ * CP-028 P2: the fold's execution ledger is taken DIRECTLY from the backtest engine's own
+ * `executions` (the authoritative record of what it filled — orders with unique orderIds, their
+ * fills/forced-liquidations, and the order-rejection of a never-fillable final-bar entry), prefixed
+ * with the pre-trade strategy rejections. It is no longer reconstructed from the trade list.
+ */
+function engineLedger(foldIndex: number, strategyId: StrategyId, engineExecutions: ExecutionEvent[], rejected: CandidateFoldEval[]): ExecutionRecord[] {
   const out: ExecutionRecord[] = strategyRejectionRecords(foldIndex, rejected)
-  const strategyId = config.strategyId
-  for (const t of trades) {
-    // CP-026 P4 D2: assign a stable tradeId connecting the entry order, entry fill, exit order and exit fill.
-    const tradeId = `${foldIndex}-${t.entryTime}-${t.entryIndex}`
-    out.push({ kind: 'order', foldIndex, strategyId, side: 'buy', qty: t.qty, price: t.entryPrice, at: t.entryTime, reason: 'entry signal', tradeId })
-    out.push({ kind: 'fill', foldIndex, strategyId, side: 'buy', qty: t.qty, price: t.entryPrice, at: t.entryTime, reason: 'filled at next open', tradeId })
-    out.push({ kind: 'order', foldIndex, strategyId, side: 'sell', qty: t.qty, price: t.exitPrice, at: t.exitTime, reason: `exit (${t.exitReason})`, tradeId })
-    if (t.exitReason === 'end-of-test') {
-      out.push({ kind: 'forced-liquidation', foldIndex, strategyId, side: 'sell', qty: t.qty, price: t.exitPrice, at: t.exitTime, reason: 'position force-liquidated at end of window (a forced fill, not a cancellation)', tradeId })
-    } else {
-      out.push({ kind: 'fill', foldIndex, strategyId, side: 'sell', qty: t.qty, price: t.exitPrice, at: t.exitTime, reason: `filled on ${t.exitReason}`, tradeId })
-    }
-  }
-  // A pending entry decided on the LAST test bar can never be filled (there is no next bar): the
-  // order is placed then cancelled. holdingAtEnd is true iff the last trade was force-liquidated.
-  if (test.length >= 2) {
-    const holdingAtEnd = trades.length > 0 && trades[trades.length - 1].exitReason === 'end-of-test'
-    const last = decide(config.strategyId, config.params, test, test.length - 1, holdingAtEnd)
-    if (last.action === 'enter') {
-      const bar = test[test.length - 1]
-      const rejectedTradeId = `${foldIndex}-${bar.t}-rejected`
-      out.push({ kind: 'order', foldIndex, strategyId, side: 'buy', qty: 0, price: bar.c, at: bar.t, reason: 'entry decided on the final bar', tradeId: rejectedTradeId })
-      out.push({ kind: 'order-rejection', foldIndex, strategyId, side: 'buy', qty: 0, price: null, at: bar.t, reason: 'entry order not filled: no next bar to fill at', tradeId: rejectedTradeId })
-    }
+  for (const e of engineExecutions) {
+    out.push({ kind: e.kind, foldIndex, strategyId, side: e.side, qty: e.qty, price: e.price, at: e.at, reason: e.reason, tradeId: e.tradeId, orderId: e.orderId })
   }
   return out
 }
@@ -312,12 +287,16 @@ function executionLedger(foldIndex: number, config: BacktestConfig, test: Bar[],
  * summed trade P&L ties to the equity change. Pure; used as fold evidence.
  */
 export function reconcileFold(executions: ExecutionRecord[], trades: Trade[], startingCapital: number, endingEquity: number, totalFees: number): FoldReconciliation {
-  const buyFills = executions.filter(e => e.kind === 'fill' && e.side === 'buy')
-  const sellFills = executions.filter(e => (e.kind === 'fill' || e.kind === 'forced-liquidation') && e.side === 'sell')
+  const orderRecs = executions.filter(e => e.kind === 'order')
+  const fillRecs = executions.filter(e => e.kind === 'fill' || e.kind === 'forced-liquidation')
+  const rejectionRecs = executions.filter(e => e.kind === 'order-rejection')
+  const terminalRecs = [...fillRecs, ...rejectionRecs]
+  const buyFills = fillRecs.filter(e => e.side === 'buy')
+  const sellFills = fillRecs.filter(e => e.side === 'sell')
   const buyQty = buyFills.reduce((a, e) => a + e.qty, 0)
   const sellQty = sellFills.reduce((a, e) => a + e.qty, 0)
-  const fills = buyFills.length + sellFills.length
-  const orders = executions.filter(e => e.kind === 'order').length
+  const fills = fillRecs.length
+  const orders = orderRecs.length
   const tradePnl = trades.reduce((a, t) => a + t.pnl, 0)
   const equityDelta = endingEquity - startingCapital
   const quantityBalanced = buyQty === sellQty
@@ -327,8 +306,7 @@ export function reconcileFold(executions: ExecutionRecord[], trades: Trade[], st
   // NOT deduct the end-of-test close-out cost, so it is reported but not used for the cash check.)
   const ledgerCash = sellFills.reduce((a, e) => a + e.qty * (e.price ?? 0), 0) - buyFills.reduce((a, e) => a + e.qty * (e.price ?? 0), 0)
   const cashConsistent = Math.abs((ledgerCash - totalFees) - tradePnl) <= 1e-6 * Math.max(1, Math.abs(tradePnl))
-  // CP-026 P4 D5: verify chronological order — a sell fill must not precede its matching buy fill.
-  // We check that the net position never goes negative (a sell before a buy would make it negative).
+  // CP-026 P4 D5: the net position never goes negative (a sell fill before its matching buy fill).
   let runningQty = 0
   let chronologicallyValid = true
   for (const e of executions) {
@@ -338,47 +316,66 @@ export function reconcileFold(executions: ExecutionRecord[], trades: Trade[], st
       if (runningQty < -1e-9) { chronologicallyValid = false; break }
     }
   }
-  // CP-026 P4 D6: verify realized ending equity against ledger cash.
-  // The ledger cash (sell proceeds − buy cost − fees) must equal the summed trade P&L.
-  // endingEquity is marked-to-market so it is NOT used here — cashConsistent already covers it.
-  // We additionally verify that equityDelta (endingEquity − startingCapital) is finite.
   const equityConsistent = Number.isFinite(equityDelta)
 
-  // CP-027 P4: EXACT per-record identity, terminal-state and field validation. Aggregate balance is
-  // not enough — every individual fill must be backed by an order that shares its exact tradeId,
-  // side AND quantity, every order must reach a terminal state, and each record's own fields must be
-  // well-formed. A ledger that balances in aggregate but whose orders and fills do not line up by
-  // identity is rejected.
-  const orderRecs = executions.filter(e => e.kind === 'order')
-  const fillRecs = executions.filter(e => e.kind === 'fill' || e.kind === 'forced-liquidation')
-  const rejectionRecs = executions.filter(e => e.kind === 'order-rejection')
-  // Identity: every fill is backed by an order with the same tradeId, side and quantity.
-  const identitiesValid = fillRecs.every(f =>
-    orderRecs.some(o => o.tradeId === f.tradeId && o.side === f.side && o.qty === f.qty))
-  // Terminal states: every order reaches a terminal outcome sharing its tradeId — a matching fill /
-  // forced-liquidation, or an explicit order-rejection. No order is left dangling.
-  const terminalStatesValid = orderRecs.every(o =>
-    fillRecs.some(f => f.tradeId === o.tradeId && f.side === o.side && f.qty === o.qty) ||
-    rejectionRecs.some(r => r.tradeId === o.tradeId))
-  // Record fields: fills need a positive quantity, a finite non-negative price, a side and a non-empty
-  // timestamp; orders need a non-empty timestamp and a non-negative quantity; strategy-rejections
-  // carry no order (qty 0, null price). Fees must be finite and non-negative.
+  // CP-028 P2: order identities are UNIQUE and SEPARATE from trade identities, and every order
+  // reconciles ONE-TO-ONE with its terminal outcome by ORDER id. Aggregate balance is not enough.
+  //   • every order-bearing record carries a non-empty orderId (missing identities rejected);
+  //   • orderIds are unique across orders;
+  //   • every terminal (fill / forced-liquidation / order-rejection) references an existing order
+  //     (an unmatched rejection is rejected) and no two terminals share an order (a DUPLICATE fill is
+  //     rejected) — a strict 1:1 order↔terminal mapping;
+  //   • every order reaches exactly one terminal (no dangling order).
+  const orderBearing = [...orderRecs, ...terminalRecs]
+  const identitiesPresent = orderBearing.every(e => typeof e.orderId === 'string' && e.orderId !== '')
+  const orderIds = orderRecs.map(o => o.orderId as string)
+  const orderIdsUnique = new Set(orderIds).size === orderIds.length
+  const orderById = new Map(orderRecs.map(o => [o.orderId, o]))
+  const terminalCountByOrderId = new Map<string | undefined, number>()
+  for (const t of terminalRecs) terminalCountByOrderId.set(t.orderId, (terminalCountByOrderId.get(t.orderId) ?? 0) + 1)
+  const everyTerminalMatchesAnOrder = terminalRecs.every(t => orderById.has(t.orderId))      // no unmatched rejection
+  const noDuplicateTerminal = [...terminalCountByOrderId.values()].every(c => c === 1)         // no duplicate fill
+  const everyOrderTerminatedOnce = orderRecs.every(o => (terminalCountByOrderId.get(o.orderId) ?? 0) === 1)
+
+  // Identity: every fill is backed by its own order (same orderId) with the same side and quantity.
+  const identitiesValid = identitiesPresent && fillRecs.every(f => {
+    const o = orderById.get(f.orderId)
+    return !!o && o.side === f.side && o.qty === f.qty
+  })
+  // Terminal states: unique orders, strict 1:1 order↔terminal, no unmatched rejection, no duplicate.
+  const terminalStatesValid = identitiesPresent && orderIdsUnique && everyOrderTerminatedOnce && everyTerminalMatchesAnOrder && noDuplicateTerminal
+
+  // Record fields, INCLUDING parseable timestamps (invalid timestamps rejected). Fills need a positive
+  // quantity, a finite non-negative price, a side and a parseable timestamp; orders and order-rejections
+  // need a parseable timestamp; strategy-rejections carry no order (qty 0, null price, pre-trade, no
+  // timestamp). Fees must be finite and non-negative.
+  const parseableAt = (e: ExecutionRecord) => typeof e.at === 'string' && e.at !== '' && !Number.isNaN(Date.parse(e.at))
   const recordsValid = Number.isFinite(totalFees) && totalFees >= 0 && executions.every(e => {
     if (e.kind === 'fill' || e.kind === 'forced-liquidation')
       return e.qty > 0 && typeof e.price === 'number' && Number.isFinite(e.price) && e.price >= 0
-        && (e.side === 'buy' || e.side === 'sell') && typeof e.at === 'string' && e.at !== ''
-    if (e.kind === 'order')
-      return e.qty >= 0 && typeof e.at === 'string' && e.at !== ''
+        && (e.side === 'buy' || e.side === 'sell') && parseableAt(e)
+    if (e.kind === 'order') return e.qty >= 0 && parseableAt(e)
+    if (e.kind === 'order-rejection') return parseableAt(e)
     if (e.kind === 'strategy-rejection') return e.qty === 0 && e.price === null
     return true
   })
 
+  // Chronological ordering against ACTUAL event timestamps: a terminal must not be dated before the
+  // order it resolves (the fill cannot precede the order in real time).
+  let timestampsOrdered = true
+  for (const t of terminalRecs) {
+    const o = orderById.get(t.orderId)
+    if (!o) continue
+    const ot = Date.parse(o.at), tt = Date.parse(t.at)
+    if (!Number.isNaN(ot) && !Number.isNaN(tt) && tt < ot) { timestampsOrdered = false; break }
+  }
+
   return {
     buyQty, sellQty, quantityBalanced, orders, fills, ordersCoverFills,
-    tradePnl, equityDelta, cashConsistent: cashConsistent && chronologicallyValid && equityConsistent,
+    tradePnl, equityDelta, cashConsistent: cashConsistent && chronologicallyValid && equityConsistent && timestampsOrdered,
     totalFees, identitiesValid, terminalStatesValid, recordsValid,
     ok: quantityBalanced && ordersCoverFills && cashConsistent && chronologicallyValid && equityConsistent
-      && identitiesValid && terminalStatesValid && recordsValid,
+      && identitiesValid && terminalStatesValid && recordsValid && timestampsOrdered,
   }
 }
 
@@ -484,7 +481,8 @@ export function runWalkForward(bars: Bar[], candidates: BacktestConfig[], cfg: W
       const { record: testRec, result: testResult } = researchRecord(test, config, symbol, { at })
       buyHoldTestReturn = testResult.buyHoldReturn
       regime = classifyRegime(buyHoldTestReturn, regimeThreshold)
-      executions = executionLedger(fold.index, config, test, testResult.trades, rejectedThisFold)
+      // CP-028 P2: the ledger is the engine's OWN executions (authoritative), not reconstructed.
+      executions = engineLedger(fold.index, config.strategyId, testResult.executions, rejectedThisFold)
       selected = {
         configId: best.configId, strategyId: best.strategyId, params: best.params, config,
         validationReturn: best.validationReturn,
@@ -552,9 +550,13 @@ export function runWalkForward(bars: Bar[], candidates: BacktestConfig[], cfg: W
     aggregatedFoldCount: disjoint.length,
     reconciliationFailures,
     avgTestReturn: checkMetric('avgTestReturn', mean(disjointSelected.map(f => f.selected!.testReturn))),
-    // No-selection AND failed-reconciliation folds are a flat (cash, 0%) outcome — the honest
-    // process-level return across folds (an untrustworthy fold must not inject a fabricated return).
-    avgTestReturnInclNoSelection: checkMetric('avgTestReturnInclNoSelection', mean(disjoint.map(f => f.selected && f.selected.reconciliation.ok ? f.selected.testReturn : 0))),
+    // CP-028 P2: distinguish a genuine NO-TRADE outcome from a FAILED reconciliation. A no-selection
+    // fold held cash: its return is a KNOWN flat 0%. A fold whose ledger failed reconciliation has an
+    // UNKNOWN return — it must NOT be represented as 0 (that would fabricate a flat result); it is
+    // EXCLUDED from this inclusive average entirely (and surfaced as a reconciliationFailures warning).
+    avgTestReturnInclNoSelection: checkMetric('avgTestReturnInclNoSelection', mean(
+      disjoint.filter(f => !(f.selected && !f.selected.reconciliation.ok))
+        .map(f => f.selected ? f.selected.testReturn : 0))),
     avgTurnover: checkMetric('avgTurnover', mean(disjointSelected.map(f => f.selected!.turnover)), { min: 0 }),
     totalFees: checkMetric('totalFees', disjointSelected.reduce((a, f) => a + f.selected!.totalFees, 0), { min: 0 }),
     worstDrawdown: checkMetric('worstDrawdown', disjointSelected.reduce((a, f) => Math.max(a, f.selected!.testDrawdown), 0), { min: 0, max: 1 }),

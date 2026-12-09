@@ -25,13 +25,15 @@ const trade = (over: Partial<Trade> = {}): Trade => ({
   qty: 10, pnl: 100, pnlPct: 0.1, barsHeld: 1, exitReason: 'signal', ...over,
 })
 
-/** A correctly-linked, balanced round trip (buy 10 @100, sell 10 @110; P&L +100, no fees). */
+/** A correctly-linked, balanced round trip (buy 10 @100, sell 10 @110; P&L +100, no fees). CP-028 P2:
+ *  each order and its terminal share a UNIQUE orderId (o1 entry, o2 exit); tradeId 'A' groups the
+ *  whole round trip and is SEPARATE from the order identities. */
 function linkedLedger(): ExecutionRecord[] {
   return [
-    { kind: 'order', foldIndex: 0, strategyId: 'sma-cross', side: 'buy', qty: 10, price: 100, at: 't1', reason: '', tradeId: 'A' },
-    { kind: 'fill', foldIndex: 0, strategyId: 'sma-cross', side: 'buy', qty: 10, price: 100, at: 't1', reason: '', tradeId: 'A' },
-    { kind: 'order', foldIndex: 0, strategyId: 'sma-cross', side: 'sell', qty: 10, price: 110, at: 't2', reason: '', tradeId: 'A' },
-    { kind: 'fill', foldIndex: 0, strategyId: 'sma-cross', side: 'sell', qty: 10, price: 110, at: 't2', reason: '', tradeId: 'A' },
+    { kind: 'order', foldIndex: 0, strategyId: 'sma-cross', side: 'buy', qty: 10, price: 100, at: '2026-01-01T00:00:00Z', reason: '', orderId: 'o1', tradeId: 'A' },
+    { kind: 'fill', foldIndex: 0, strategyId: 'sma-cross', side: 'buy', qty: 10, price: 100, at: '2026-01-01T00:00:00Z', reason: '', orderId: 'o1', tradeId: 'A' },
+    { kind: 'order', foldIndex: 0, strategyId: 'sma-cross', side: 'sell', qty: 10, price: 110, at: '2026-01-02T00:00:00Z', reason: '', orderId: 'o2', tradeId: 'A' },
+    { kind: 'fill', foldIndex: 0, strategyId: 'sma-cross', side: 'sell', qty: 10, price: 110, at: '2026-01-02T00:00:00Z', reason: '', orderId: 'o2', tradeId: 'A' },
   ]
 }
 
@@ -45,13 +47,13 @@ describe('W-04 CP-027 P4 — exact order/fill identities (A)', () => {
 
   it('[DEFECT REPRO] rejects a mismatched fill identity even though quantities and cash balance', () => {
     const execs = linkedLedger()
-    // Corrupt ONLY the sell fill's tradeId: it no longer matches its sell order. Quantities (10/10)
-    // and cash (+100 == P&L) still balance, so the base reported ok=true.
-    execs[3] = { ...execs[3], tradeId: 'B' }
+    // CP-028 P2: corrupt ONLY the sell fill's ORDER id: it no longer resolves its sell order.
+    // Quantities (10/10) and cash (+100 == P&L) still balance, so an aggregate-only check passes.
+    execs[3] = { ...execs[3], orderId: 'ghost' }
     const rec = reconcileFold(execs, [trade()], 10_000, 10_100, 0)
     expect(rec.quantityBalanced).toBe(true)   // aggregate still balances...
     expect(rec.cashConsistent).toBe(true)
-    expect(rec.identitiesValid).toBe(false)    // ...but the identities do not line up
+    expect(rec.identitiesValid).toBe(false)    // ...but the fill does not resolve any order
     expect(rec.ok).toBe(false)
   })
 })
@@ -59,8 +61,8 @@ describe('W-04 CP-027 P4 — exact order/fill identities (A)', () => {
 describe('W-04 CP-027 P4 — terminal-state and record validation (D)', () => {
   it('[DEFECT REPRO] rejects a ledger with an order left in no terminal state', () => {
     const execs = linkedLedger()
-    // A dangling order with no fill, forced-liquidation or rejection sharing its tradeId.
-    execs.push({ kind: 'order', foldIndex: 0, strategyId: 'sma-cross', side: 'buy', qty: 0, price: 100, at: 't3', reason: 'dangling', tradeId: 'X' })
+    // A dangling order (its own orderId o3) with no fill, forced-liquidation or rejection resolving it.
+    execs.push({ kind: 'order', foldIndex: 0, strategyId: 'sma-cross', side: 'buy', qty: 0, price: 100, at: '2026-01-03T00:00:00Z', reason: 'dangling', orderId: 'o3', tradeId: 'X' })
     const rec = reconcileFold(execs, [trade()], 10_000, 10_100, 0)
     expect(rec.quantityBalanced).toBe(true)
     expect(rec.terminalStatesValid).toBe(false)
