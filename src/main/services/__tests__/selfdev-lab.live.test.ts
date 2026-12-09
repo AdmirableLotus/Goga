@@ -34,7 +34,7 @@ const LAB_USER = fs.mkdtempSync(path.join(os.tmpdir(), 'selfdev-lab-user-'))
 vi.mock('electron', () => ({ app: { getPath: () => LAB_USER, getAppPath: () => LAB_USER, isPackaged: false } }))
 vi.mock('../logs', () => ({ LogService: { getInstance: () => ({ info: () => {}, warn: () => {}, error: () => {} }) } }))
 
-import { EvolutionLoop, runCommand as rawRun, testCompletenessProblem } from '../evolution/loop'
+import { EvolutionLoop, runArgv as rawRun, testCompletenessProblem } from '../evolution/loop'
 import { changeRefusals, resolveContainment } from '../evolution/guard'
 
 /** Is genuine OS-enforced isolation available right now? Null on a host with no sandbox wrapper. */
@@ -94,14 +94,17 @@ function stubLoop(root: string, opts: { answers: string[]; buildFails?: boolean;
     if (/npm run build\b/.test(cmd)) return opts.buildFails ? { code: 1, out: 'error: install build failed' } : { code: 0, out: 'built' }
     return { code: 0, out: '' }
   }
-  const router = (cmd: string, cwd: string, ms: number, sig?: AbortSignal) => /^git\s/.test(cmd) ? rawRun(cmd, cwd, ms, sig) : Promise.resolve(toolchain(cmd))
+  // CP-028 P1: structured argv runners — host git via rawRun(file, args); model code → mocked toolchain.
+  const hostRunner = (file: string, args: string[], cwd: string, ms: number, sig?: AbortSignal) =>
+    file === 'git' ? rawRun(file, args, cwd, ms, sig) : Promise.resolve(toolchain([file, ...args].join(' ')))
+  const containmentRun = (argv: string[], _cwd: string, _ms: number, _sig?: AbortSignal) => Promise.resolve(toolchain(argv.join(' ')))
   let ai = 0
   return new EvolutionLoop({
     projectRoot: root, workRoot,
     ask: async () => opts.answers[Math.min(ai++, opts.answers.length - 1)],
     askText: async () => "src/main/services/greet.ts line 2 — returns 'hi' not 'hello'.",
-    status: () => {}, publish: () => {}, hostRun: router,
-    containment: { enforced: true, name: 'lab-stub (fixture)', run: router },
+    status: () => {}, publish: () => {}, hostRun: hostRunner,
+    containment: { enforced: true, name: 'lab-stub (fixture)', run: containmentRun },
     isAccepted: () => opts.isAccepted ?? false,
   })
 }

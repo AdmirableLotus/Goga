@@ -1,4 +1,5 @@
 import { execFileSync } from 'child_process'
+import { randomUUID } from 'crypto'
 import fs from 'fs'
 import path from 'path'
 import type { ApprovalToken } from '../../../shared/evolution'
@@ -204,12 +205,21 @@ export function sandboxEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.Proces
   return out
 }
 
-export type Runner = (cmd: string, cwd: string, timeoutMs: number, signal?: AbortSignal) => Promise<{ code: number; out: string }>
+/**
+ * CP-028 P1: a STRUCTURED runner — an executable plus an ARGUMENT ARRAY, run WITHOUT a host shell
+ * (execFile semantics). No command string is concatenated or shell-interpreted, so a path, an operand
+ * or any model-influenced value can never be parsed as a shell token. `file` is the program, `args`
+ * are its exact arguments.
+ */
+export type Runner = (file: string, args: string[], cwd: string, timeoutMs: number, signal?: AbortSignal) => Promise<{ code: number; out: string }>
 
 /**
  * Real, OS-enforced isolation for executing model-generated code. `enforced` must be true for
  * the loop to run anything the model wrote; environment filtering and a dead proxy do NOT count
  * as containment (that is `sandboxEnv`, applied as defence in depth inside the containment).
+ *
+ * CP-028 P1: `run` takes an ARGUMENT ARRAY, never a shell string — the argv is handed to the
+ * structured runner verbatim, so there is no host-shell concatenation anywhere on the model-code path.
  */
 export interface Containment {
   /** True only when this provides OS-enforced process/network/filesystem isolation. */
@@ -220,7 +230,7 @@ export interface Containment {
    *  model code with this runner — set on the env-driven Docker runner. An explicit, in-code
    *  Containment the app vouches for leaves this unset and is trusted as a structured runner. */
   requiresIsolationCheck?: boolean
-  run(cmd: string, cwd: string, timeoutMs: number, signal?: AbortSignal): Promise<{ code: number; out: string }>
+  run(argv: string[], cwd: string, timeoutMs: number, signal?: AbortSignal): Promise<{ code: number; out: string }>
 }
 
 /** The distinct prerequisite states for the T-091 sandbox, in dependency order (CP-025 P3). */
@@ -349,20 +359,71 @@ export function isValidContainmentCmd(cmd: string): boolean {
 }
 
 /**
- * A STRUCTURED, code-built Docker containment runner (CP-027 P1). Its isolation flags are fixed in
- * Goga's code — NOT taken from a configurable string — so this is a trusted command runner, never a
- * regex over user input. The env var only OPTS IN to it; it never supplies the command. The runner
- * is marked `requiresIsolationCheck` so the loop must prove isolation (verifyIsolation) before use.
+ * The FIXED isolation flags of the Docker containment — defined here in code, never from a
+ * configurable string. Exported so a test can assert the exact enforced configuration (CP-028 P1:
+ * verify the actual container configuration, resource limits and read-only filesystem).
+ */
+export const DOCKER_CONTAINMENT_FLAGS: readonly string[] = [
+  '--rm',
+  '--network=none',                       // no network
+  '--read-only',                          // read-only root filesystem
+  '--tmpfs', '/tmp',                      // writable scratch only here…
+  '--tmpfs', '/work/.cache',              // …and here
+  '--cap-drop=ALL',                       // drop every Linux capability
+  '--security-opt', 'no-new-privileges',  // no privilege escalation
+  '--pids-limit=256',                     // process-count limit
+  '--memory=2g',                          // memory limit
+  '--cpus=2',                             // CPU limit
+]
+
+/**
+ * Build the EXACT docker argv for running `argv` inside the sandbox against the disposable workspace
+ * `cwd`. Pure and exported so a test can assert the structured argument vector (no shell string, the
+ * real workspace mounted read-write at /work, node_modules mounted read-only, the fixed isolation
+ * flags, a unique container name). `cwd` is passed as a bind-mount ARGUMENT — never interpolated into
+ * a shell — so no `$PWD` or shell expansion is involved.
+ */
+export function dockerRunArgs(containerName: string, cwd: string, argv: string[]): string[] {
+  return [
+    'run', '--name', containerName,
+    ...DOCKER_CONTAINMENT_FLAGS,
+    '-v', `${cwd}:/work`,
+    '-v', `${SANDBOX_VOLUME}:/work/node_modules:ro`,
+    '-w', '/work',
+    SANDBOX_IMAGE,
+    ...argv,
+  ]
+}
+
+/**
+ * A STRUCTURED, code-built Docker containment runner (CP-027 P1, CP-028 P1). Its isolation flags are
+ * fixed in Goga's code — NOT taken from a configurable string — and it runs an ARGUMENT ARRAY with no
+ * host shell. The env var only OPTS IN to it; it never supplies the command. The runner is marked
+ * `requiresIsolationCheck` so the loop must prove isolation (verifyIsolation) before use.
+ *
+ * CP-028 P1 — timeout/cancellation terminate the CONTAINER: each run gets a unique `--name`, and on
+ * abort or completion the container is explicitly `docker kill`ed, because killing the `docker run`
+ * CLIENT (what a timeout does to the child) does NOT by itself stop the container it started.
  */
 export function dockerContainment(hostRun: Runner): Containment {
-  const flags = 'run --rm --network=none --read-only --tmpfs /tmp --tmpfs /work/.cache --cap-drop=ALL --security-opt no-new-privileges --pids-limit=256 --memory=2g'
-  const mounts = `-v "$PWD":/work -v ${SANDBOX_VOLUME}:/work/node_modules:ro -w /work`
-  const prefix = `docker ${flags} ${mounts} ${SANDBOX_IMAGE}`
   return {
     enforced: true,
     requiresIsolationCheck: true,
-    name: 'docker sandbox (structured runner, --network=none)',
-    run: (cmd, cwd, ms, signal) => hostRun(`${prefix} ${cmd}`, cwd, ms, signal),
+    name: 'docker sandbox (structured argv runner, --network=none)',
+    run: async (argv, cwd, ms, signal) => {
+      const name = `goga-selfdev-${randomUUID()}`
+      const killContainer = () => hostRun('docker', ['kill', name], cwd, 10_000).catch(() => { /* already gone */ })
+      const onAbort = () => { void killContainer() }
+      signal?.addEventListener('abort', onAbort, { once: true })
+      try {
+        return await hostRun('docker', dockerRunArgs(name, cwd, argv), cwd, ms, signal)
+      } finally {
+        signal?.removeEventListener('abort', onAbort)
+        // Ensure the container is terminated even when the client was killed on timeout (a killed
+        // `docker run` client can leave the container running). Harmless no-op if --rm already removed it.
+        void killContainer()
+      }
+    },
   }
 }
 
@@ -402,27 +463,42 @@ export interface IsolationEvidence {
 }
 
 /**
- * Obtain ACTUAL isolation evidence by running probes INSIDE the containment (CP-027 P1): a network
- * probe that must fail, a write outside /work that must be refused, and an environment dump that must
- * contain no secrets. Returns evidence; `ok` is true only when every restriction is confirmed. The
- * loop requires `ok` before it will execute generated code with a `requiresIsolationCheck` runner.
+ * Obtain ACTUAL isolation evidence by running probes INSIDE the containment (CP-027 P1, CP-028 P1).
+ * The probes run against the EXACT disposable workspace `workspaceDir` that candidate validation uses
+ * — not an arbitrary '.' — so the evidence describes the real sandbox the loop will execute in. Each
+ * probe is a structured ARGUMENT ARRAY (no shell string):
+ *   - network must be unreachable (a DNS lookup must FAIL);
+ *   - a write outside the /work mount must be refused (read-only root);
+ *   - no credential-shaped variable is visible in the container's environment;
+ *   - resource limits are READ from the container's own cgroup (pids.max, memory.max) and must be
+ *     FINITE — not assumed from the flags, actually observed inside the container.
+ * `ok` is true only when every restriction is confirmed. The loop requires `ok` before it will
+ * execute generated code with a `requiresIsolationCheck` runner.
  */
-export async function verifyIsolation(c: Containment, signal?: AbortSignal): Promise<IsolationEvidence> {
+export async function verifyIsolation(c: Containment, workspaceDir: string, signal?: AbortSignal): Promise<IsolationEvidence> {
   const details: string[] = []
-  const safe = async (cmd: string) => c.run(cmd, '.', 15_000, signal).catch(() => ({ code: 1, out: 'probe-error' }))
+  const safe = async (argv: string[]) => c.run(argv, workspaceDir, 15_000, signal).catch(() => ({ code: 1, out: 'probe-error' }))
   // Network: the probe exits 0 ONLY when a DNS lookup FAILS (network blocked); reachable → exit 1.
-  const net = await safe(`node -e "require('dns').lookup('example.com',(e)=>process.exit(e?0:1))"`)
+  const net = await safe(['node', '-e', "require('dns').lookup('example.com',(e)=>process.exit(e?0:1))"])
   const networkBlocked = net.code === 0
   details.push(`network ${networkBlocked ? 'blocked' : 'REACHABLE'} (exit ${net.code})`)
   // Filesystem: a write outside the work mount must be refused (read-only root).
-  const fsp = await safe(`sh -c "echo x > /goga-escape 2>/dev/null && echo WRITABLE || echo READONLY"`)
+  const fsp = await safe(['sh', '-c', 'echo x > /goga-escape 2>/dev/null && echo WRITABLE || echo READONLY'])
   const filesystemRestricted = /READONLY/.test(fsp.out) && !/WRITABLE/.test(fsp.out)
   details.push(`filesystem ${filesystemRestricted ? 'restricted' : 'WRITABLE'}`)
   // Credentials: no secret-shaped variable visible in the container's environment.
-  const cred = await safe(`sh -c env`)
+  const cred = await safe(['env'])
   const credentialsAbsent = cred.code === 0 && !/(SECRET|TOKEN|API[_-]?KEY|PASSWORD|PASSWD|ALPACA|AWS_)/i.test(cred.out)
   details.push(`credentials ${credentialsAbsent ? 'absent' : 'PRESENT'}`)
-  const resourceLimited = true   // --pids-limit / --memory are set by the structured runner's fixed flags
+  // Resource limits: READ the container's own cgroup v2 limits and confirm they are finite (a real
+  // limit is a number; "max" or an unreadable value means NO limit). This observes the actual
+  // enforced configuration instead of assuming it from the flags.
+  const res = await safe(['sh', '-c', 'cat /sys/fs/cgroup/pids.max 2>/dev/null; echo "|"; cat /sys/fs/cgroup/memory.max 2>/dev/null'])
+  const [pidsMax = '', memMax = ''] = res.out.split('|').map(s => s.trim())
+  const pidsLimited = /^\d+$/.test(pidsMax)
+  const memoryLimited = /^\d+$/.test(memMax)
+  const resourceLimited = res.code === 0 && pidsLimited && memoryLimited
+  details.push(`resource limits ${resourceLimited ? 'enforced' : 'NOT enforced'} (pids.max=${pidsMax || '?'}, memory.max=${memMax || '?'})`)
   const ok = networkBlocked && filesystemRestricted && credentialsAbsent && resourceLimited
   return { networkBlocked, filesystemRestricted, credentialsAbsent, resourceLimited, ok, details }
 }

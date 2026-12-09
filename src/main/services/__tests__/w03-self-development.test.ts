@@ -28,7 +28,7 @@ const TMP_USER = fs.mkdtempSync(path.join(os.tmpdir(), 'w03-user-'))
 vi.mock('electron', () => ({ app: { getPath: () => TMP_USER, getAppPath: () => TMP_USER, isPackaged: false } }))
 vi.mock('../logs', () => ({ LogService: { getInstance: () => ({ info: () => {}, warn: () => {}, error: () => {} }) } }))
 
-import { EvolutionLoop, runCommand as rawRun, parseTestFile, testCompletenessProblem, sha256, planProblems, filesInPatch, selfReview } from '../evolution/loop'
+import { EvolutionLoop, runArgv as rawRun, parseTestFile, testCompletenessProblem, sha256, planProblems, filesInPatch, selfReview } from '../evolution/loop'
 import { changeRefusals, changedPathRefusals, sandboxEnv, credentialVar, canonical, matchKey, installRefusal, resolveContainment } from '../evolution/guard'
 import { classifyTestRun, redGreenVerdict, buildRegressionReport } from '../evolution/redgreen'
 import { safetyProblems } from '../selfImprove'
@@ -84,18 +84,20 @@ function makeLoop(root: string, opts: Opts = {}) {
     if (/npm run build\b/.test(cmd)) return opts.buildFails ? { code: 1, out: 'error: install build failed' } : { code: 0, out: 'built' }
     return { code: 0, out: '' }
   }
-  // Host commands → real git; everything else (model code, install's real-tree build/tests) → the
-  // mocked toolchain. The containment STANDS IN for a real OS-enforced sandbox.
-  const router = (cmd: string, cwd: string, ms: number, sig?: AbortSignal) =>
-    /^git\s/.test(cmd) ? rawRun(cmd, cwd, ms, sig) : Promise.resolve(toolchain(cmd))
-  const containment = opts.noContainment ? null : { enforced: true, name: 'test-sandbox (mock)', run: router }
+  // CP-028 P1: structured argv runners. Host commands (git) → real git via rawRun(file, args);
+  // everything else (model code, install's real-tree build/tests) → the mocked toolchain, matched on
+  // the joined argv. The containment STANDS IN for a real OS-enforced sandbox.
+  const hostRunner = (file: string, args: string[], cwd: string, ms: number, sig?: AbortSignal) =>
+    file === 'git' ? rawRun(file, args, cwd, ms, sig) : Promise.resolve(toolchain([file, ...args].join(' ')))
+  const containmentRun = (argv: string[], _cwd: string, _ms: number, _sig?: AbortSignal) => Promise.resolve(toolchain(argv.join(' ')))
+  const containment = opts.noContainment ? null : { enforced: true, name: 'test-sandbox (mock)', run: containmentRun }
   const answers = [FIX, TEST]
   let ai = 0
   const loop = new EvolutionLoop({
     projectRoot: root, workRoot,
     ask: async () => answers[Math.min(ai++, answers.length - 1)],
     askText: async () => REVIEW,
-    status: () => {}, publish: () => {}, hostRun: router, containment,
+    status: () => {}, publish: () => {}, hostRun: hostRunner, containment,
     isAccepted: () => !opts.notAccepted,   // the owner's independent acceptance of the self-dev demonstration
   })
   return { loop, workRoot }
@@ -198,9 +200,10 @@ describe('T-103 — disposable workspace without credentials or network (CP013, 
     // and no GOGA_SELFDEV_SANDBOX_CMD, resolveContainment returns null (the loop stays proposal-only).
     const prev = process.env.GOGA_SELFDEV_SANDBOX_CMD
     delete process.env.GOGA_SELFDEV_SANDBOX_CMD
+    const adapt = (argv: string[], cwd: string, ms: number, sig?: AbortSignal) => rawRun(argv[0], argv.slice(1), cwd, ms, sig)
     expect(resolveContainment(null, rawRun)).toBeNull()
-    expect(resolveContainment({ enforced: false, name: 'not-real', run: rawRun }, rawRun)).toBeNull()
-    expect(resolveContainment({ enforced: true, name: 'real', run: rawRun }, rawRun)?.enforced).toBe(true)
+    expect(resolveContainment({ enforced: false, name: 'not-real', run: adapt }, rawRun)).toBeNull()
+    expect(resolveContainment({ enforced: true, name: 'real', run: adapt }, rawRun)?.enforced).toBe(true)
     if (prev === undefined) delete process.env.GOGA_SELFDEV_SANDBOX_CMD; else process.env.GOGA_SELFDEV_SANDBOX_CMD = prev
   })
 })

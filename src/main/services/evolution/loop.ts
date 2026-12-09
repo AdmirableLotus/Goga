@@ -125,13 +125,19 @@ export function applyEdits(root: string, edits: Plan['edits']): void {
   }
 }
 
-/** Run a command on the HOST (git, patch apply) with credentials stripped and network broken. */
-export function runCommand(cmd: string, cwd: string, timeoutMs: number, signal?: AbortSignal): Promise<{ code: number; out: string }> {
+/**
+ * CP-028 P1: run a program as an EXECUTABLE + ARGUMENT ARRAY, with NO host shell (`shell: false`),
+ * credentials stripped and network broken. Nothing is concatenated into a command string, so no
+ * argument — a path, an operand, or any model-influenced value — can be reinterpreted as a shell
+ * token. Used for host operations (git, patch apply) and, via the structured containment, for the
+ * sandboxed model-code runner. On timeout or abort the child is killed.
+ */
+export function runArgv(file: string, args: string[], cwd: string, timeoutMs: number, signal?: AbortSignal): Promise<{ code: number; out: string }> {
   return new Promise(resolve => {
-    const child = spawn(cmd, { cwd, shell: true, windowsHide: true, env: sandboxEnv(process.env) })
+    const child = spawn(file, args, { cwd, shell: false, windowsHide: true, env: sandboxEnv(process.env) })
     let out = ''
     const add = (b: Buffer) => { out = (out + b.toString()).slice(-200_000) }
-    child.stdout.on('data', add); child.stderr.on('data', add)
+    child.stdout?.on('data', add); child.stderr?.on('data', add)
     const kill = () => { try { child.kill() } catch { /* gone */ } }
     const timer = setTimeout(() => { out += '\n[timed out]'; kill() }, timeoutMs)
     signal?.addEventListener('abort', kill, { once: true })
@@ -372,15 +378,15 @@ export class EvolutionLoop {
     return execFileSync('git', ['-c', 'user.name=Goga', '-c', 'user.email=goga@localhost', '-c', 'core.autocrlf=false', ...args.split(' ')], { cwd, encoding: 'utf8', timeout: 60_000, windowsHide: true }).trim()
   }
 
-  /** A host command (git / patch apply). No model-generated code runs here. */
-  private execHost(cmd: string, cwd: string, timeoutMs: number, signal?: AbortSignal) {
-    return (this.deps.hostRun ?? runCommand)(cmd, cwd, timeoutMs, signal)
+  /** A host command (git / patch apply) as an executable + argument array. No model code runs here. */
+  private execHost(file: string, args: string[], cwd: string, timeoutMs: number, signal?: AbortSignal) {
+    return (this.deps.hostRun ?? runArgv)(file, args, cwd, timeoutMs, signal)
   }
 
-  /** Execute model-generated code — ONLY ever inside real containment. */
-  private execCode(cmd: string, cwd: string, timeoutMs: number, signal?: AbortSignal) {
+  /** Execute model-generated code — ONLY ever inside real containment, as an argument array. */
+  private execCode(argv: string[], cwd: string, timeoutMs: number, signal?: AbortSignal) {
     if (!this.contained) return Promise.reject(new Error('refusing to execute model-generated code: no OS-enforced containment is configured'))
-    return this.contained.run(cmd, cwd, timeoutMs, signal)
+    return this.contained.run(argv, cwd, timeoutMs, signal)
   }
 
   /** The real tree's current HEAD, or null if it cannot be read. */
@@ -458,7 +464,7 @@ export class EvolutionLoop {
     const clean = String(goal ?? '').trim()
     if (clean.length < 12) throw new Error('say what should get better, specifically — "improve your planning failures" rather than "be smarter"')
     this.running = true
-    this.contained = resolveContainment(this.deps.containment, (cmd, cwd, ms, sig) => this.execHost(cmd, cwd, ms, sig))
+    this.contained = resolveContainment(this.deps.containment, (file, args, cwd, ms, sig) => this.execHost(file, args, cwd, ms, sig))
     const baselineCommit = this.realHead()
     const run: EvolutionRun = {
       id: new Date().toISOString().replace(/[:.]/g, '-'), goal: clean, startedAt: new Date().toISOString(), finishedAt: null,
@@ -518,8 +524,9 @@ export class EvolutionLoop {
       // isolation evidence (network blocked, filesystem read-only, no credentials). Without that
       // evidence we drop to proposal-only — a configured command is never trusted on faith.
       if (this.contained?.requiresIsolationCheck) {
-        this.deps.status('Verifying sandbox isolation (network, filesystem, credentials) before executing…')
-        const evidence = await verifyIsolation(this.contained, signal)
+        this.deps.status('Verifying sandbox isolation (network, filesystem, credentials, resource limits) against the disposable workspace before executing…')
+        // CP-028 P1: verify against the EXACT disposable workspace candidate validation will run in.
+        const evidence = await verifyIsolation(this.contained, this.copyDir, signal)
         if (!evidence.ok) {
           this.log(`isolation NOT verified (${evidence.details.join('; ')}); staying proposal-only`)
           this.contained = null
@@ -660,7 +667,7 @@ export class EvolutionLoop {
     //    failure is attributable to the change and the red run reproduces a real defect, not a
     //    broken baseline.
     this.deps.status('Checking the pristine copy is green before changing anything…')
-    const baseline = await this.execCode('npx vitest run', this.copyDir, 900_000, signal)
+    const baseline = await this.execCode(['npx', 'vitest', 'run'], this.copyDir, 900_000, signal)
     if (classifyTestRun(baseline.code, baseline.out).passed !== true) {
       this.setStage('failed')
       throw new Error(`the private copy is not green before the change, so nothing can be proved against it: ${shortFailure(baseline.out, 600)}`)
@@ -671,7 +678,7 @@ export class EvolutionLoop {
     this.deps.status('Reproducing the defect: running the new regression test against the current code…')
     applyEdits(this.copyDir, [test])
     const redTestHash = sha256(fs.readFileSync(inside(this.copyDir, test.file), 'utf8'))
-    const red = await this.execCode(`npx vitest run ${test.file} --reporter=json`, this.copyDir, 300_000, signal)
+    const red = await this.execCode(['npx', 'vitest', 'run', test.file, '--reporter=json'], this.copyDir, 300_000, signal)
     const redVerdict = classifyTestRun(red.code, red.out)
     if (!redVerdict.usable || red.code === 0 || redVerdict.failed < 1 || redVerdict.skipped > 0) {
       this.setStage('failed')
@@ -683,7 +690,7 @@ export class EvolutionLoop {
     this.deps.status('Applying the fix and re-running the same regression…')
     applyEdits(this.copyDir, plan.edits)
     const greenTestHash = sha256(fs.readFileSync(inside(this.copyDir, test.file), 'utf8'))
-    const green = await this.execCode(`npx vitest run ${test.file} --reporter=json`, this.copyDir, 300_000, signal)
+    const green = await this.execCode(['npx', 'vitest', 'run', test.file, '--reporter=json'], this.copyDir, 300_000, signal)
     // The structured regression report: the SAME test (by hash) run as a negative test BEFORE the
     // correction (a genuine assertion failure, non-zero exit, no skips) and AFTER it (a clean pass),
     // with identical case identities and counts. `verified` must be true to go on.
@@ -706,16 +713,16 @@ export class EvolutionLoop {
 
     // 7. Both typechecks, the full suite and a real build.
     this.deps.status('Typechecking the change on the private copy…')
-    const tscMain = await this.execCode('npx tsc -p tsconfig.main.json --noEmit', this.copyDir, 240_000, signal)
+    const tscMain = await this.execCode(['npx', 'tsc', '-p', 'tsconfig.main.json', '--noEmit'], this.copyDir, 240_000, signal)
     if (tscMain.code !== 0) { this.setStage('failed'); throw new Error(`the change did not typecheck (main): ${shortFailure(tscMain.out)}`) }
-    const tscRenderer = await this.execCode('npx tsc -p tsconfig.json --noEmit', this.copyDir, 240_000, signal)
+    const tscRenderer = await this.execCode(['npx', 'tsc', '-p', 'tsconfig.json', '--noEmit'], this.copyDir, 240_000, signal)
     if (tscRenderer.code !== 0) { this.setStage('failed'); throw new Error(`the change did not typecheck (renderer): ${shortFailure(tscRenderer.out)}`) }
     this.deps.status('Running the full test suite on the private copy…')
-    const tests = await this.execCode('npx vitest run', this.copyDir, 900_000, signal)
+    const tests = await this.execCode(['npx', 'vitest', 'run'], this.copyDir, 900_000, signal)
     run.testsPassed = tests.code === 0
     if (tests.code !== 0) { this.setStage('failed'); throw new Error(`the change broke tests: ${shortFailure(tests.out)}`) }
     this.deps.status('Building the change (a real pre-approval build)…')
-    const build = await this.execCode('npm run build:main', this.copyDir, 900_000, signal)
+    const build = await this.execCode(['npm', 'run', 'build:main'], this.copyDir, 900_000, signal)
     run.buildPassed = build.code === 0
     if (build.code !== 0) { this.setStage('failed'); throw new Error(`the change did not build: ${shortFailure(build.out, 700)}`) }
 
@@ -762,7 +769,7 @@ export class EvolutionLoop {
 
     // Installation verification runs model code against the real tree, so it too requires enforced
     // OS containment — fail closed if none is available right now.
-    this.contained = resolveContainment(this.deps.containment, (cmd, cwd, ms, sig) => this.execHost(cmd, cwd, ms, sig))
+    this.contained = resolveContainment(this.deps.containment, (file, args, cwd, ms, sig) => this.execHost(file, args, cwd, ms, sig))
     if (!this.contained) throw new Error('installation verification needs OS-enforced containment to run the build and tests, and none is configured; refusing to install')
 
     // Consume up front: a failed or rolled-back install cannot be retried with the same approval.
@@ -780,18 +787,18 @@ export class EvolutionLoop {
     fs.copyFileSync(patch, savedPatch)
     try {
       this.deps.status('Applying the approved change and rebuilding…')
-      const check = await this.execHost(`git -c core.autocrlf=false apply --check --whitespace=nowarn "${patch}"`, root, 60_000, signal)
+      const check = await this.execHost('git', ['-c', 'core.autocrlf=false', 'apply', '--check', '--whitespace=nowarn', patch], root, 60_000, signal)
       if (check.code !== 0) throw new Error(`the change no longer fits the code: ${check.out.slice(0, 300)}`)
-      const applied = await this.execHost(`git -c core.autocrlf=false apply --whitespace=nowarn "${patch}"`, root, 60_000, signal)
+      const applied = await this.execHost('git', ['-c', 'core.autocrlf=false', 'apply', '--whitespace=nowarn', patch], root, 60_000, signal)
       if (applied.code !== 0) throw new Error(`could not apply the change: ${applied.out.slice(0, 300)}`)
       // The build and tests execute model-generated code, so they run INSIDE containment (git apply
       // above moves no code — it is a host patch operation). Installation verification is contained.
       this.deps.status('Building the approved change inside containment…')
-      const build = await this.execCode('npm run build', root, 900_000, signal)
+      const build = await this.execCode(['npm', 'run', 'build'], root, 900_000, signal)
       run.buildPassed = build.code === 0
       if (build.code !== 0) throw new Error(`the change applied but the app did not build: ${shortFailure(build.out, 700)}`)
       this.deps.status('Running the tests against the real tree, inside containment…')
-      const tests = await this.execCode('npx vitest run', root, 900_000, signal)
+      const tests = await this.execCode(['npx', 'vitest', 'run'], root, 900_000, signal)
       run.testsPassed = tests.code === 0
       if (tests.code !== 0) throw new Error(`the change built but broke tests: ${shortFailure(tests.out, 700)}`)
       this.setStage('done')
@@ -829,14 +836,14 @@ export class EvolutionLoop {
    * the install's signal so a cancellation cannot prevent cleanup.
    */
   private async rollback(root: string, patch: string, snapshot: string, touched: string[], beforeHashes: Record<string, string>): Promise<boolean> {
-    let restored = (await this.execHost(`git -c core.autocrlf=false apply -R --whitespace=nowarn "${patch}"`, root, 60_000)).code === 0
+    let restored = (await this.execHost('git', ['-c', 'core.autocrlf=false', 'apply', '-R', '--whitespace=nowarn', patch], root, 60_000)).code === 0
     if (!restored) {
       // The reverse-apply did not fit (a partial apply). Restore each touched file directly: a file
       // that did not exist before is a creation → remove it; otherwise restore it from the snapshot.
       try {
         for (const f of touched) {
           if (beforeHashes[f] === '') { try { fs.rmSync(path.join(root, f), { force: true }) } catch { /* already gone */ } }
-          else await this.execHost(`git -c core.autocrlf=false checkout ${snapshot} -- "${f}"`, root, 60_000)
+          else await this.execHost('git', ['-c', 'core.autocrlf=false', 'checkout', snapshot, '--', f], root, 60_000)
         }
         restored = true
       } catch { restored = false }
