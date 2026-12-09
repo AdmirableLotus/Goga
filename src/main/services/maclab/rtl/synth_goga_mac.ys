@@ -1,0 +1,23 @@
+# Reproducible generic synthesis of goga_mac — W-07 CP-028 P4 (Yosys).
+#
+# Elaborates the design to technology-independent gates and reports cell/area statistics and
+# structural checks. This is NOT silicon and NOT a functional proof: functional equivalence is the
+# job of goga_mac_vec_tb.sv against the software reference. Run from this rtl/ directory:
+#
+#   yosys -s synth_goga_mac.ys
+#
+# or the one-liner in maclab/hardware.ts synthesisPlan().command.
+
+read_verilog -sv goga_mac.sv
+hierarchy -top goga_mac
+proc
+opt
+fsm
+opt
+memory
+opt
+techmap
+opt
+stat
+check -assert
+write_json goga_mac_netlist.json
