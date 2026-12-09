@@ -313,6 +313,8 @@ export function synthesisPlan(rtlDir = 'src/main/services/maclab/rtl'): Synthesi
   }
 }
 
+export type RtlSimFailureKind = 'toolchain-missing' | 'compile-error' | 'runtime-error' | null
+
 export interface RtlVectorSimResult {
   /** True ONLY when a real simulator compiled and executed the vector testbench. */
   ran: boolean
@@ -321,6 +323,10 @@ export interface RtlVectorSimResult {
   output: string
   /** Non-null when the simulation could not run or did not pass. */
   blocker: string | null
+  /** CP-029 P2: distinguishes WHY the simulation did not run — toolchain absent vs compile/runtime
+   *  failure. 'toolchain-missing' when no simulator is installed; 'compile-error' when iverilog
+   *  failed; 'runtime-error' when vvp failed or the testbench reported FAIL; null when ran+passed. */
+  failureKind: RtlSimFailureKind
 }
 
 /**
@@ -330,18 +336,25 @@ export interface RtlVectorSimResult {
  */
 export function runRtlVectorComparison(ops: MacCycle[], rtlDir: string = path.join(__dirname, 'rtl')): RtlVectorSimResult {
   const tc = probeRtlToolchain()
-  if (!tc.simulatorAvailable) return { ran: false, passed: false, output: '', blocker: tc.blockerMessage }
+  if (!tc.simulatorAvailable) return { ran: false, passed: false, output: '', blocker: tc.blockerMessage, failureKind: 'toolchain-missing' }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-mac-vec-'))
   try {
     const vecPath = path.join(tmp, 'goga_mac_vectors.txt')
     fs.writeFileSync(vecPath, emitVectorFile(ops))
     const outBin = path.join(tmp, 'goga_mac_vec_tb.vvp')
-    execFileSync('iverilog', ['-g2012', '-o', outBin, path.join(rtlDir, 'goga_mac.sv'), path.join(rtlDir, 'goga_mac_vec_tb.sv')], { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'] })
-    const sim = execFileSync('vvp', [outBin, `+vectors=${vecPath}`], { encoding: 'utf8', timeout: 300_000, stdio: ['ignore', 'pipe', 'pipe'] })
+    try {
+      execFileSync('iverilog', ['-g2012', '-o', outBin, path.join(rtlDir, 'goga_mac.sv'), path.join(rtlDir, 'goga_mac_vec_tb.sv')], { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch (err) {
+      return { ran: false, passed: false, output: '', blocker: `RTL compile failed: ${err instanceof Error ? err.message : String(err)}`, failureKind: 'compile-error' }
+    }
+    let sim: string
+    try {
+      sim = execFileSync('vvp', [outBin, `+vectors=${vecPath}`], { encoding: 'utf8', timeout: 300_000, stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch (err) {
+      return { ran: false, passed: false, output: '', blocker: `RTL simulation runtime error: ${err instanceof Error ? err.message : String(err)}`, failureKind: 'runtime-error' }
+    }
     const passed = /\bPASS\b/.test(sim) && !/\b(FAIL|MISMATCH|ERROR)\b/i.test(sim)
-    return { ran: true, passed, output: sim.trim(), blocker: passed ? null : 'RTL vector testbench did not report PASS (mismatch or error)' }
-  } catch (err) {
-    return { ran: false, passed: false, output: '', blocker: `RTL vector simulation failed to run: ${err instanceof Error ? err.message : String(err)}` }
+    return { ran: true, passed, output: sim.trim(), blocker: passed ? null : 'RTL vector testbench did not report PASS (mismatch or error)', failureKind: passed ? null : 'runtime-error' }
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
   }
@@ -361,6 +374,9 @@ export interface HardwareEvidence {
   firstSoftwareMismatch: number | null
   /** Live toolchain probe (which of iverilog/verilator/yosys are present on this host). */
   toolchain: RtlToolchainReport
+  /** CP-029 P2: SHA-256 hashes of the RTL source files used in this harness, keyed by filename.
+   *  Binds the exact RTL source to the evidence so a changed design produces a different fingerprint. */
+  rtlSourceHashes: Record<string, string>
   /** Whether a real RTL simulator ran the vectors. False here when no simulator is installed. */
   rtlRan: boolean
   /** True ONLY when a real simulator executed the vector testbench and it reported PASS. */
@@ -403,6 +419,15 @@ export function buildHardwareEvidence(opts: {
   const softwareEquivalent = firstSoftwareMismatch === null
 
   const toolchain = probeRtlToolchain()
+  // CP-029 P2: hash the RTL source files so a changed design produces a different fingerprint.
+  const rtlDir = opts.rtlDir ?? path.join(__dirname, 'rtl')
+  const rtlSourceHashes: Record<string, string> = {}
+  for (const name of ['goga_mac.sv', 'goga_mac_vec_tb.sv', 'synth_goga_mac.ys']) {
+    try {
+      const content = fs.readFileSync(path.join(rtlDir, name), 'utf8')
+      rtlSourceHashes[name] = crypto.createHash('sha256').update(content).digest('hex')
+    } catch { rtlSourceHashes[name] = '(not found)' }
+  }
   let rtlRan = false, rtlVerified = false, rtlBlocker: string | null = toolchain.blockerMessage
   if (opts.runSimulation) {
     const sim = runRtlVectorComparison(ops, opts.rtlDir ?? path.join(__dirname, 'rtl'))
@@ -421,6 +446,7 @@ export function buildHardwareEvidence(opts: {
     softwareEquivalent,
     firstSoftwareMismatch,
     toolchain,
+    rtlSourceHashes,
     rtlRan,
     rtlVerified,
     rtlBlocker,
@@ -432,8 +458,8 @@ export function buildHardwareEvidence(opts: {
   return evidence
 }
 
-/** Fingerprint binding the harness version, vector configuration, SW-equivalence verdict and the RTL
- *  run status (ran/verified) — NOT the live probe's version strings (host-specific) or ids/timestamps. */
+/** Fingerprint binding the harness version, vector configuration, SW-equivalence verdict, the RTL
+ *  run status (ran/verified), tool version strings, and RTL source hashes (CP-029 P2). */
 export function computeHardwareFingerprint(e: HardwareEvidence): string {
   return exactHash({
     harnessVersion: e.harnessVersion,
@@ -443,6 +469,10 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     firstSoftwareMismatch: e.firstSoftwareMismatch,
     simulatorAvailable: e.toolchain.simulatorAvailable,
     synthesisAvailable: e.toolchain.synthesisAvailable,
+    // CP-029 P2: bind tool version strings so a different toolchain produces a different fingerprint.
+    toolVersions: e.toolchain.probes.map(p => ({ name: p.name, version: p.version })),
+    // CP-029 P2: bind RTL source hashes so a changed design produces a different fingerprint.
+    rtlSourceHashes: e.rtlSourceHashes,
     rtlRan: e.rtlRan,
     rtlVerified: e.rtlVerified,
   })
