@@ -217,6 +217,9 @@ export function simulateTran(nl: TranNetlist, opts: TranOptions): TranResult {
   let expandedSteps = Math.ceil(tEnd / opts.dt)
   for (const el of nl.elements) {
     if (el.waveform?.kind === 'pulse') expandedSteps += 2 * Math.max(0, Math.ceil(tEnd / el.waveform.tPeriod))
+    // CP-028 P3 D1: a delayed STEP contributes exactly one transition edge (at tRise > 0), which is
+    // likewise inserted into the grid below. Count it so the workload bound covers step waveforms too.
+    else if (el.waveform?.kind === 'step' && (el.waveform.tRise ?? 0) > 0) expandedSteps += 1
   }
   if (!Number.isFinite(expandedSteps) || expandedSteps > MAX_TRAN_STEPS)
     throw new Error(`event-expanded step count ${expandedSteps} exceeds MAX_TRAN_STEPS (${MAX_TRAN_STEPS}); reduce pulse frequency, raise dt, or shorten tEnd`)
@@ -224,26 +227,38 @@ export function simulateTran(nl: TranNetlist, opts: TranOptions): TranResult {
   if (!Number.isFinite(expandedWork) || expandedWork > MAX_TRAN_WORK)
     throw new Error(`event-expanded work ${expandedWork.toExponential(2)} (steps·size³) exceeds MAX_TRAN_WORK (${MAX_TRAN_WORK.toExponential(2)})`)
 
-  // Waveform-event-aware time grid (CP-026 P2 D1):
-  // Build the regular grid 0, dt, 2dt, … tEnd, then INSERT the exact rising and falling edges of
-  // every pulse waveform so a short pulse that falls entirely between two regular samples is never
-  // missed. Duplicate times and times outside (0, tEnd] are discarded; the grid is sorted.
+  // Waveform-event-aware time grid (CP-026 P2 D1, extended CP-028 P3 D1):
+  // Build the regular grid 0, dt, 2dt, … tEnd, then INSERT the exact transition instants of every
+  // waveform — a pulse's rising/falling edges AND a delayed step's single transition — so a
+  // discontinuity that falls strictly between two regular samples is never missed. Duplicate times and
+  // times outside (0, tEnd] are discarded; the grid is sorted.
+  //
+  // DISCONTINUITY SEMANTICS (consistent for every waveform): sources are RIGHT-CONTINUOUS — at a
+  // transition instant t the source already holds its NEW (post-transition) value (evalWaveform uses
+  // t >= tRise and tMod < tWidth). Because every transition instant is a grid point, each step's
+  // interior is a single constant segment and the midpoint evaluation (below) samples the correct
+  // side of every edge: the segment ending AT an edge is pre-transition, the segment starting at it
+  // is post-transition.
   const nSteps = Math.ceil(tEnd / opts.dt)
   const timeSet = new Set<number>()
   for (let k = 1; k < nSteps; k++) { const tk = k * opts.dt; if (tk < tEnd) timeSet.add(tk) }
   timeSet.add(tEnd)
-  // Insert pulse edges: for each pulse waveform, add tRise, tRise+tWidth, and subsequent period
-  // boundaries that fall within (0, tEnd].
   for (const el of nl.elements) {
-    if (!el.waveform || el.waveform.kind !== 'pulse') continue
-    const { tRise, tWidth, tPeriod } = el.waveform
-    // First period: rising edge at tRise, falling edge at tRise+tWidth.
-    for (let period = 0; ; period++) {
-      const rise = tRise + period * tPeriod
-      const fall = rise + tWidth
-      if (rise > tEnd && fall > tEnd) break
-      if (rise > 0 && rise <= tEnd) timeSet.add(rise)
-      if (fall > 0 && fall <= tEnd) timeSet.add(fall)
+    if (!el.waveform) continue
+    if (el.waveform.kind === 'pulse') {
+      const { tRise, tWidth, tPeriod } = el.waveform
+      // Each period: a rising edge at tRise+period·tPeriod and a falling edge tWidth later.
+      for (let period = 0; ; period++) {
+        const rise = tRise + period * tPeriod
+        const fall = rise + tWidth
+        if (rise > tEnd && fall > tEnd) break
+        if (rise > 0 && rise <= tEnd) timeSet.add(rise)
+        if (fall > 0 && fall <= tEnd) timeSet.add(fall)
+      }
+    } else if (el.waveform.kind === 'step') {
+      // A delayed step has one transition at tRise (right-continuous); insert it when inside (0, tEnd].
+      const tr = el.waveform.tRise ?? 0
+      if (tr > 0 && tr <= tEnd) timeSet.add(tr)
     }
   }
   const times = [...timeSet].sort((a, b) => a - b)
@@ -273,6 +288,10 @@ export function simulateTran(nl: TranNetlist, opts: TranOptions): TranResult {
   let tPrev = 0
   let lastX: number[] = []
   let lastVNext: number[] = [...vPrev]
+  // CP-028 P3 D3: the MIDPOINT of the final step — the time at which the final solved state's sources
+  // were evaluated. Branch currents must be reported at this SAME instant so currents, node voltages
+  // and energy all refer to one consistent simulation state (not a mix of tEnd and tMid).
+  let lastTMid = tEnd
 
   for (const tNext of times) {
     const dtStep = tNext - tPrev
@@ -362,7 +381,7 @@ export function simulateTran(nl: TranNetlist, opts: TranOptions): TranResult {
     })
 
     for (let i = 0; i <= N; i++) vPrev[i] = vNext[i]
-    lastX = x; lastVNext = vNext
+    lastX = x; lastVNext = vNext; lastTMid = tMid
     tPrev = tNext
     samples.push({ t: tNext, v: [...vNext] })
   }
@@ -371,7 +390,9 @@ export function simulateTran(nl: TranNetlist, opts: TranOptions): TranResult {
   const branchCurrents: BranchCurrent[] = nl.elements.map((el, idx) => {
     let current = 0
     if (el.kind === 'R') current = (lastVNext[el.n1] - lastVNext[el.n2]) / el.value
-    else if (el.kind === 'I') current = el.waveform ? evalWaveform(el.waveform, tEnd) : el.value
+    // CP-028 P3 D3: evaluate the source at the final step's MIDPOINT — the state lastVNext was solved
+    // at — so the I-source branch current is consistent with the reported node voltages and energy.
+    else if (el.kind === 'I') current = el.waveform ? evalWaveform(el.waveform, lastTMid) : el.value
     else if (el.kind === 'V') current = lastX[N + vsIndices.indexOf(idx)]
     else if (el.kind === 'L') current = iL.get(idx) ?? 0
     else if (el.kind === 'C') {
@@ -428,6 +449,29 @@ export function rcDischargeAnalytical(v0: number, r: number, c: number, t: numbe
 /** RL step: i(t) = (V/R)·(1 − e^(−tR/L)). */
 export function rlStepAnalytical(v: number, r: number, l: number, t: number): number {
   return (v / r) * (1 - Math.exp(-t * r / l))
+}
+
+/**
+ * RC charging driven by a DELAYED step (CP-028 P3): the source is 0 before `tRise` and `vHigh`
+ * from `tRise` on, so the capacitor stays at 0 until the step, then charges from that instant:
+ *   v(t) = 0                               for t < tRise
+ *   v(t) = vHigh·(1 − e^(−(t−tRise)/RC))   for t ≥ tRise
+ * The INDEPENDENT reference for a delayed-step RC fixture (assumes the cap began at 0 and vLow = 0).
+ */
+export function rcDelayedStepAnalytical(vHigh: number, r: number, c: number, tRise: number, t: number): number {
+  if (t < tRise) return 0
+  return vHigh * (1 - Math.exp(-(t - tRise) / (r * c)))
+}
+
+/**
+ * RL current driven by a DELAYED step (CP-028 P3): the source is 0 before `tRise` and `v` from
+ * `tRise` on, so the inductor current stays at 0 until the step, then rises from that instant:
+ *   i(t) = 0                              for t < tRise
+ *   i(t) = (v/R)·(1 − e^(−(t−tRise)R/L))  for t ≥ tRise
+ */
+export function rlDelayedStepAnalytical(v: number, r: number, l: number, tRise: number, t: number): number {
+  if (t < tRise) return 0
+  return (v / r) * (1 - Math.exp(-(t - tRise) * r / l))
 }
 
 /**
