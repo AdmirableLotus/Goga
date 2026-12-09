@@ -112,6 +112,9 @@ export interface FoldReconciliation {
   /** CP-027 P4: each record's own fields are valid (side, quantity, price, non-empty timestamp,
    *  and finite non-negative fees). */
   recordsValid: boolean
+  /** CP-029 P3: execution events are in global chronological order across ALL folds — a fill in a
+   *  later fold must not precede an order in an earlier fold. */
+  globalChronologicallyValid: boolean
   ok: boolean
 }
 
@@ -175,6 +178,9 @@ export interface WalkForwardResult {
      *  from the success metrics below (their results are untrustworthy) and surfaced as a warning. */
     reconciliationFailures: number
     avgTestReturn: number
+    /** CP-029 P3: true when avgTestReturn is based on at least one trustworthy fold. False when all
+     *  selected folds failed reconciliation (avgTestReturn would be fabricated as 0). */
+    avgTestReturnAvailable: boolean
     /** No-selection folds counted as a flat (cash, 0%) outcome — the honest process-level return. */
     avgTestReturnInclNoSelection: number
     avgTurnover: number
@@ -349,12 +355,14 @@ export function reconcileFold(executions: ExecutionRecord[], trades: Trade[], st
   // quantity, a finite non-negative price, a side and a parseable timestamp; orders and order-rejections
   // need a parseable timestamp; strategy-rejections carry no order (qty 0, null price, pre-trade, no
   // timestamp). Fees must be finite and non-negative.
+  // CP-029 P3: order prices, when present (limit orders), must be finite and non-negative.
   const parseableAt = (e: ExecutionRecord) => typeof e.at === 'string' && e.at !== '' && !Number.isNaN(Date.parse(e.at))
   const recordsValid = Number.isFinite(totalFees) && totalFees >= 0 && executions.every(e => {
     if (e.kind === 'fill' || e.kind === 'forced-liquidation')
       return e.qty > 0 && typeof e.price === 'number' && Number.isFinite(e.price) && e.price >= 0
         && (e.side === 'buy' || e.side === 'sell') && parseableAt(e)
     if (e.kind === 'order') return e.qty >= 0 && parseableAt(e)
+      && (e.price === null || e.price === undefined || (typeof e.price === 'number' && Number.isFinite(e.price) && e.price >= 0))
     if (e.kind === 'order-rejection') return parseableAt(e)
     if (e.kind === 'strategy-rejection') return e.qty === 0 && e.price === null
     return true
@@ -370,12 +378,26 @@ export function reconcileFold(executions: ExecutionRecord[], trades: Trade[], st
     if (!Number.isNaN(ot) && !Number.isNaN(tt) && tt < ot) { timestampsOrdered = false; break }
   }
 
+  // CP-029 P3: global chronological order across ALL folds — execution events must be non-decreasing
+  // in timestamp order across the entire sequence (a fill in fold N+1 must not precede an order in
+  // fold N). Only records with parseable timestamps are compared.
+  let globalChronologicallyValid = true
+  let lastParsedAt = -Infinity
+  for (const e of executions) {
+    if (e.kind === 'strategy-rejection' || !e.at) continue
+    const t = Date.parse(e.at)
+    if (!Number.isNaN(t)) {
+      if (t < lastParsedAt) { globalChronologicallyValid = false; break }
+      lastParsedAt = t
+    }
+  }
+
   return {
     buyQty, sellQty, quantityBalanced, orders, fills, ordersCoverFills,
     tradePnl, equityDelta, cashConsistent: cashConsistent && chronologicallyValid && equityConsistent && timestampsOrdered,
-    totalFees, identitiesValid, terminalStatesValid, recordsValid,
+    totalFees, identitiesValid, terminalStatesValid, recordsValid, globalChronologicallyValid,
     ok: quantityBalanced && ordersCoverFills && cashConsistent && chronologicallyValid && equityConsistent
-      && identitiesValid && terminalStatesValid && recordsValid && timestampsOrdered,
+      && identitiesValid && terminalStatesValid && recordsValid && timestampsOrdered && globalChronologicallyValid,
   }
 }
 
@@ -550,6 +572,10 @@ export function runWalkForward(bars: Bar[], candidates: BacktestConfig[], cfg: W
     aggregatedFoldCount: disjoint.length,
     reconciliationFailures,
     avgTestReturn: checkMetric('avgTestReturn', mean(disjointSelected.map(f => f.selected!.testReturn))),
+    // CP-029 P3: report whether avgTestReturn is based on trustworthy folds. When all selected folds
+    // failed reconciliation, avgTestReturn is 0 (mean of empty array) which would fabricate a flat
+    // result. avgTestReturnAvailable=false signals that the value is not trustworthy.
+    avgTestReturnAvailable: disjointSelected.length > 0,
     // CP-028 P2: distinguish a genuine NO-TRADE outcome from a FAILED reconciliation. A no-selection
     // fold held cash: its return is a KNOWN flat 0%. A fold whose ledger failed reconciliation has an
     // UNKNOWN return — it must NOT be represented as 0 (that would fabricate a flat result); it is
