@@ -118,6 +118,7 @@ export function validateLabInputs(inputs: LabInput[]): void {
     if (!inp || typeof inp !== 'object') throw new Error(`input ${i} is not an object`)
     if (typeof inp.name !== 'string' || !inp.name.trim()) throw new Error(`input ${i} needs a non-empty name`)
     if (typeof inp.content !== 'string') throw new Error(`input "${inp.name}" content must be a string`)
+    if (!inp.content.trim()) throw new Error(`input "${inp.name}" content must not be empty`)
   }
 }
 
@@ -144,8 +145,8 @@ export function computeReportFingerprint(report: EvidenceReport): string {
 
 /** Assemble a reproducible evidence report from a kind, its inputs and its findings. */
 export function buildEvidenceReport(kind: string, inputs: LabInput[], findings: Finding[], opts: { id?: string; at?: string } = {}): EvidenceReport {
-  if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at))) throw new Error(`invalid evidence timestamp "${opts.at}"`)
-  const sorted = sortFindings(findings)
+  if (typeof kind !== 'string' || !kind.trim()) throw new Error('evidence report kind must be a non-empty string')
+  if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at))) throw new Error(`invalid evidence timestamp "${opts.at}"`) = sortFindings(findings)
   const bySeverity = Object.fromEntries(SEVERITIES.map(s => [s, 0])) as Record<Severity, number>
   const cwe = new Map<string, number>()
   for (const f of sorted) {
