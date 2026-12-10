@@ -133,12 +133,12 @@ describe('W-08 CP-027 P2 — fingerprint binds energy and residuals (D7)', () =>
     // Recompute the fingerprint over the full documented payload INCLUDING energy + maxResidual. On
     // the base (which bound neither) this recomputation does not match r.fingerprint.
     const expected = exactHash({
-      netlist: { nodeCount: nl.nodeCount, elements: nl.elements.map(e => ({ kind: e.kind, n1: e.n1, n2: e.n2, value: e.value, waveform: e.waveform ?? null })) },
+      netlist: { nodeCount: nl.nodeCount, elements: nl.elements.map(e => ({ kind: e.kind, n1: e.n1, n2: e.n2, value: e.value, label: e.label ?? null, waveform: e.waveform ?? null })) },
       tEnd: opts.tEnd, dt: opts.dt, steps: r.samples.length - 1,
       initialVoltages: opts.initialVoltages ?? null,
       initialCurrents: opts.initialCurrents ? [...opts.initialCurrents.entries()].sort((a, b) => a[0] - b[0]) : null,
       samples: r.samples.map(s => ({ t: s.t, v: s.v })),
-      branchCurrents: r.branchCurrents.map(b => ({ index: b.index, kind: b.kind, current: b.current })),
+      branchCurrents: r.branchCurrents.map(b => ({ index: b.index, kind: b.kind, label: b.label ?? null, current: b.current })),
       energy: r.energy, maxResidual: r.maxResidual,
     })
     expect(r.fingerprint).toBe(expected)

@@ -1,0 +1,511 @@
+[33mThe CJS build of Vite's Node API is deprecated. See https://vite.dev/guide/troubleshooting.html#vite-cjs-node-api-deprecated for more details.[39m
+
+[1m[7m[36m RUN [39m[27m[22m [36mv2.1.9 [39m[90mC:/Users/redre/goga-base-r2[39m
+
+ [31m❯[39m src/main/services/__tests__/risk-round2.test.ts [2m([22m[2m33 tests[22m[2m | [22m[31m25 failed[39m[2m)[22m[33m 35007[2mms[22m[39m
+[31m   [31m×[31m 1 — an exposure figure or timestamp that cannot be trusted is refused by name[2m > [22ma working order whose size cannot be worked out is refused, not counted as nothing[90m 40[2mms[22m[31m[39m
+[31m     → expected '' to match /the size of a working buy order on AA…/[39m
+[31m   [31m×[31m 1 — an exposure figure or timestamp that cannot be trusted is refused by name[2m > [22ma NaN exposure field is refused[90m 7[2mms[22m[31m[39m
+[31m     → expected '' to match /exposure figure for working buys on A…/[39m
+[31m   [31m×[31m 1 — an exposure figure or timestamp that cannot be trusted is refused by name[2m > [22ma negative holding value is refused as impossible[90m 7[2mms[22m[31m[39m
+[31m     → expected '' to match /held value.*negative/[39m
+[31m   [31m×[31m 1 — an exposure figure or timestamp that cannot be trusted is refused by name[2m > [22man unsent order with a NaN or zero value is refused[90m 6[2mms[22m[31m[39m
+[31m     → expected '' to match /unsent order i1 has no usable dollar …/[39m
+[31m   [31m×[31m 1 — an exposure figure or timestamp that cannot be trusted is refused by name[2m > [22ma reservation with a NaN value or an unreadable timestamp is refused[90m 20[2mms[22m[31m[39m
+[31m     → expected '' to match /reservation r1 has no usable dollar v…/[39m
+[31m   [31m×[31m 1 — an exposure figure or timestamp that cannot be trusted is refused by name[2m > [22ma reservation older than the staleness bound is refused by name[90m 7[2mms[22m[31m[39m
+[31m     → expected '' to match /reservation r3 is 3600 seconds old/[39m
+[31m   [31m×[31m 1 — an exposure figure or timestamp that cannot be trusted is refused by name[2m > [22ma missing account-read time is refused, because its age cannot be checked[90m 6[2mms[22m[31m[39m
+[31m     → expected '' to match /no time is given for the account read/[39m
+[31m   [31m×[31m 1 — an exposure figure or timestamp that cannot be trusted is refused by name[2m > [22ma negative pending-intent total is refused[90m 6[2mms[22m[31m[39m
+[31m     → expected '' to match /value of unsent orders is not a usabl…/[39m
+[31m   [31m×[31m 2 — the kill switch, the limits and the price are read at the last instant[2m > [22mthe kill switch flipping DURING the submission reads refuses the order[90m 57[2mms[22m[31m[39m
+[31m     → expected true to be false // Object.is equality[39m
+[31m   [31m×[31m 2 — the kill switch, the limits and the price are read at the last instant[2m > [22ma limit tightened DURING the submission reads is the one applied[90m 40[2mms[22m[31m[39m
+[31m     → expected true to be false // Object.is equality[39m
+[31m   [31m×[31m 2 — the kill switch, the limits and the price are read at the last instant[2m > [22ma price that cannot be re-read at submission refuses, rather than sizing on the prepare-time price[90m 31[2mms[22m[31m[39m
+[31m     → expected true to be false // Object.is equality[39m
+[31m   [31m×[31m 3 — sells already committed count against the holding, and a sell cannot open a short[2m > [22misReducing accounts for sells already working or unsent[90m 6[2mms[22m[31m[39m
+[31m     → expected true to be false // Object.is equality[39m
+[31m   [31m×[31m 3 — sells already committed count against the holding, and a sell cannot open a short[2m > [22mtwo overlapping sells of the same holding: only one is sent[90m 59[2mms[22m[31m[39m
+[31m     → expected [ { symbol: 'AAPL', …(4) }, …(1) ] to have a length of 1 but got 2[39m
+[31m   [31m×[31m 3 — sells already committed count against the holding, and a sell cannot open a short[2m > [22ma sell larger than the holding is refused by name instead of becoming a short[90m 7[2mms[22m[31m[39m
+[31m     → expected '' to match /available to sell/[39m
+[31m   [31m×[31m 4 — the position-slot limit counts held positions, working orders and reservations[2m > [22mbuy orders working on two other symbols take two slots, not one[90m 9[2mms[22m[31m[39m
+[31m     → expected '' to match /position-slot limit/[39m
+[31m   [31m×[31m 4 — the position-slot limit counts held positions, working orders and reservations[2m > [22munsent buy orders and reservations take slots too[90m 7[2mms[22m[31m[39m
+[31m     → expected '' to match /position-slot limit/[39m
+[31m   [31m×[31m 5 — order reservations survive a restart and are reconciled with broker records[2m > [22ma sent order leaves a reservation in the persisted risk state[90m 30[2mms[22m[31m[39m
+[31m     → expected false to be true // Object.is equality[39m
+[31m   [31m×[31m 5 — order reservations survive a restart and are reconciled with broker records[2m > [22mreconcile: an order no longer open is released, one still open is kept, an unknown open order is added[90m 11[2mms[22m[31m[39m
+[31m     → expected 'undefined' to be 'function' // Object.is equality[39m
+[31m   [31m×[31m 5 — order reservations survive a restart and are reconciled with broker records[2m > [22mafter a restart the reconciled reservations are what the gate counts[90m 6[2mms[22m[31m[39m
+[31m     → expected 'that would put AAPL at $1600.00, over…' to match /reserved \$500\.00/[39m
+[31m   [31m×[31m 6 — archived journal records are findable, and are never duplicated[2m > [22ma record archived by retention is still findable[33m 3998[2mms[22m[31m[39m
+[31m     → expected 'undefined' to be 'function' // Object.is equality[39m
+[31m   [31m×[31m 6 — archived journal records are findable, and are never duplicated[2m > [22mrunning retention twice does not duplicate a record, and the restored set is unchanged[33m 4214[2mms[22m[31m[39m
+[31m     → (intermediate value).all is not a function[39m
+[31m   [31m×[31m 6 — archived journal records are findable, and are never duplicated[2m > [22ma restart reads the same distinct set, with nothing duplicated[33m 3794[2mms[22m[31m[39m
+[31m     → (intermediate value).all is not a function[39m
+[31m   [31m×[31m 6 — archived journal records are findable, and are never duplicated[2m > [22mthe total distinct count is the same before and after archiving[33m 4212[2mms[22m[31m[39m
+[31m     → j.all is not a function[39m
+[31m   [31m×[31m 6 — archived journal records are findable, and are never duplicated[2m > [22mthe AI-Trader journal finds an archived record and lists no duplicate[33m 18341[2mms[22m[31m[39m
+[31m     → expected [ 'ai-trader-3', …(1999) ] to have a length of 2003 but got 2000[39m
+[31m   [31m×[31m 7 — a reducing sell is exempt from the growth caps only[2m > [22ma reducing sell is NOT exempt from the daily loss limit, and says so[90m 6[2mms[22m[31m[39m
+[31m     → expected '' to match /daily loss limit/[39m
+
+[31m⎯⎯⎯⎯⎯⎯[1m[7m Failed Tests 25 [27m[22m⎯⎯⎯⎯⎯⎯⎯[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m1 — an exposure figure or timestamp that cannot be trusted is refused by name[2m > [22ma working order whose size cannot be worked out is refused, not counted as nothing
+[31m[1mAssertionError[22m: expected '' to match /the size of a working buy order on AA…/[39m
+
+[32m- Expected:[39m 
+/the size of a working buy order on AAPL could not be worked out/
+
+[31m+ Received:[39m 
+""
+
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m153:25[22m[39m
+    [90m151| [39m    [90m// NaN in the running total, every comparison against it is false,[39m…
+    [90m152| [39m    [35mconst[39m r [33m=[39m [34mfinalRiskRefusals[39m([34mbase[39m({ openOrders[33m:[39m [{ symbol[33m:[39m [32m'AAPL'[39m[33m,[39m …
+    [90m153| [39m    [34mexpect[39m(r[33m.[39m[34mjoin[39m([32m' '[39m))[33m.[39m[34mtoMatch[39m([36m/the size of a working buy order on AA[39m…
+    [90m   | [39m                        [31m^[39m
+    [90m154| [39m  })
+    [90m155| [39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/25]⎯[22m[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m1 — an exposure figure or timestamp that cannot be trusted is refused by name[2m > [22ma NaN exposure field is refused
+[31m[1mAssertionError[22m: expected '' to match /exposure figure for working buys on A…/[39m
+
+[32m- Expected:[39m 
+/exposure figure for working buys on AAPL is not a number/
+
+[31m+ Received:[39m 
+""
+
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m158:25[22m[39m
+    [90m156| [39m  [34mit[39m([32m'a NaN exposure field is refused'[39m[33m,[39m () [33m=>[39m {
+    [90m157| [39m    [35mconst[39m r [33m=[39m [34mfinalRiskRefusals[39m([34mbase[39m({ exposure[33m:[39m { [33m...[39m[34memptyExposure[39m([32m'A[39m…
+    [90m158| [39m    [34mexpect[39m(r[33m.[39m[34mjoin[39m([32m' '[39m))[33m.[39m[34mtoMatch[39m([36m/exposure figure for working buys on A[39m…
+    [90m   | [39m                        [31m^[39m
+    [90m159| [39m  })
+    [90m160| [39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/25]⎯[22m[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m1 — an exposure figure or timestamp that cannot be trusted is refused by name[2m > [22ma negative holding value is refused as impossible
+[31m[1mAssertionError[22m: expected '' to match /held value.*negative/[39m
+
+[32m- Expected:[39m 
+/held value.*negative/
+
+[31m+ Received:[39m 
+""
+
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m163:25[22m[39m
+    [90m161| [39m  [34mit[39m([32m'a negative holding value is refused as impossible'[39m[33m,[39m () [33m=>[39m {
+    [90m162| [39m    [35mconst[39m r [33m=[39m [34mfinalRiskRefusals[39m([34mbase[39m({ exposure[33m:[39m { [33m...[39m[34memptyExposure[39m([32m'A[39m…
+    [90m163| [39m    [34mexpect[39m(r[33m.[39m[34mjoin[39m([32m' '[39m))[33m.[39m[34mtoMatch[39m([36m/held value.*negative/[39m)
+    [90m   | [39m                        [31m^[39m
+    [90m164| [39m  })
+    [90m165| [39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/25]⎯[22m[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m1 — an exposure figure or timestamp that cannot be trusted is refused by name[2m > [22man unsent order with a NaN or zero value is refused
+[31m[1mAssertionError[22m: expected '' to match /unsent order i1 has no usable dollar …/[39m
+
+[32m- Expected:[39m 
+/unsent order i1 has no usable dollar value/
+
+[31m+ Received:[39m 
+""
+
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m170:27[22m[39m
+    [90m168| [39m      intents[33m:[39m [{ id[33m:[39m [32m'i1'[39m[33m,[39m mode[33m:[39m [32m'paper'[39m[33m,[39m symbol[33m:[39m [32m'AAPL'[39m[33m,[39m side[33m:[39m [32m'buy'[39m…
+    [90m169| [39m    }))
+    [90m170| [39m    [34mexpect[39m(nan[33m.[39m[34mjoin[39m([32m' '[39m))[33m.[39m[34mtoMatch[39m([36m/unsent order i1 has no usable dolla[39m…
+    [90m   | [39m                          [31m^[39m
+    [90m171| [39m    [35mconst[39m zero [33m=[39m [34mfinalRiskRefusals[39m([34mbase[39m({
+    [90m172| [39m      intents[33m:[39m [{ id[33m:[39m [32m'i2'[39m[33m,[39m mode[33m:[39m [32m'paper'[39m[33m,[39m symbol[33m:[39m [32m'AAPL'[39m[33m,[39m side[33m:[39m [32m'buy'[39m…
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[4/25]⎯[22m[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m1 — an exposure figure or timestamp that cannot be trusted is refused by name[2m > [22ma reservation with a NaN value or an unreadable timestamp is refused
+[31m[1mAssertionError[22m: expected '' to match /reservation r1 has no usable dollar v…/[39m
+
+[32m- Expected:[39m 
+/reservation r1 has no usable dollar value/
+
+[31m+ Received:[39m 
+""
+
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m183:27[22m[39m
+    [90m181| [39m      reservations[33m:[39m [{ id[33m:[39m [32m'r1'[39m[33m,[39m orderId[33m:[39m [32m'o1'[39m[33m,[39m mode[33m:[39m [32m'paper'[39m[33m,[39m symbol[33m:[39m…
+    [90m182| [39m    }))
+    [90m183| [39m    [34mexpect[39m(nan[33m.[39m[34mjoin[39m([32m' '[39m))[33m.[39m[34mtoMatch[39m([36m/reservation r1 has no usable dollar[39m…
+    [90m   | [39m                          [31m^[39m
+    [90m184| [39m
+    [90m185| [39m    [35mconst[39m bad [33m=[39m [34mfinalRiskRefusals[39m([34mbase[39m({
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[5/25]⎯[22m[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m1 — an exposure figure or timestamp that cannot be trusted is refused by name[2m > [22ma reservation older than the staleness bound is refused by name
+[31m[1mAssertionError[22m: expected '' to match /reservation r3 is 3600 seconds old/[39m
+
+[32m- Expected:[39m 
+/reservation r3 is 3600 seconds old/
+
+[31m+ Received:[39m 
+""
+
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m199:25[22m[39m
+    [90m197| [39m      reservations[33m:[39m [{ id[33m:[39m [32m'r3'[39m[33m,[39m orderId[33m:[39m [32m'o3'[39m[33m,[39m mode[33m:[39m [32m'paper'[39m[33m,[39m symbol[33m:[39m…
+    [90m198| [39m    }))
+    [90m199| [39m    [34mexpect[39m(r[33m.[39m[34mjoin[39m([32m' '[39m))[33m.[39m[34mtoMatch[39m([36m/reservation r3 is 3600 seconds old/[39m)
+    [90m   | [39m                        [31m^[39m
+    [90m200| [39m  })
+    [90m201| [39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[6/25]⎯[22m[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m1 — an exposure figure or timestamp that cannot be trusted is refused by name[2m > [22ma missing account-read time is refused, because its age cannot be checked
+[31m[1mAssertionError[22m: expected '' to match /no time is given for the account read/[39m
+
+[32m- Expected:[39m 
+/no time is given for the account read/
+
+[31m+ Received:[39m 
+""
+
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m204:25[22m[39m
+    [90m202| [39m  [34mit[39m([32m'a missing account-read time is refused, because its age cannot b[39m…
+    [90m203| [39m    [35mconst[39m r [33m=[39m [34mfinalRiskRefusals[39m([34mbase[39m({ snapshotAsOf[33m:[39m undefined }))
+    [90m204| [39m    [34mexpect[39m(r[33m.[39m[34mjoin[39m([32m' '[39m))[33m.[39m[34mtoMatch[39m([36m/no time is given for the account read[39m…
+    [90m   | [39m                        [31m^[39m
+    [90m205| [39m  })
+    [90m206| [39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[7/25]⎯[22m[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m1 — an exposure figure or timestamp that cannot be trusted is refused by name[2m > [22ma negative pending-intent total is refused
+[31m[1mAssertionError[22m: expected '' to match /value of unsent orders is not a usabl…/[39m
+
+[32m- Expected:[39m 
+/value of unsent orders is not a usable number/
+
+[31m+ Received:[39m 
+""
+
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m209:25[22m[39m
+    [90m207| [39m  [34mit[39m([32m'a negative pending-intent total is refused'[39m[33m,[39m () [33m=>[39m {
+    [90m208| [39m    [35mconst[39m r [33m=[39m [34mfinalRiskRefusals[39m([34mbase[39m({ pendingIntentNotional[33m:[39m [33m-[39m[34m100[39m }))
+    [90m209| [39m    [34mexpect[39m(r[33m.[39m[34mjoin[39m([32m' '[39m))[33m.[39m[34mtoMatch[39m([36m/value of unsent orders is not a usabl[39m…
+    [90m   | [39m                        [31m^[39m
+    [90m210| [39m  })
+    [90m211| [39m})
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[8/25]⎯[22m[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m2 — the kill switch, the limits and the price are read at the last instant[2m > [22mthe kill switch flipping DURING the submission reads refuses the order
+[31m[1mAssertionError[22m: expected true to be false // Object.is equality[39m
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[32m- false[39m
+[31m+ true[39m
+
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m226:18[22m[39m
+    [90m224| [39m    world[33m.[39mhook [33m=[39m () [33m=>[39m { [34mwriteState[39m({ halted[33m:[39m [35mtrue[39m[33m,[39m haltReason[33m:[39m [32m'flipp[39m…
+    [90m225| [39m    [35mconst[39m r [33m=[39m [35mawait[39m svc[33m.[39m[34msendOrder[39m(intent[33m.[39mid)
+    [90m226| [39m    [34mexpect[39m(r[33m.[39mok)[33m.[39m[34mtoBe[39m([35mfalse[39m)
+    [90m   | [39m                 [31m^[39m
+    [90m227| [39m    [34mexpect[39m(r[33m.[39mmessage)[33m.[39m[34mtoMatch[39m([36m/kill switch is on/[39m)
+    [90m228| [39m    [34mexpect[39m(sent)[33m.[39m[34mtoHaveLength[39m([34m0[39m)
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[9/25]⎯[22m[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m2 — the kill switch, the limits and the price are read at the last instant[2m > [22ma limit tightened DURING the submission reads is the one applied
+[31m[1mAssertionError[22m: expected true to be false // Object.is equality[39m
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[32m- false[39m
+[31m+ true[39m
+
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m244:18[22m[39m
+    [90m242| [39m    [35mconst[39m r [33m=[39m [35mawait[39m svc[33m.[39m[34msendOrder[39m(intent[33m.[39mid)
+    [90m243| [39m    [33mSettingsService[39m[33m.[39m[34mgetInstance[39m()[33m.[39m[35mset[39m({ brokerMaxPositionPct[33m:[39m [34m10[39m } [35mas[39m …
+    [90m244| [39m    [34mexpect[39m(r[33m.[39mok)[33m.[39m[34mtoBe[39m([35mfalse[39m)
+    [90m   | [39m                 [31m^[39m
+    [90m245| [39m    [34mexpect[39m(r[33m.[39mmessage)[33m.[39m[34mtoMatch[39m([36m/per-position limit/[39m)
+    [90m246| [39m    [34mexpect[39m(sent)[33m.[39m[34mtoHaveLength[39m([34m0[39m)
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[10/25]⎯[22m[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m2 — the kill switch, the limits and the price are read at the last instant[2m > [22ma price that cannot be re-read at submission refuses, rather than sizing on the prepare-time price
+[31m[1mAssertionError[22m: expected true to be false // Object.is equality[39m
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[32m- false[39m
+[31m+ true[39m
+
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m258:18[22m[39m
+    [90m256| [39m    svc[33m.[39m[34mapproveIntent[39m(intent[33m.[39mid[33m,[39m [35mtrue[39m)
+    [90m257| [39m    [35mconst[39m r [33m=[39m [35mawait[39m svc[33m.[39m[34msendOrder[39m(intent[33m.[39mid)
+    [90m258| [39m    [34mexpect[39m(r[33m.[39mok)[33m.[39m[34mtoBe[39m([35mfalse[39m)
+    [90m   | [39m                 [31m^[39m
+    [90m259| [39m    [34mexpect[39m(r[33m.[39mmessage)[33m.[39m[34mtoMatch[39m([36m/price of AAPL could not be read at subm[39m…
+    [90m260| [39m    [34mexpect[39m(sent)[33m.[39m[34mtoHaveLength[39m([34m0[39m)
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[11/25]⎯[22m[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m3 — sells already committed count against the holding, and a sell cannot open a short[2m > [22misReducing accounts for sells already working or unsent
+[31m[1mAssertionError[22m: expected true to be false // Object.is equality[39m
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[32m- false[39m
+[31m+ true[39m
+
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m284:40[22m[39m
+    [90m282| [39m  [34mit[39m([32m'isReducing accounts for sells already working or unsent'[39m[33m,[39m () [33m=>[39m {
+    [90m283| [39m    [35mconst[39m e [33m=[39m { [33m...[39m[34memptyExposure[39m([32m'AAPL'[39m)[33m,[39m held[33m:[39m [34m1000[39m[33m,[39m workingSells[33m:[39m [34m60[39m…
+    [90m284| [39m    [34mexpect[39m([34misReducing[39m(e[33m,[39m [32m'sell'[39m[33m,[39m [34m600[39m))[33m.[39m[34mtoBe[39m([35mfalse[39m) [90m// only $400 is sti[39m…
+    [90m   | [39m                                       [31m^[39m
+    [90m285| [39m    [34mexpect[39m([34misReducing[39m(e[33m,[39m [32m'sell'[39m[33m,[39m [34m400[39m))[33m.[39m[34mtoBe[39m([35mtrue[39m)
+    [90m286| [39m    [35mconst[39m pending [33m=[39m { [33m...[39m[34memptyExposure[39m([32m'AAPL'[39m)[33m,[39m held[33m:[39m [34m1000[39m[33m,[39m pendingSel…
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[12/25]⎯[22m[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m3 — sells already committed count against the holding, and a sell cannot open a short[2m > [22mtwo overlapping sells of the same holding: only one is sent
+[31m[1mAssertionError[22m: expected [ { symbol: 'AAPL', …(4) }, …(1) ] to have a length of 1 but got 2[39m
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[32m- 1[39m
+[31m+ 2[39m
+
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m303:18[22m[39m
+    [90m301| [39m    svc[33m.[39m[34mapproveIntent[39m(s2[33m.[39mid[33m,[39m [35mtrue[39m)
+    [90m302| [39m    [35mconst[39m [r1[33m,[39m r2] [33m=[39m [35mawait[39m [33mPromise[39m[33m.[39m[34mall[39m([svc[33m.[39m[34msendOrder[39m(s1[33m.[39mid)[33m,[39m svc[33m.[39m[34msend[39m…
+    [90m303| [39m    [34mexpect[39m(sent)[33m.[39m[34mtoHaveLength[39m([34m1[39m)
+    [90m   | [39m                 [31m^[39m
+    [90m304| [39m    [34mexpect[39m([r1[33m,[39m r2][33m.[39m[34mfilter[39m(r [33m=>[39m r[33m.[39mok))[33m.[39m[34mtoHaveLength[39m([34m1[39m)
+    [90m305| [39m    [35mconst[39m refused [33m=[39m [r1[33m,[39m r2][33m.[39m[34mfind[39m(r [33m=>[39m [33m![39mr[33m.[39mok)[33m![39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[13/25]⎯[22m[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m3 — sells already committed count against the holding, and a sell cannot open a short[2m > [22ma sell larger than the holding is refused by name instead of becoming a short
+[31m[1mAssertionError[22m: expected '' to match /available to sell/[39m
+
+[32m- Expected:[39m 
+/available to sell/
+
+[31m+ Received:[39m 
+""
+
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m314:25[22m[39m
+    [90m312| [39m    [90m// so the short was allowed through as an ordinary order.[39m
+    [90m313| [39m    [35mconst[39m r [33m=[39m [34mfinalRiskRefusals[39m([34mbase[39m({ side[33m:[39m [32m'sell'[39m[33m,[39m notional[33m:[39m [34m1100[39m[33m,[39m p…
+    [90m314| [39m    [34mexpect[39m(r[33m.[39m[34mjoin[39m([32m' '[39m))[33m.[39m[34mtoMatch[39m([36m/available to sell/[39m)
+    [90m   | [39m                        [31m^[39m
+    [90m315| [39m    [34mexpect[39m(r[33m.[39m[34mjoin[39m([32m' '[39m))[33m.[39m[34mtoMatch[39m([36m/open a short/[39m)
+    [90m316| [39m  })
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[14/25]⎯[22m[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m4 — the position-slot limit counts held positions, working orders and reservations[2m > [22mbuy orders working on two other symbols take two slots, not one
+[31m[1mAssertionError[22m: expected '' to match /position-slot limit/[39m
+
+[32m- Expected:[39m 
+/position-slot limit/
+
+[31m+ Received:[39m 
+""
+
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m341:25[22m[39m
+    [90m339| [39m      ][33m,[39m
+    [90m340| [39m    }))
+    [90m341| [39m    [34mexpect[39m(r[33m.[39m[34mjoin[39m([32m' '[39m))[33m.[39m[34mtoMatch[39m([36m/position-slot limit/[39m)
+    [90m   | [39m                        [31m^[39m
+    [90m342| [39m    [34mexpect[39m(r[33m.[39m[34mjoin[39m([32m' '[39m))[33m.[39m[34mtoMatch[39m([36m/would be a new position on AMD/[39m)
+    [90m343| [39m  })
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[15/25]⎯[22m[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m4 — the position-slot limit counts held positions, working orders and reservations[2m > [22munsent buy orders and reservations take slots too
+[31m[1mAssertionError[22m: expected '' to match /position-slot limit/[39m
+
+[32m- Expected:[39m 
+/position-slot limit/
+
+[31m+ Received:[39m 
+""
+
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m353:25[22m[39m
+    [90m351| [39m      ][33m,[39m
+    [90m352| [39m    }))
+    [90m353| [39m    [34mexpect[39m(r[33m.[39m[34mjoin[39m([32m' '[39m))[33m.[39m[34mtoMatch[39m([36m/position-slot limit/[39m)
+    [90m   | [39m                        [31m^[39m
+    [90m354| [39m  })
+    [90m355| [39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[16/25]⎯[22m[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m5 — order reservations survive a restart and are reconciled with broker records[2m > [22ma sent order leaves a reservation in the persisted risk state
+[31m[1mAssertionError[22m: expected false to be true // Object.is equality[39m
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[32m- true[39m
+[31m+ false[39m
+
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m377:57[22m[39m
+    [90m375| [39m    [34mexpect[39m(r[33m.[39mok)[33m.[39m[34mtoBe[39m([35mtrue[39m)
+    [90m376| [39m    [35mconst[39m persisted [33m=[39m [33mJSON[39m[33m.[39m[34mparse[39m(fs[33m.[39m[34mreadFileSync[39m([34mstateFile[39m()[33m,[39m [32m'utf8'[39m))…
+    [90m377| [39m    [34mexpect[39m([33mArray[39m[33m.[39m[34misArray[39m(persisted[33m.[39mstate[33m.[39mreservations))[33m.[39m[34mtoBe[39m([35mtrue[39m)
+    [90m   | [39m                                                        [31m^[39m
+    [90m378| [39m    [34mexpect[39m(persisted[33m.[39mstate[33m.[39mreservations)[33m.[39m[34mtoHaveLength[39m([34m1[39m)
+    [90m379| [39m    [34mexpect[39m(persisted[33m.[39mstate[33m.[39mreservations[33m![39m[[34m0[39m])[33m.[39m[34mtoMatchObject[39m({ orderId[33m:[39m …
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[17/25]⎯[22m[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m5 — order reservations survive a restart and are reconciled with broker records[2m > [22mreconcile: an order no longer open is released, one still open is kept, an unknown open order is added
+[31m[1mAssertionError[22m: expected 'undefined' to be 'function' // Object.is equality[39m
+
+Expected: [32m"[7mf[27mun[7mction[27m"[39m
+Received: [31m"un[7mdefined[27m"[39m
+
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m390:30[22m[39m
+    [90m388| [39m      [33m|[39m ((store[33m:[39m unknown[33m,[39m open[33m:[39m unknown[][33m,[39m opts[33m?[39m[33m:[39m unknown) [33m=>[39m { ok[33m:[39m [35mtr[39m…
+    [90m389| [39m      [33m|[39m undefined
+    [90m390| [39m    [34mexpect[39m([35mtypeof[39m reconcile)[33m.[39m[34mtoBe[39m([32m'function'[39m)
+    [90m   | [39m                             [31m^[39m
+    [90m391| [39m    [35mconst[39m store [33m=[39m [35mnew[39m [33mRiskStateStore[39m({ file[33m:[39m [34mstateFile[39m() })
+    [90m392| [39m    [35mconst[39m first [33m=[39m store[33m.[39m[34mread[39m()
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[18/25]⎯[22m[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m5 — order reservations survive a restart and are reconciled with broker records[2m > [22mafter a restart the reconciled reservations are what the gate counts
+[31m[1mAssertionError[22m: expected 'that would put AAPL at $1600.00, over…' to match /reserved \$500\.00/[39m
+
+[32m- Expected:[39m 
+/reserved \$500\.00/
+
+[31m+ Received:[39m 
+"that would put AAPL at $1600.00, over the 1% per-position limit ($1000.00) — counted: held $1000.00 + this order $600.00 = $1600.00"
+
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m422:25[22m[39m
+    [90m420| [39m    }))
+    [90m421| [39m    [34mexpect[39m(r[33m.[39m[34mjoin[39m([32m' '[39m))[33m.[39m[34mtoMatch[39m([36m/per-position limit/[39m)
+    [90m422| [39m    [34mexpect[39m(r[33m.[39m[34mjoin[39m([32m' '[39m))[33m.[39m[34mtoMatch[39m([36m/reserved \$500\.00/[39m)
+    [90m   | [39m                        [31m^[39m
+    [90m423| [39m  })
+    [90m424| [39m})
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[19/25]⎯[22m[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m6 — archived journal records are findable, and are never duplicated[2m > [22ma record archived by retention is still findable
+[31m[1mAssertionError[22m: expected 'undefined' to be 'function' // Object.is equality[39m
+
+Expected: [32m"[7mf[27mun[7mction[27m"[39m
+Received: [31m"un[7mdefined[27m"[39m
+
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m440:24[22m[39m
+    [90m438| [39m    [35mfor[39m ([35mlet[39m i [33m=[39m [34m0[39m[33m;[39m i [33m<[39m [34m1002[39m[33m;[39m i[33m++[39m) j[33m.[39m[34mappend[39m([34mentry[39m(i))
+    [90m439| [39m    [35mconst[39m all [33m=[39m j[33m.[39mall
+    [90m440| [39m    [34mexpect[39m([35mtypeof[39m all)[33m.[39m[34mtoBe[39m([32m'function'[39m)
+    [90m   | [39m                       [31m^[39m
+    [90m441| [39m    [35mconst[39m merged [33m=[39m all[33m.[39m[34mcall[39m(j)
+    [90m442| [39m    [34mexpect[39m(merged[33m.[39mok)[33m.[39m[34mtoBe[39m([35mtrue[39m)
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[20/25]⎯[22m[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m6 — archived journal records are findable, and are never duplicated[2m > [22mrunning retention twice does not duplicate a record, and the restored set is unchanged
+[31m[1mTypeError[22m: (intermediate value).all is not a function[39m
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m457:134[22m[39m
+    [90m455| [39m    [35mconst[39m j2 [33m=[39m [35mnew[39m [33mTradingJournal[39m(file)
+    [90m456| [39m    [35mfor[39m ([35mlet[39m i [33m=[39m [34m1002[39m[33m;[39m i [33m<[39m [34m1010[39m[33m;[39m i[33m++[39m) j2[33m.[39m[34mappend[39m([34mentry[39m(i)) [90m// a second [39m…
+    [90m457| [39m    [35mconst[39m merged [33m=[39m ([35mnew[39m [33mTradingJournal[39m(file) [35mas[39m unknown [35mas[39m { all[33m:[39m () [33m=[39m…
+    [90m   | [39m                                                                                                                                     [31m^[39m
+    [90m458| [39m    [35mconst[39m keys [33m=[39m merged[33m.[39mentries[33m.[39m[34mmap[39m(key)
+    [90m459| [39m    [34mexpect[39m([35mnew[39m [33mSet[39m(keys)[33m.[39msize)[33m.[39m[34mtoBe[39m(keys[33m.[39mlength) [90m// no record twice[39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[21/25]⎯[22m[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m6 — archived journal records are findable, and are never duplicated[2m > [22ma restart reads the same distinct set, with nothing duplicated
+[31m[1mTypeError[22m: (intermediate value).all is not a function[39m
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m466:108[22m[39m
+    [90m464| [39m    [35mconst[39m file [33m=[39m path[33m.[39m[34mjoin[39m(dir[33m,[39m [32m'restart-journal.json'[39m)
+    [90m465| [39m    [35mfor[39m ([35mlet[39m i [33m=[39m [34m0[39m[33m;[39m i [33m<[39m [34m1002[39m[33m;[39m i[33m++[39m) [35mnew[39m [33mTradingJournal[39m(file)[33m.[39m[34mappend[39m([34ment[39m…
+    [90m466| [39m    [35mconst[39m first [33m=[39m ([35mnew[39m [33mTradingJournal[39m(file) [35mas[39m unknown [35mas[39m { all[33m:[39m () [33m=>[39m…
+    [90m   | [39m                                                                                                           [31m^[39m
+    [90m467| [39m    [35mconst[39m second [33m=[39m ([35mnew[39m [33mTradingJournal[39m(file) [35mas[39m unknown [35mas[39m { all[33m:[39m () [33m=[39m…
+    [90m468| [39m    [34mexpect[39m(second[33m.[39mentries[33m.[39mlength)[33m.[39m[34mtoBe[39m(first[33m.[39mentries[33m.[39mlength)
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[22/25]⎯[22m[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m6 — archived journal records are findable, and are never duplicated[2m > [22mthe total distinct count is the same before and after archiving
+[31m[1mTypeError[22m: j.all is not a function[39m
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m476:86[22m[39m
+    [90m474| [39m    [35mconst[39m j [33m=[39m [35mnew[39m [33mTradingJournal[39m(file)
+    [90m475| [39m    [35mfor[39m ([35mlet[39m i [33m=[39m [34m0[39m[33m;[39m i [33m<[39m [34m999[39m[33m;[39m i[33m++[39m) j[33m.[39m[34mappend[39m([34mentry[39m(i))
+    [90m476| [39m    [35mconst[39m before [33m=[39m (j [35mas[39m unknown [35mas[39m { all[33m:[39m () [33m=>[39m { ok[33m:[39m [35mtrue[39m[33m;[39m entries[33m:[39m …
+    [90m   | [39m                                                                                     [31m^[39m
+    [90m477| [39m    j[33m.[39m[34mappend[39m([34mentry[39m([34m999[39m))[33m;[39m j[33m.[39m[34mappend[39m([34mentry[39m([34m1000[39m))[33m;[39m j[33m.[39m[34mappend[39m([34mentry[39m([34m1001[39m))…
+    [90m478| [39m    [35mconst[39m after [33m=[39m (j [35mas[39m unknown [35mas[39m { all[33m:[39m () [33m=>[39m { ok[33m:[39m [35mtrue[39m[33m;[39m entries[33m:[39m u…
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[23/25]⎯[22m[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m6 — archived journal records are findable, and are never duplicated[2m > [22mthe AI-Trader journal finds an archived record and lists no duplicate
+[31m[1mAssertionError[22m: expected [ 'ai-trader-3', …(1999) ] to have a length of 2003 but got 2000[39m
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[32m- 2003[39m
+[31m+ 2000[39m
+
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m498:17[22m[39m
+    [90m496| [39m    [35mconst[39m ids [33m=[39m (reopened [35mas[39m unknown [35mas[39m { entries[33m:[39m () [33m=>[39m { original[33m:[39m {…
+    [90m497| [39m    [34mexpect[39m([35mnew[39m [33mSet[39m(ids)[33m.[39msize)[33m.[39m[34mtoBe[39m(ids[33m.[39mlength)
+    [90m498| [39m    [34mexpect[39m(ids)[33m.[39m[34mtoHaveLength[39m(cap [33m+[39m [34m3[39m)
+    [90m   | [39m                [31m^[39m
+    [90m499| [39m    [34mexpect[39m(reopened[33m.[39m[34mentry[39m([32m'ai-trader-0'[39m))[33m.[39mnot[33m.[39m[34mtoBeNull[39m() [90m// archived, [39m…
+    [90m500| [39m  })
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[24/25]⎯[22m[39m
+
+[31m[1m[7m FAIL [27m[22m[39m src/main/services/__tests__/risk-round2.test.ts[2m > [22m7 — a reducing sell is exempt from the growth caps only[2m > [22ma reducing sell is NOT exempt from the daily loss limit, and says so
+[31m[1mAssertionError[22m: expected '' to match /daily loss limit/[39m
+
+[32m- Expected:[39m 
+/daily loss limit/
+
+[31m+ Received:[39m 
+""
+
+[36m [2m❯[22m src/main/services/__tests__/risk-round2.test.ts:[2m515:25[22m[39m
+    [90m513| [39m    [90m// cc69ee1 allowed this exit through: an exemption the user never [39m…
+    [90m514| [39m    [35mconst[39m r [33m=[39m [34mfinalRiskRefusals[39m([34mbase[39m({ dayPnlPct[33m:[39m [33m-[39m[34m5[39m[33m,[39m side[33m:[39m [32m'sell'[39m[33m,[39m no…
+    [90m515| [39m    [34mexpect[39m(r[33m.[39m[34mjoin[39m([32m' '[39m))[33m.[39m[34mtoMatch[39m([36m/daily loss limit/[39m)
+    [90m   | [39m                        [31m^[39m
+    [90m516| [39m    [34mexpect[39m(r[33m.[39m[34mjoin[39m([32m' '[39m))[33m.[39m[34mtoMatch[39m([36m/closing order is not exempt/[39m)
+    [90m517| [39m  })
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[25/25]⎯[22m[39m
+
+[2m Test Files [22m [1m[31m1 failed[39m[22m[90m (1)[39m
+[2m      Tests [22m [1m[31m25 failed[39m[22m[2m | [22m[1m[32m8 passed[39m[22m[90m (33)[39m
+[2m   Start at [22m 18:37:02
+[2m   Duration [22m 35.89s[2m (transform 228ms, setup 0ms, collect 417ms, tests 35.01s, environment 0ms, prepare 157ms)[22m
+

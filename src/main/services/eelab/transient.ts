@@ -160,9 +160,13 @@ function validateTranOptions(opts: TranOptions, nodeCount: number, size: number)
   const work = nSteps * size * size * size
   if (work > MAX_TRAN_WORK)
     throw new Error(`estimated solver work ${work.toExponential(2)} (steps·size³) exceeds MAX_TRAN_WORK (${MAX_TRAN_WORK.toExponential(2)})`)
-  if (opts.initialVoltages) for (let i = 1; i <= nodeCount; i++) {
-    const v = opts.initialVoltages[i]
-    if (v !== undefined && !Number.isFinite(v)) throw new Error(`initial voltage at node ${i} must be finite (got ${v})`)
+  if (opts.initialVoltages) {
+    if (opts.initialVoltages.length < nodeCount + 1)
+      throw new Error(`initialVoltages must have at least ${nodeCount + 1} entries (indices 0..${nodeCount}) for nodeCount=${nodeCount}; got length ${opts.initialVoltages.length}`)
+    for (let i = 1; i <= nodeCount; i++) {
+      const v = opts.initialVoltages[i]
+      if (v !== undefined && !Number.isFinite(v)) throw new Error(`initial voltage at node ${i} must be finite (got ${v})`)
+    }
   }
   if (opts.initialCurrents) for (const [idx, v] of opts.initialCurrents) {
     if (!Number.isFinite(v)) throw new Error(`initial inductor current for element ${idx} must be finite (got ${v})`)
@@ -419,13 +423,13 @@ export function simulateTran(nl: TranNetlist, opts: TranOptions): TranResult {
   if (!Number.isFinite(maxResidual)) throw new Error(`non-finite maximum residual (${maxResidual})`)
 
   const fingerprint = exactHash({
-    netlist: { nodeCount: nl.nodeCount, elements: nl.elements.map(e => ({ kind: e.kind, n1: e.n1, n2: e.n2, value: e.value, waveform: e.waveform ?? null })) },
+    netlist: { nodeCount: nl.nodeCount, elements: nl.elements.map(e => ({ kind: e.kind, n1: e.n1, n2: e.n2, value: e.value, label: e.label ?? null, waveform: e.waveform ?? null })) },
     tEnd, dt: opts.dt, steps: samples.length - 1,
     // CP-026 P2 D6: bind initial conditions so different starting states produce different fingerprints.
     initialVoltages: opts.initialVoltages ?? null,
     initialCurrents: opts.initialCurrents ? [...opts.initialCurrents.entries()].sort((a, b) => a[0] - b[0]) : null,
     samples: samples.map(s => ({ t: s.t, v: s.v })),
-    branchCurrents: branchCurrents.map(b => ({ index: b.index, kind: b.kind, current: b.current })),
+    branchCurrents: branchCurrents.map(b => ({ index: b.index, kind: b.kind, label: b.label ?? null, current: b.current })),
     // CP-027 P2 D7: bind the derived energy balance and worst-case residual so a fingerprint match
     // certifies the full reproducible result, not just the sampled node voltages.
     energy, maxResidual,
