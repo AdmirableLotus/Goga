@@ -146,7 +146,8 @@ export function computeReportFingerprint(report: EvidenceReport): string {
 /** Assemble a reproducible evidence report from a kind, its inputs and its findings. */
 export function buildEvidenceReport(kind: string, inputs: LabInput[], findings: Finding[], opts: { id?: string; at?: string } = {}): EvidenceReport {
   if (typeof kind !== 'string' || !kind.trim()) throw new Error('evidence report kind must be a non-empty string')
-  if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at))) throw new Error(`invalid evidence timestamp "${opts.at}"`) = sortFindings(findings)
+  if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at))) throw new Error(`invalid evidence timestamp "${opts.at}"`)
+  const sorted = sortFindings(findings)
   const bySeverity = Object.fromEntries(SEVERITIES.map(s => [s, 0])) as Record<Severity, number>
   const cwe = new Map<string, number>()
   for (const f of sorted) {
