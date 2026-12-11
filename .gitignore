@@ -32,3 +32,6 @@ shots/
 verify-alpaca-key.cjs
 # Stray 0-byte file from a shell quoting accident
 '
+
+# Diagnostic run outputs — kept locally, never committed
+_diag_out/
