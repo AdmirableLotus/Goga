@@ -93,7 +93,7 @@ function fakeAlpaca(over: Partial<World> = {}) {
     }
     if (p.endsWith('/account')) return json({ status: 'ACTIVE', currency: 'USD', equity: String(world.equity), cash: String(world.equity), buying_power: String(world.equity), last_equity: String(world.equity) })
     if (p.endsWith('/positions')) return json(world.positions)
-    if (p.includes('/bars')) return json({ bars: [{ t: '2026-12-03T05:00:00Z', o: 100, h: 100, l: 100, c: 100, v: 1000 }] })
+    if (p.includes('/bars')) return json({ bars: [{ t: new Date(Date.now() - 60_000).toISOString(), o: 100, h: 100, l: 100, c: 100, v: 1000 }] })
     return json({})
   }) as unknown as typeof fetch
   const posts = () => requests.filter(r => r.method === 'POST' && r.path.endsWith('/orders')).length
