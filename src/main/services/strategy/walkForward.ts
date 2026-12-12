@@ -115,6 +115,12 @@ export interface FoldReconciliation {
   /** CP-029 P3: execution events are in global chronological order across ALL folds — a fill in a
    *  later fold must not precede an order in an earlier fold. */
   globalChronologicallyValid: boolean
+  /** CP-032 P3: the net position never goes negative (no sell before its matching buy). */
+  chronologicallyValid: boolean
+  /** CP-032 P3: endingEquity is a finite number. */
+  equityConsistent: boolean
+  /** CP-032 P3: every fill is dated at or after its matching order. */
+  timestampsOrdered: boolean
   ok: boolean
 }
 
@@ -394,8 +400,10 @@ export function reconcileFold(executions: ExecutionRecord[], trades: Trade[], st
 
   return {
     buyQty, sellQty, quantityBalanced, orders, fills, ordersCoverFills,
-    tradePnl, equityDelta, cashConsistent: cashConsistent && chronologicallyValid && equityConsistent && timestampsOrdered,
+    tradePnl, equityDelta,
+    cashConsistent: cashConsistent && chronologicallyValid && equityConsistent && timestampsOrdered,
     totalFees, identitiesValid, terminalStatesValid, recordsValid, globalChronologicallyValid,
+    chronologicallyValid, equityConsistent, timestampsOrdered,
     ok: quantityBalanced && ordersCoverFills && cashConsistent && chronologicallyValid && equityConsistent
       && identitiesValid && terminalStatesValid && recordsValid && timestampsOrdered && globalChronologicallyValid,
   }
