@@ -585,10 +585,15 @@ export function probeHostPrerequisites(): HostPrerequisiteReport {
     instruction: 'Enable Intel VT-x / AMD-V in your BIOS/UEFI firmware settings. Required for Docker Desktop and WSL 2.',
   })
 
-  const ready = dockerInstalled && dockerDaemonRunning
-  const summary = ready
-    ? 'Docker is installed and running. WSL and virtualisation status noted above.'
-    : `Docker prerequisites not met: ${missingSteps.map(s => s.what).join('; ')}.`
+  const dockerReady = dockerInstalled && dockerDaemonRunning
+  // CP-032 P1: the summary must reflect ALL missing prerequisites, not just Docker status.
+  // The base only checked dockerReady and produced a misleadingly positive summary when
+  // Docker was ready but WSL or virtualisation was missing.
+  const summary = missingSteps.length === 0
+    ? 'Docker is installed and running. All prerequisites met.'
+    : dockerReady
+      ? `Docker is installed and running, but prerequisites are missing: ${missingSteps.map(s => s.what).join('; ')}.`
+      : `Docker prerequisites not met: ${missingSteps.map(s => s.what).join('; ')}.`
 
   return { dockerInstalled, dockerDaemonRunning, wslAvailable, virtualizationEnabled, missingSteps, summary }
 }
