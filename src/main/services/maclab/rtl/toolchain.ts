@@ -74,6 +74,8 @@ export function probeRtlToolchain(): RtlToolchainReport {
   }
 }
 
+export type RtlSimFailureKind = 'toolchain-missing' | 'compile-error' | 'runtime-error' | null
+
 export interface RtlSimResult {
   /** True ONLY when a real simulator compiled and executed the testbench. */
   ran: boolean
@@ -82,6 +84,10 @@ export interface RtlSimResult {
   output: string
   /** Non-null when the simulation could not run or did not pass. */
   blocker: string | null
+  /** CP-032 P4: distinguishes WHY the simulation did not run — toolchain absent vs compile/runtime
+   *  failure. 'toolchain-missing' when no simulator is installed; 'compile-error' when iverilog
+   *  failed; 'runtime-error' when vvp failed or the testbench reported FAIL; null when ran+passed. */
+  failureKind: RtlSimFailureKind
 }
 
 /**
@@ -93,16 +99,23 @@ export interface RtlSimResult {
  */
 export function runRtlSimulation(rtlDir: string = __dirname): RtlSimResult {
   const tc = probeRtlToolchain()
-  if (!tc.simulatorAvailable) return { ran: false, passed: false, output: '', blocker: tc.blockerMessage }
+  if (!tc.simulatorAvailable) return { ran: false, passed: false, output: '', blocker: tc.blockerMessage, failureKind: 'toolchain-missing' }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-mac-rtl-'))
   try {
     const outBin = path.join(tmp, 'goga_mac_tb.vvp')
-    execFileSync('iverilog', ['-g2012', '-o', outBin, path.join(rtlDir, 'goga_mac.sv'), path.join(rtlDir, 'goga_mac_tb.sv')], { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'] })
-    const sim = execFileSync('vvp', [outBin], { encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'] })
+    try {
+      execFileSync('iverilog', ['-g2012', '-o', outBin, path.join(rtlDir, 'goga_mac.sv'), path.join(rtlDir, 'goga_mac_tb.sv')], { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch (err) {
+      return { ran: false, passed: false, output: '', blocker: `RTL compile failed: ${err instanceof Error ? err.message : String(err)}`, failureKind: 'compile-error' }
+    }
+    let sim: string
+    try {
+      sim = execFileSync('vvp', [outBin], { encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch (err) {
+      return { ran: false, passed: false, output: '', blocker: `RTL simulation runtime error: ${err instanceof Error ? err.message : String(err)}`, failureKind: 'runtime-error' }
+    }
     const passed = /\bPASS\b/.test(sim) && !/\b(FAIL|MISMATCH|ERROR)\b/i.test(sim)
-    return { ran: true, passed, output: sim.trim(), blocker: passed ? null : 'RTL testbench did not report PASS (mismatch or error)' }
-  } catch (err) {
-    return { ran: false, passed: false, output: '', blocker: `RTL simulation failed to run: ${err instanceof Error ? err.message : String(err)}` }
+    return { ran: true, passed, output: sim.trim(), blocker: passed ? null : 'RTL testbench did not report PASS (mismatch or error)', failureKind: passed ? null : 'runtime-error' }
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
   }
