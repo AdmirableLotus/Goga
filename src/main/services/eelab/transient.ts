@@ -185,9 +185,16 @@ function gaussSolve(A: number[][], b: number[]): number[] {
     [M[col], M[maxRow]] = [M[maxRow], M[col]]
     const pivot = M[col][col]
     const rowMax = M[col].slice(0, n).reduce((m, v) => Math.max(m, Math.abs(v)), 0)
-    if (rowMax > 0 && Math.abs(pivot) / rowMax < 1e-10)
-      throw new Error(`singular at column ${col}`)
-    if (pivot === 0) throw new Error(`zero pivot at column ${col}`)
+    // CP-032 P2: align with nodal.ts gaussianSolve — use a unified relative check.
+    // When rowMax === 0 (all-zero row), use |pivot| directly so a tiny non-zero pivot
+    // in an all-zero row is caught (the old two-check approach left a gap there).
+    const relPivot = rowMax > 0 ? Math.abs(pivot) / rowMax : Math.abs(pivot)
+    if (relPivot < 1e-10)
+      throw new Error(
+        `MNA matrix is singular or near-singular at column ${col} ` +
+        `(pivot=${pivot.toExponential(3)}, row_max=${rowMax.toExponential(3)}); ` +
+        `check for floating nodes or conflicting voltage sources`
+      )
     for (let row = col + 1; row < n; row++) {
       const f = M[row][col] / pivot
       for (let k = col; k <= n; k++) M[row][k] -= f * M[col][k]
