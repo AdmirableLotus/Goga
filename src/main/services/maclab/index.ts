@@ -1,5 +1,6 @@
 export * from './mac'
 export * from './report'
 export * from './hardware'
+export * from './macarray'
 export { probeRtlToolchain } from './rtl/toolchain'
 export type { RtlToolchainReport, ToolProbe } from './rtl/toolchain'

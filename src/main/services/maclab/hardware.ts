@@ -9,6 +9,10 @@ import {
   INT8_MIN, INT8_MAX, INT32_MIN, INT32_MAX,
 } from './mac'
 import { probeRtlToolchain, type RtlToolchainReport } from './rtl/toolchain'
+import {
+  verifyMacArray, standardArrayCases,
+  type MacArrayReport,
+} from './macarray'
 
 /**
  * W-07 CP-028 P4 — Goga-MAC HARDWARE milestone (additive; the frozen W-07 software at dca08fb is NOT
@@ -386,6 +390,8 @@ export interface HardwareEvidence {
   /** Exact prerequisites and reproducible commands, so a toolchain host can reproduce this. */
   prerequisites: ToolPrerequisite[]
   synthesis: SynthesisPlan
+  /** CP-038: array verification report — N×M MAC array model vs independent BigInt reference. */
+  arrayEvidence: MacArrayReport
   fingerprint: string
 }
 
@@ -437,9 +443,13 @@ export function buildHardwareEvidence(opts: {
     rtlBlocker = 'a simulator is present but runSimulation was not requested — RTL not run in this report'
   }
 
+  const at = (opts.at !== undefined ? new Date(opts.at) : new Date()).toISOString()
+  const arrayCases = standardArrayCases({ rows: 4, cols: 4, randomCount: 4 })
+  const arrayEvidence = verifyMacArray(arrayCases, 'wrap', { at })
+
   const evidence: HardwareEvidence = {
     id: newId(opts.id),
-    at: (opts.at !== undefined ? new Date(opts.at) : new Date()).toISOString(),
+    at,
     harnessVersion: HARDWARE_HARNESS_VERSION,
     cycleCount: ops.length,
     vectorOptions,
@@ -452,6 +462,7 @@ export function buildHardwareEvidence(opts: {
     rtlBlocker,
     prerequisites: rtlPrerequisites(opts.rtlDir ? opts.rtlDir : undefined),
     synthesis: synthesisPlan(opts.rtlDir ? opts.rtlDir : undefined),
+    arrayEvidence,
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -475,6 +486,8 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     rtlSourceHashes: e.rtlSourceHashes,
     rtlRan: e.rtlRan,
     rtlVerified: e.rtlVerified,
+    arrayFingerprint: e.arrayEvidence.fingerprint,
+    arrayAllMatch: e.arrayEvidence.allMatch,
   })
 }
 
