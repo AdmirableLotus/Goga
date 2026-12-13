@@ -225,6 +225,11 @@ export function standardArrayCases(opts: {
   const cols = opts.cols ?? 4
   assertDim('rows', rows, MAX_ARRAY_ROWS)
   assertDim('cols', cols, MAX_ARRAY_COLS)
+  // CP-039 P2-B: bound total cases before generating them.
+  const fixedCount = 6  // all+max, all-min, all+max·-min, zero-act, zero-wt, identity
+  const randomCount = opts.randomCount ?? 4
+  if (fixedCount + randomCount > MAX_ARRAY_VECTORS)
+    throw new Error(`standardArrayCases: total cases ${fixedCount + randomCount} would exceed MAX_ARRAY_VECTORS (${MAX_ARRAY_VECTORS})`)
   const rng = mulberry32(opts.seed ?? 0xDEADBEEF)
   const fill2d = (v: number) => Array.from({ length: rows }, () => Array.from({ length: cols }, () => v))
   const cases: ArrayTestCase[] = [
@@ -246,6 +251,17 @@ export function standardArrayCases(opts: {
 
 // ── verification report ───────────────────────────────────────────────────────────────────────────
 
+export interface ArrayRowStep {
+  col: number
+  wij: number
+  xj: number
+  /** Model accumulator after this step. */
+  modelAcc: number
+  /** Independent BigInt reference accumulator after this step. */
+  refAcc: number
+  match: boolean
+}
+
 export interface ArrayCaseResult {
   name: string
   rows: number
@@ -259,6 +275,9 @@ export interface ArrayCaseResult {
   allRowsMatch: boolean
   /** Index of the first mismatching row, or null. */
   firstMismatchRow: number | null
+  /** CP-039 P2-A: per-row cycle-by-cycle step evidence. rowSteps[i][j] is the state after
+   *  accumulating column j into row i. Enables detection of intermediate mismatches. */
+  rowSteps: ArrayRowStep[][]
 }
 
 export interface MacArrayReport {
@@ -288,6 +307,8 @@ export function verifyMacArray(
     throw new Error(`overflow mode must be 'wrap' or 'saturate' (got ${String(mode)})`)
   if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at)))
     throw new Error(`invalid timestamp "${opts.at}"`)
+  if (cases.length === 0)
+    throw new Error('verifyMacArray requires at least one test case (empty suite rejected)')
   if (cases.length > MAX_ARRAY_VECTORS)
     throw new Error(`too many test cases (${cases.length} > MAX_ARRAY_VECTORS ${MAX_ARRAY_VECTORS})`)
   const results: ArrayCaseResult[] = cases.map(c => {
@@ -297,6 +318,23 @@ export function verifyMacArray(
     assertDim('cols', cols, MAX_ARRAY_COLS)
     const model = arrayDotProduct(c.W, c.x, mode)
     const reference = arrayDotProductBigInt(c.W, c.x, mode)
+    // CP-039 P2-A: build per-row cycle-by-cycle step evidence using independent BigInt.
+    const rowSteps: ArrayRowStep[][] = Array.from({ length: rows }, (_, i) => {
+      let modelAcc = 0
+      let refAcc = 0n
+      return Array.from({ length: cols }, (_, j) => {
+        const wij = c.W[i][j]
+        const xj = c.x[j]
+        modelAcc += int8Mul(wij, xj)
+        // Fold model accumulator to INT32 after each step (mirrors arrayStep wrap behaviour).
+        if (modelAcc > INT32_MAX || modelAcc < INT32_MIN) modelAcc = wrapInt32(modelAcc)
+        refAcc += BigInt(wij) * BigInt(xj)
+        const refFolded = mode === 'saturate'
+          ? bigIntSaturateInt32(refAcc)
+          : bigIntWrapInt32(refAcc)
+        return { col: j, wij, xj, modelAcc, refAcc: refFolded, match: modelAcc === refFolded }
+      })
+    })
     let firstMismatchRow: number | null = null
     for (let i = 0; i < rows; i++) {
       if (model[i].acc !== reference[i].value ||
@@ -312,6 +350,7 @@ export function verifyMacArray(
       reference,
       allRowsMatch: firstMismatchRow === null,
       firstMismatchRow,
+      rowSteps,
     }
   })
   const report: MacArrayReport = {
@@ -328,7 +367,8 @@ export function verifyMacArray(
   return report
 }
 
-/** Fingerprint binding: mode, modelVersion, input matrices/vectors, per-case per-row results. */
+/** Fingerprint binding: mode, modelVersion, input matrices/vectors, per-case per-row results
+ *  including cycle-by-cycle step evidence (CP-039 P2-A). */
 export function computeArrayFingerprint(report: MacArrayReport, cases: ArrayTestCase[]): string {
   return exactHash({
     modelVersion: report.modelVersion,
@@ -339,6 +379,7 @@ export function computeArrayFingerprint(report: MacArrayReport, cases: ArrayTest
       name: c.name, rows: c.rows, cols: c.cols, mode: c.mode,
       model: c.model, reference: c.reference,
       allRowsMatch: c.allRowsMatch, firstMismatchRow: c.firstMismatchRow,
+      rowSteps: c.rowSteps,
     })),
     allMatch: report.allMatch,
   })
