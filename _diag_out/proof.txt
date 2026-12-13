@@ -1,0 +1,31 @@
+=== 1. STATE IS ATOMIC AND FAILS CLOSED ===
+first read: ok=true bootstrapped=true halted=false liveEnabled=false
+half-written file: ok=false code=corrupt
+  says: the risk state file is not valid JSON (it was probably cut short by a crash), so Goga will not trade
+file deleted after first run: ok=false code=missing
+  says: the risk state file has gone missing since it was first written, so Goga cannot tell what is open or halted and will not trade
+
+=== 2. ORDER REFUSED AT FINAL REVALIDATION, NAMED CAUSE ===
+prepared: id=d6f7154d… notional=$1500.00 (passed the prepare-time check)
+orders sent so far: 0
+approved, then sent → ok=false
+  message: Refused at final revalidation — that would put AAPL at $1500.00, over the 10% per-position limit ($1000.00)
+orders actually sent: 0
+
+=== 3. STATE SURVIVES A RESTART ===
+before restart: halted=true reason="proof halt"
+after restart:  ok=true halted=true reason="proof halt"
+
+=== 4. JOURNAL ORIGINAL PLUS A REVISION ===
+original unchanged after the revision: true
+original.outcome on disk: null
+revisions on the original: 1
+  revision measurement revises=ai-trader-9001 recordedAt=2026-12-03T23:01:48.167Z → a long and the price moved +5.00%, so this call went the way it said
+missing price recorded as: unmeasurable heldUp=null changePct=null
+recorded once more with identical input → revisions now: measurement:measured, measurement:unmeasurable
+  (one measurement + one unmeasurable = 2; the duplicate measurement added nothing, id 0f9a32b8261b…)
+writeAtomic left temp files: 0
+
+proof dir: C:\Users\redre\AppData\Local\Temp\goga-risk-proof-72fhY3
+
+(written to C:\Users\redre\AppData\Local\Temp\goga-risk-proof-72fhY3\proof-output.txt)

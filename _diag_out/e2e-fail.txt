@@ -1,0 +1,14 @@
+
+[1m[7m[36m RUN [39m[27m[22m [36mv2.1.9 [39m[90mc:/Users/redre/Desktop/mom/Goga-clean[39m
+
+ [31m❯[39m src/main/services/__tests__/risk-e2e-execution.test.ts [2m([22m[2m10 tests[22m[2m | [22m[31m2 failed[39m[2m)[22m[90m 259[2mms[22m[39m
+[31m   [31m×[31m item 6 — the broker path requires a successful reconcile before any POST[2m > [22ma reconcile that fails to read the broker BLOCKS the send: zero POST /orders[90m 56[2mms[22m[31m[39m
+[31m     → expected 'the price of AAPL comes from stale ma…' to match /blocked until reconciliation|could n…/i[39m
+[31m   [31m×[31m item 6 — the broker path requires a successful reconcile before any POST[2m > [22ma clean order reconciles then sends exactly once[90m 29[2mms[22m[31m[39m
+[31m     → expected false to be true // Object.is equality[39m
+
+[2m Test Files [22m [1m[31m1 failed[39m[22m[90m (1)[39m
+[2m      Tests [22m [1m[31m2 failed[39m[22m[2m | [22m[1m[32m8 passed[39m[22m[90m (10)[39m
+[2m   Start at [22m 23:54:51
+[2m   Duration [22m 1.20s[2m (transform 252ms, setup 0ms, collect 506ms, tests 259ms, environment 0ms, prepare 103ms)[22m
+

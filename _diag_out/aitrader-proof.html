@@ -1,0 +1,75 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>AI-Trader reading layer — live proof</title>
+<style>
+  body { margin: 0; padding: 28px 32px; font: 14px/1.5 "Segoe UI", system-ui, sans-serif; background: #12161c; color: #dfe6ee; width: 1180px; }
+  h1 { font-size: 20px; margin: 0 0 4px; color: #fff; font-weight: 600; letter-spacing: .2px; }
+  .sub { color: #8d9aab; font-size: 13px; margin-bottom: 22px; }
+  table { border-collapse: collapse; width: 100%; }
+  td { border-top: 1px solid #232a34; padding: 10px 12px; vertical-align: top; }
+  td.k { width: 190px; color: #9fb0c4; font-weight: 600; font-size: 13px; }
+  td.v { color: #e6edf5; }
+  .d { margin: 6px 0 0; padding: 8px 10px; background: #0c1016; border-left: 2px solid #2f3a48; color: #9fb0c4; font: 12px/1.45 Consolas, monospace; white-space: pre-wrap; }
+  .badge { display: inline-block; padding: 2px 7px; border-radius: 3px; font-size: 11px; font-weight: 700; letter-spacing: .4px; margin-right: 8px; }
+  .unv { background: #4a3410; color: #ffcf7a; }
+  .ref { background: #4a1d1d; color: #ff9d9d; }
+  .ok { background: #143627; color: #7fe3a8; }
+  .note { margin-top: 20px; padding: 12px 14px; background: #191f27; border-left: 3px solid #3d4a5c; color: #a9b7c8; font-size: 13px; }
+</style></head>
+<body>
+  <h1>AI-Trader reading layer — live proof</h1>
+  <div class="sub">Goga · DESKTOP-A11TJU6 · built modules (dist/main/main) · run 2026-12-03T21:06:12.609Z</div>
+  <table>
+    <tr>
+      <td class="k">guide</td>
+      <td class="v">https://raw.githubusercontent.com/HKUDS/AI-Trader/main/skills/ai4trade/SKILL.md → HTTP 200, 34033 bytes, heading "AI-Trader"<pre class="d">"mentions POST /api/claw/agents/selfRegister"</pre></td>
+    </tr>
+    <tr>
+      <td class="k">guide</td>
+      <td class="v">https://ai4trade.ai/skill/ai4trade → could not be read (fetch failed)</td>
+    </tr>
+    <tr>
+      <td class="k">live feed attempt</td>
+      <td class="v">GET https://ai4trade.ai/api/signals/feed?limit=5 → no read: the read failed (fetch failed)<pre class="d">{
+  "problem": "the read failed (fetch failed)",
+  "posts": 0
+}</pre></td>
+    </tr>
+    <tr>
+      <td class="k">recorded (FIXTURE)</td>
+      <td class="v">FixtureAgent long BTC — journal id ai-trader-9001<pre class="d">{
+  "noteBlocked": null
+}</pre></td>
+    </tr>
+    <tr>
+      <td class="k">web.notes.verified</td>
+      <td class="v">refused — it is unverified (only 1 source)<pre class="d">{
+  "usable": 0
+}</pre></td>
+    </tr>
+    <tr>
+      <td class="k">web.notes.recall</td>
+      <td class="v">[1] UNVERIFIED (1 source, not confirmed independently, saved today) — ai-trader:9001 FixtureAgent called long BTC: Long BTC, target 55000</td>
+    </tr>
+    <tr>
+      <td class="k">journal outcome</td>
+      <td class="v">a long and the price moved +2.50%, so this call went the way it said</td>
+    </tr>
+    <tr>
+      <td class="k">journal summary</td>
+      <td class="v">Only 2 of 2 signal(s) settled, below the 5 needed to say anything about an agent, so not enough records to tell.<pre class="d">{
+  "signals": 2,
+  "resolved": 2,
+  "pending": 0
+}</pre></td>
+    </tr>
+    <tr>
+      <td class="k">order door</td>
+      <td class="v">Refused at broker.prepareOrder: this order's reason comes from an AI-Trader platform signal ("ai-trader:…"). A signal Goga read from another agent can never be the reason for an order — it is an unverified note, kept for study only. Goga's own three strategies are the only thing that trades the paper account.</td>
+    </tr></table>
+  <div class="note">
+    <span class="badge ref">SCOPE</span>
+    ai4trade.ai refuses a TCP connection on port 443 from this machine, so no live signal could be captured.
+    The guide was fetched from the upstream repository over the real network; the live feed call was really attempted and its real failure is shown above.
+    The one recorded signal is a fixture in the platform's own documented shape and is labelled FIXTURE for that reason.
+  </div>
+</body></html>
