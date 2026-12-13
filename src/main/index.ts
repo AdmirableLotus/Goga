@@ -212,7 +212,14 @@ function startScheduledTasks(): void {
     report(`⏰ Scheduled task ${task.id} (${describeSchedule(task)}): ${task.request}`, false)
     orchestrator.process({ id: `${SCHEDULED_ID_PREFIX}${nanoid()}`, role: 'user', content: task.request, timestamp: Date.now() },
       undefined, result => {
-        messageOwnerOnPhone(`⏰ ${task.request} (${describeSchedule(task)}):\n\n${result.reply}`)
+        // Only send the task result to Telegram when it actually succeeded.
+        // A cancelled or errored scheduled task must not be reported as a success.
+        const phone = result.status === 'success'
+          ? `⏰ ${task.request} (${describeSchedule(task)}):\n\n${result.reply}`
+          : result.status === 'cancelled'
+            ? `⏰ ${task.request} (${describeSchedule(task)}): task stopped.`
+            : `⏰ ${task.request} (${describeSchedule(task)}): could not complete — ${result.error ?? result.reply}`
+        messageOwnerOnPhone(phone)
         finish(result.status === 'success', result.reply)
       })
       .then(reply => {
