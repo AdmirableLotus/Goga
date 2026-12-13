@@ -545,16 +545,11 @@ export function probeHostPrerequisites(): HostPrerequisiteReport {
     } catch { /* daemon not running */ }
   }
 
-  // WSL: check for wsl.exe on PATH (Windows) or /proc/version containing 'microsoft' (inside WSL).
-  try {
-    execFileSync('wsl', ['--status'], { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'pipe'] })
-    wslAvailable = true
-  } catch {
-    try {
-      const v = fs.readFileSync('/proc/version', 'utf8')
-      wslAvailable = /microsoft/i.test(v)
-    } catch { /* not WSL */ }
-  }
+  // WSL: CP-034 P1 — wsl.exe ships with Windows 10/11 even when WSL is not installed.
+  // A bare ENOENT check is insufficient: wsl.exe exists but exits non-zero and prints
+  // "not installed" when WSL has never been set up. Use probeWslAvailable() which checks
+  // both the exit code and the stdout content.
+  wslAvailable = probeWslAvailable()
 
   // Virtualisation: on Windows, wmic; on Linux, /proc/cpuinfo vmx/svm flags.
   try {
@@ -585,16 +580,62 @@ export function probeHostPrerequisites(): HostPrerequisiteReport {
     instruction: 'Enable Intel VT-x / AMD-V in your BIOS/UEFI firmware settings. Required for Docker Desktop and WSL 2.',
   })
 
+  return buildHostPrerequisiteReport(dockerInstalled, dockerDaemonRunning, wslAvailable, virtualizationEnabled)
+}
+
+/**
+ * Pure, injectable WSL availability probe — separated so tests can supply a fake runner
+ * without touching the real wsl.exe (CP-034 P1). Returns true only when the runner exits 0
+ * AND its output does NOT contain "not installed" (the message Windows prints when wsl.exe
+ * is present but WSL has never been set up). Falls back to /proc/version on Linux/WSL hosts.
+ */
+export function probeWslAvailable(
+  runner: (args: string[]) => { code: number; out: string } = (args) => {
+    try {
+      const out = execFileSync('wsl', args, { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'pipe'] })
+      return { code: 0, out }
+    } catch (err) {
+      const e = err as NodeJS.ErrnoException & { status?: number; stdout?: string }
+      return { code: e.status ?? 1, out: String(e.stdout ?? '') }
+    }
+  }
+): boolean {
+  const result = runner(['--status'])
+  if (result.code === 0 && !/not installed/i.test(result.out)) return true
+  try { return /microsoft/i.test(fs.readFileSync('/proc/version', 'utf8')) } catch { return false }
+}
+
+/**
+ * Pure builder for HostPrerequisiteReport — separated so tests can call it directly
+ * with any combination of booleans (CP-034 P2).
+ */
+export function buildHostPrerequisiteReport(
+  dockerInstalled: boolean, dockerDaemonRunning: boolean,
+  wslAvailable: boolean, virtualizationEnabled: boolean
+): HostPrerequisiteReport {
+  const missingSteps: HostPrerequisiteStep[] = []
+  if (!dockerInstalled) missingSteps.push({
+    what: 'Docker Desktop not installed',
+    instruction: 'Install Docker Desktop from https://www.docker.com/products/docker-desktop/ then restart your terminal.',
+  })
+  else if (!dockerDaemonRunning) missingSteps.push({
+    what: 'Docker daemon not running',
+    instruction: 'Start Docker Desktop and wait for the whale icon to show "Docker Desktop is running".',
+  })
+  if (!wslAvailable) missingSteps.push({
+    what: 'WSL 2 not available',
+    instruction: 'Enable WSL 2: run in an elevated PowerShell: wsl --install  (then reboot). Docker Desktop requires WSL 2 on Windows.',
+  })
+  if (!virtualizationEnabled) missingSteps.push({
+    what: 'Hardware virtualisation not enabled',
+    instruction: 'Enable Intel VT-x / AMD-V in your BIOS/UEFI firmware settings. Required for Docker Desktop and WSL 2.',
+  })
   const dockerReady = dockerInstalled && dockerDaemonRunning
-  // CP-032 P1: the summary must reflect ALL missing prerequisites, not just Docker status.
-  // The base only checked dockerReady and produced a misleadingly positive summary when
-  // Docker was ready but WSL or virtualisation was missing.
   const summary = missingSteps.length === 0
     ? 'Docker is installed and running. All prerequisites met.'
     : dockerReady
       ? `Docker is installed and running, but prerequisites are missing: ${missingSteps.map(s => s.what).join('; ')}.`
       : `Docker prerequisites not met: ${missingSteps.map(s => s.what).join('; ')}.`
-
   return { dockerInstalled, dockerDaemonRunning, wslAvailable, virtualizationEnabled, missingSteps, summary }
 }
 

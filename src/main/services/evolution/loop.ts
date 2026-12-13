@@ -774,9 +774,11 @@ export class EvolutionLoop {
     // CP-029 P1: re-verify isolation BEFORE executing model code against the real tree. The initial
     // verifyIsolation call in run() proved the sandbox at proposal time; the install path must prove
     // it again now, because the sandbox state may have changed between run() and install().
+    // CP-034 P4: isolation is verified against a fresh disposable copy, never the real project dir.
     if (this.contained.requiresIsolationCheck) {
       this.deps.status('Re-verifying sandbox isolation before installation-verification…')
-      const evidence = await verifyIsolation(this.contained, this.deps.projectRoot, signal)
+      const isoDir = this.copyDir
+      const evidence = await verifyIsolation(this.contained, isoDir, signal)
       if (!evidence.ok) throw new Error(`isolation NOT verified before installation-verification (${evidence.details.join('; ')}); refusing to install`)
       this.log(`isolation re-verified for install: ${evidence.details.join('; ')}`)
     }
@@ -830,6 +832,8 @@ export class EvolutionLoop {
       run.finishedAt = new Date().toISOString()
       this.log(`install failed and rolled back: ${run.error}`)
       remember('failed', `Installing "${run.summary}" failed: ${message.slice(0, 300)}`, run.id)
+      // CP-034 P3: clean up the disposable workspace on rollback so no partial state remains.
+      try { fs.rmSync(this.workDir, { recursive: true, force: true }) } catch { /* best effort */ }
       throw new Error(run.error)
     } finally {
       this.running = false
