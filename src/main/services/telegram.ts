@@ -132,6 +132,13 @@ export class TelegramService {
       return
     }
     if (!text) return
+    // Approvals for desktop actions must go through the desktop app, not Telegram.
+    // A Telegram message saying "approve" could be sent from a compromised phone or
+    // forwarded by mistake; the single-use approval gate is in the desktop window only.
+    if (/^\s*(approve|yes|confirm|deny|no|cancel)\s*[.!]*\s*$/i.test(text)) {
+      await this.send(this.owner, 'Approvals remain in the desktop app — use the buttons there, not a message here.')
+      return
+    }
     if (this.busy) { await this.send(this.owner, 'Goga is processing a message. Please wait or use /stop.'); return }
     this.busy = true
     const chatId = this.owner

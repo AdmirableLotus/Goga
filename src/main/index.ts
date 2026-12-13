@@ -319,7 +319,16 @@ app.whenReady().then(() => {
       telegram = new TelegramService(telegramToken, path.join(app.getPath('userData'), 'telegram-owner.json'),
         async (content, completed) => {
           const reply = await orchestrator.process({ id: nanoid(), role: 'user', content, timestamp: Date.now() },
-            undefined, result => completed(result.reply))
+            undefined, result => {
+              // Only report success back through the Telegram completed callback.
+              // A cancelled or errored task already has its reply sent to the desktop
+              // chat window; sending it to Telegram as a normal reply would make a
+              // cancelled task look like it succeeded.
+              if (result.status === 'success') completed(result.reply)
+              else if (result.status === 'cancelled') completed('Task stopped.')
+              // error: the reply already contains the error text; send it so the owner knows.
+              else completed(`Could not complete that: ${result.error ?? result.reply}`)
+            })
           return reply.content
         },
         () => emergencyStop('Telegram /stop'),

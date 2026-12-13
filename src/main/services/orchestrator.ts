@@ -826,6 +826,13 @@ export class OrchestratorService {
   }
 
   private startAgentTask(task: string, onTaskComplete?: (result: { status: 'success' | 'cancelled' | 'error'; reply: string; state: AgentState; error?: string }) => void): ChatMessage {
+    // Guard: if the agent is already running a task, refuse rather than corrupt its state.
+    // The callers check status before reaching here, but a race between two concurrent
+    // messages (e.g. two Telegram updates in the same poll batch) can still arrive here
+    // simultaneously. Throwing synchronously lets the caller surface a clean error.
+    if (this.agent.getState().status === 'running' || this.agent.getState().status === 'waiting-approval') {
+      throw new Error('a task is already running — wait for it to finish or use Stop')
+    }
     let finished = false
     const finishOnce = (r: { status: 'success' | 'cancelled' | 'error'; reply: string; state: AgentState; error?: string }) => {
       if (finished) return
