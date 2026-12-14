@@ -1,4 +1,4 @@
-import crypto from 'crypto'
+﻿import crypto from 'crypto'
 import { execFileSync } from 'child_process'
 import fs from 'fs'
 import os from 'os'
@@ -19,6 +19,7 @@ import {
 } from './macbuffer'
 import {
   verifyController, standardControllerCases, computeControllerFingerprint,
+  createController, controllerLoad, controllerLoadActivations, controllerStart, controllerStep,
   type ControllerReport, type ControllerTestCase,
 } from './maccontroller'
 import {
@@ -209,7 +210,7 @@ export function rtlPrerequisites(rtlDir = 'src/main/services/maclab/rtl'): ToolP
     },
     {
       tool: 'Yosys',
-      purpose: 'Open-source synthesis — elaborate the design to a gate-level netlist and report cell/area stats.',
+      purpose: 'Open-source synthesis â€” elaborate the design to a gate-level netlist and report cell/area stats.',
       probeCommand: 'yosys --version',
       install: {
         windows: 'OSS CAD Suite: https://github.com/YosysHQ/oss-cad-suite-build/releases (bundles yosys)',
@@ -243,7 +244,7 @@ export function synthesisPlan(rtlDir = 'src/main/services/maclab/rtl'): Synthesi
     command: `yosys -p "read_verilog -sv ${rtlDir}/goga_mac.sv; read_verilog -sv ${rtlDir}/goga_mac_array.sv; hierarchy -top goga_mac; proc; opt; fsm; opt; memory; opt; techmap; opt; stat; check -assert; write_json goga_mac_netlist.json"`,
     arrayCommand: `yosys -p "read_verilog -sv ${rtlDir}/goga_mac.sv; read_verilog -sv ${rtlDir}/goga_mac_array.sv; hierarchy -top goga_mac_array; proc; opt; fsm; opt; memory; opt; techmap; opt; stat; check -assert; write_json goga_mac_array_netlist.json"`,
     note: 'Synthesis elaborates the design to generic gates and reports cell/area statistics (stat) and ' +
-      'structural checks (check -assert). It does NOT fabricate silicon and is NOT a functional proof — ' +
+      'structural checks (check -assert). It does NOT fabricate silicon and is NOT a functional proof â€” ' +
       'functional equivalence is the job of the vector testbench against the SW reference.',
   }
 }
@@ -294,7 +295,7 @@ export function runRtlVectorComparison(ops: MacCycle[], rtlDir: string = path.jo
   }
 }
 
-// ── Array vector format ───────────────────────────────────────────────────────────────────────────
+// â”€â”€ Array vector format â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 //
 // CP-040 P1: the array vector file format includes weight columns so the RTL testbench can
 // drive the DUT without any hardcoded stimulus.
@@ -309,7 +310,7 @@ export function runRtlVectorComparison(ops: MacCycle[], rtlDir: string = path.jo
 //   en w_col[0..rows-1] x_in expAcc[0..rows-1] expOvf[0..rows-1]
 // Total fields per data line: 2 + 3*rows  (en + rows weights + x_in + rows accs + rows ovfs)
 
-/** Serialize an N×M array vector sequence for the vector-driven RTL testbench.
+/** Serialize an NÃ—M array vector sequence for the vector-driven RTL testbench.
  *  Each data line: en w_col[0..rows-1] x_in expAcc[0..rows-1] expOvf[0..rows-1]
  *  Expectations come from the independent BigInt reference (per-step fold). */
 export function emitArrayVectorFile(
@@ -385,7 +386,7 @@ export function parseArrayVectorFile(text: string): ParsedArrayVectorFile {
   return { rows, cols, cycles, cycles_data, hash }
 }
 
-// ── Accelerator vector format ────────────────────────────────────────────────────────────────────
+// â”€â”€ Accelerator vector format â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 //
 // CP-045 P1: accelerator vector file format for the integrated testbench.
 //
@@ -398,7 +399,7 @@ export function parseArrayVectorFile(text: string): ParsedArrayVectorFile {
 //   1 line: expCompletionCycle (integer)
 
 export interface AcceleratorVectorTest {
-  W: number[][]          // rows × cols weight matrix
+  W: number[][]          // rows Ã— cols weight matrix
   x: number[]            // cols activation vector
   expAcc: number[]       // rows expected INT32 accumulators
   expOvf: number[]       // rows expected overflow flags
@@ -442,7 +443,7 @@ export function emitAcceleratorVectorFile(
     }
     lines.push(expAcc.join(' '))
     lines.push(expOvf.join(' '))
-    // Completion cycle: rows (loading) + 1 (activation) + cols (compute) + 1 (done→output_valid)
+    // Completion cycle: rows (loading) + 1 (activation) + cols (compute) + 1 (doneâ†’output_valid)
     lines.push(String(c.W.length + 1 + c.x.length + 1))
   }
   return lines.join('\n') + '\n'
@@ -511,7 +512,7 @@ export function runRtlAcceleratorComparison(
   rtlDir: string = path.join(__dirname, 'rtl'),
 ): ArrayRtlSimResult {
   const casesAttempted = cases.length
-  // Always compute vector hashes — even when simulation cannot run.
+  // Always compute vector hashes â€” even when simulation cannot run.
   const vectorHashes: Record<string, string> = {}
   for (const c of cases) {
     try {
@@ -579,7 +580,7 @@ export function runRtlAcceleratorComparison(
         output: sim.trim(), vectorHashes, exitStatus: 0,
         cyclesCompleted: reportedCycles, rowComparisons: 0 }
     }
-    // row comparisons = cases × rows (each test checks all rows)
+    // row comparisons = cases Ã— rows (each test checks all rows)
     const rows = cases[0]?.W.length ?? 0
     return {
       ran: true, passed: true, output: sim.trim(), blocker: null, failureKind: null,
@@ -647,7 +648,7 @@ export function runRtlArrayComparison(
       }
 
       allOutput += sim
-      // CP-040 P1: strict summary validation — require exact counts in the PASS line.
+      // CP-040 P1: strict summary validation â€” require exact counts in the PASS line.
       // Expected format: "PASS: ... N cycles ... M row-comparisons ..."
       const passMatch = sim.match(/PASS[^\n]*?(\d+)\s+cycles[^\n]*?(\d+)\s+row.comparisons/i)
       if (!passMatch || /\b(FAIL|MISMATCH|ERROR)\b/i.test(sim)) {
@@ -682,7 +683,7 @@ export function runRtlArrayComparison(
   }
 }
 
-// ── Array case configuration (stored for independent reproduction) ────────────────────────────────
+// â”€â”€ Array case configuration (stored for independent reproduction) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 export interface ArrayCaseConfig {
   rows: number
@@ -692,6 +693,121 @@ export interface ArrayCaseConfig {
 }
 
 const DEFAULT_ARRAY_CASE_CONFIG: ArrayCaseConfig = { rows: 4, cols: 4, randomCount: 4, seed: 0xDEADBEEF }
+
+// â”€â”€ Throughput evidence â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+//
+// CP-046: formalizes the cycle formula rows + 1 + cols + 1 and verifies completionCycle
+// from the accelerator model matches it for every standard case.
+// Formula breakdown:
+//   rows   â€” one loading cycle per weight row
+//   1      â€” one cycle to load the activation vector
+//   cols   â€” one compute cycle per column (RUNNING state)
+//   1      â€” one cycle for the DONE transition
+// This is a SOFTWARE MODEL cycle count only. No hardware latency is claimed.
+
+export interface ThroughputCaseResult {
+  name: string
+  rows: number
+  cols: number
+  /** Formula: rows + 1 + cols + 1 */
+  expectedCycles: number
+  /** completionCycle from the accelerator model. */
+  actualCycles: number
+  match: boolean
+}
+
+export interface ThroughputReport {
+  id: string
+  at: string
+  modelVersion: string
+  cases: ThroughputCaseResult[]
+  allMatch: boolean
+  note: string
+  fingerprint: string
+}
+
+const THROUGHPUT_MODEL_VERSION = '0.1.0'
+const THROUGHPUT_NOTE = 'Software model cycle counts only â€” no hardware latency, throughput, power efficiency or silicon area is claimed or implied.'
+
+function newThroughputId(): string {
+  try { return `macthr-${crypto.randomUUID()}` } catch { return `macthr-${Date.now()}` }
+}
+
+export function buildThroughputReport(
+  cases: Array<{ name: string; W: number[][]; x: number[] }>,
+  opts: { id?: string; at?: string } = {},
+): ThroughputReport {
+  if (cases.length === 0) throw new Error('buildThroughputReport requires at least one test case')
+  if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at)))
+    throw new Error(`invalid timestamp "${opts.at}"`)
+  const results: ThroughputCaseResult[] = cases.map(c => {
+    const rows = c.W.length
+    const cols = c.x.length
+    const expectedCycles = rows + cols
+    let ctrl = createController(rows, cols, 'wrap')
+    for (let i = 0; i < rows; i++) ctrl = controllerLoad(ctrl, i, c.W[i])
+    ctrl = controllerLoadActivations(ctrl, c.x)
+    ctrl = controllerStart(ctrl)
+    for (let j = 0; j < cols; j++) ctrl = controllerStep(ctrl)
+    const actualCycles: number = ctrl.completionCycle ?? -1
+    return { name: c.name, rows, cols, expectedCycles, actualCycles, match: actualCycles === expectedCycles }
+  })
+  const report: ThroughputReport = {
+    id: opts.id?.trim() || newThroughputId(),
+    at: (opts.at !== undefined ? new Date(opts.at) : new Date()).toISOString(),
+    modelVersion: THROUGHPUT_MODEL_VERSION,
+    cases: results,
+    allMatch: results.every(r => r.match),
+    note: THROUGHPUT_NOTE,
+    fingerprint: '',
+  }
+  report.fingerprint = computeThroughputFingerprint(report, cases)
+  return report
+}
+
+export function computeThroughputFingerprint(
+  report: ThroughputReport,
+  cases: Array<{ name: string; W: number[][]; x: number[] }>,
+): string {
+  return exactHash({
+    modelVersion: report.modelVersion,
+    inputs: cases.map(c => ({ name: c.name, rows: c.W.length, cols: c.x.length })),
+    cases: report.cases.map(c => ({
+      name: c.name, rows: c.rows, cols: c.cols,
+      expectedCycles: c.expectedCycles, actualCycles: c.actualCycles, match: c.match,
+    })),
+    allMatch: report.allMatch,
+  })
+}
+
+export function reproduceThroughputReport(
+  report: ThroughputReport,
+  cases: Array<{ name: string; W: number[][]; x: number[] }>,
+): { reproducible: boolean; reasons: string[] } {
+  const reasons: string[] = []
+  if (computeThroughputFingerprint(report, cases) !== report.fingerprint)
+    reasons.push('throughput report does not match its own fingerprint â€” it was altered after recording')
+  const fresh = buildThroughputReport(cases, { at: report.at })
+  if (fresh.fingerprint !== report.fingerprint) {
+    reasons.push('re-running throughput verification produced a different fingerprint â€” it does not reproduce')
+  } else {
+    for (let ci = 0; ci < fresh.cases.length; ci++) {
+      const fc = fresh.cases[ci], ec = report.cases[ci]
+      if (!ec) { reasons.push(`throughput case ${ci} missing`); break }
+      if (fc.actualCycles !== ec.actualCycles)
+        reasons.push(`throughput case "${ec.name}" actualCycles does not reproduce â€” altered after recording`)
+      if (fc.expectedCycles !== ec.expectedCycles)
+        reasons.push(`throughput case "${ec.name}" expectedCycles does not reproduce â€” altered after recording`)
+      if (fc.match !== ec.match)
+        reasons.push(`throughput case "${ec.name}" match does not reproduce â€” altered after recording`)
+      if (reasons.length > 0) break
+    }
+    if (fresh.allMatch !== report.allMatch)
+      reasons.push('throughput allMatch does not reproduce â€” altered after recording')
+  }
+  return { reproducible: reasons.length === 0, reasons }
+}
+
 
 export interface HardwareEvidence {
   id: string
@@ -722,6 +838,8 @@ export interface HardwareEvidence {
   acceleratorEvidence: AcceleratorReport
   /** CP-044: accelerator RTL simulation result. */
   acceleratorRtlEvidence: ArrayRtlSimResult
+  /** CP-046: throughput cycle-formula evidence. */
+  throughputEvidence: ThroughputReport
   fingerprint: string
 }
 
@@ -769,7 +887,7 @@ export function buildHardwareEvidence(opts: {
     rtlRan = sim.ran; rtlVerified = sim.passed
     rtlBlocker = sim.ran ? (sim.passed ? null : sim.blocker) : sim.blocker
   } else if (toolchain.simulatorAvailable) {
-    rtlBlocker = 'a simulator is present but runSimulation was not requested — RTL not run in this report'
+    rtlBlocker = 'a simulator is present but runSimulation was not requested â€” RTL not run in this report'
   }
 
   const at = (opts.at !== undefined ? new Date(opts.at) : new Date()).toISOString()
@@ -840,6 +958,7 @@ export function buildHardwareEvidence(opts: {
           })(),
           exitStatus: null,
         },
+    throughputEvidence: buildThroughputReport(acceleratorCases, { at }),
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -860,7 +979,7 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     rtlRan: e.rtlRan,
     rtlVerified: e.rtlVerified,
     arrayCaseConfig: e.arrayCaseConfig,
-    // Bind full array evidence content — not the stored sub-fingerprint.
+    // Bind full array evidence content â€” not the stored sub-fingerprint.
     arrayEvidenceContent: {
       modelVersion: e.arrayEvidence.modelVersion,
       mode: e.arrayEvidence.mode,
@@ -931,6 +1050,15 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
         completionCycle: c.completionCycle, allRowsMatch: c.allRowsMatch,
       })),
     },
+    // CP-046: bind throughput evidence.
+    throughputEvidenceContent: {
+      modelVersion: e.throughputEvidence.modelVersion,
+      allMatch: e.throughputEvidence.allMatch,
+      cases: e.throughputEvidence.cases.map(c => ({
+        name: c.name, rows: c.rows, cols: c.cols,
+        expectedCycles: c.expectedCycles, actualCycles: c.actualCycles, match: c.match,
+      })),
+    },
   })
 }
 
@@ -958,9 +1086,9 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     const freshCases = standardArrayCases(e.arrayCaseConfig)
     const freshArray = verifyMacArray(freshCases, e.arrayEvidence.mode, { at: e.at })
     if (freshArray.fingerprint !== e.arrayEvidence.fingerprint) {
-      reasons.push('array evidence nested fingerprint does not reproduce — array evidence was altered after recording')
+      reasons.push('array evidence nested fingerprint does not reproduce â€” array evidence was altered after recording')
     } else if (freshArray.allMatch !== e.arrayEvidence.allMatch) {
-      reasons.push('array evidence allMatch verdict does not reproduce — array evidence was altered after recording')
+      reasons.push('array evidence allMatch verdict does not reproduce â€” array evidence was altered after recording')
     } else {
       // Compare per-case per-row model results AND rowSteps directly.
       // This catches tampering of rowSteps or model results even when the stored nested
@@ -972,7 +1100,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
         for (let ri = 0; ri < fc.model.length; ri++) {
           const fm = fc.model[ri], em = ec.model[ri]
           if (!em || fm.acc !== em.acc || fm.overflow !== em.overflow || fm.saturated !== em.saturated) {
-            reasons.push(`array evidence case "${ec.name}" row ${ri} model result does not reproduce — array evidence was altered after recording`)
+            reasons.push(`array evidence case "${ec.name}" row ${ri} model result does not reproduce â€” array evidence was altered after recording`)
             break
           }
         }
@@ -981,14 +1109,14 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
         for (let ri = 0; ri < fc.rowSteps.length; ri++) {
           const frs = fc.rowSteps[ri], ers = ec.rowSteps[ri]
           if (!ers || frs.length !== ers.length) {
-            reasons.push(`array evidence case "${ec.name}" row ${ri} rowSteps length mismatch — array evidence was altered after recording`)
+            reasons.push(`array evidence case "${ec.name}" row ${ri} rowSteps length mismatch â€” array evidence was altered after recording`)
             break
           }
           for (let si = 0; si < frs.length; si++) {
             if (frs[si].modelAcc !== ers[si].modelAcc ||
                 frs[si].overflow !== ers[si].overflow ||
                 frs[si].refAcc !== ers[si].refAcc) {
-              reasons.push(`array evidence case "${ec.name}" row ${ri} step ${si} rowStep does not reproduce — array evidence was altered after recording`)
+              reasons.push(`array evidence case "${ec.name}" row ${ri} step ${si} rowStep does not reproduce â€” array evidence was altered after recording`)
               break
             }
           }
@@ -1009,7 +1137,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     })
     const freshBuf = verifyBuffer(freshBufCases, e.bufferEvidence.mode, { at: e.at })
     if (freshBuf.fingerprint !== e.bufferEvidence.fingerprint) {
-      reasons.push('buffer evidence fingerprint does not reproduce — buffer evidence was altered after recording')
+      reasons.push('buffer evidence fingerprint does not reproduce â€” buffer evidence was altered after recording')
     } else {
       for (let ci = 0; ci < freshBuf.cases.length; ci++) {
         const fc = freshBuf.cases[ci]
@@ -1037,14 +1165,14 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     })
     const freshCtrl = verifyController(freshCtrlCases, e.controllerEvidence.mode, { at: e.at })
     if (freshCtrl.fingerprint !== e.controllerEvidence.fingerprint) {
-      reasons.push('controller evidence fingerprint does not reproduce — controller evidence was altered after recording')
+      reasons.push('controller evidence fingerprint does not reproduce â€” controller evidence was altered after recording')
     } else {
       for (let ci = 0; ci < freshCtrl.cases.length; ci++) {
         const fc = freshCtrl.cases[ci], ec = e.controllerEvidence.cases[ci]
         if (!ec) { reasons.push(`controller evidence case ${ci} missing`); break }
         for (let ri = 0; ri < fc.finalAcc.length; ri++) {
           if (fc.finalAcc[ri] !== ec.finalAcc[ri]) {
-            reasons.push(`controller evidence case "${ec.name}" row ${ri} finalAcc does not reproduce — controller evidence was altered after recording`)
+            reasons.push(`controller evidence case "${ec.name}" row ${ri} finalAcc does not reproduce â€” controller evidence was altered after recording`)
             break
           }
         }
@@ -1063,14 +1191,14 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     })
     const freshOut = verifyOutput(freshOutCases, e.outputEvidence.mode, { at: e.at })
     if (freshOut.fingerprint !== e.outputEvidence.fingerprint) {
-      reasons.push('output evidence fingerprint does not reproduce — output evidence was altered after recording')
+      reasons.push('output evidence fingerprint does not reproduce â€” output evidence was altered after recording')
     } else {
       for (let ci = 0; ci < freshOut.cases.length; ci++) {
         const fc = freshOut.cases[ci], ec = e.outputEvidence.cases[ci]
         if (!ec) { reasons.push(`output evidence case ${ci} missing`); break }
         for (let ri = 0; ri < fc.validAtCycle.length; ri++) {
           if (fc.validAtCycle[ri] !== ec.validAtCycle[ri]) {
-            reasons.push(`output evidence case "${ec.name}" row ${ri} validAtCycle does not reproduce — output evidence was altered after recording`)
+            reasons.push(`output evidence case "${ec.name}" row ${ri} validAtCycle does not reproduce â€” output evidence was altered after recording`)
             break
           }
         }
@@ -1089,14 +1217,14 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     })
     const freshAcc = verifyAccelerator(freshAccCases, e.acceleratorEvidence.mode, { at: e.at })
     if (freshAcc.fingerprint !== e.acceleratorEvidence.fingerprint) {
-      reasons.push('accelerator evidence fingerprint does not reproduce — accelerator evidence was altered after recording')
+      reasons.push('accelerator evidence fingerprint does not reproduce â€” accelerator evidence was altered after recording')
     } else {
       for (let ci = 0; ci < freshAcc.cases.length; ci++) {
         const fc = freshAcc.cases[ci], ec = e.acceleratorEvidence.cases[ci]
         if (!ec) { reasons.push(`accelerator evidence case ${ci} missing`); break }
         for (let ri = 0; ri < fc.finalAcc.length; ri++) {
           if (fc.finalAcc[ri] !== ec.finalAcc[ri]) {
-            reasons.push(`accelerator evidence case "${ec.name}" row ${ri} finalAcc does not reproduce — accelerator evidence was altered after recording`)
+            reasons.push(`accelerator evidence case "${ec.name}" row ${ri} finalAcc does not reproduce â€” accelerator evidence was altered after recording`)
             break
           }
         }
@@ -1120,19 +1248,45 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
       'wrap',
     )
     if (freshAccRtl.ran !== e.acceleratorRtlEvidence.ran) {
-      reasons.push('acceleratorRtlEvidence.ran does not reproduce — evidence was altered after recording')
+      reasons.push('acceleratorRtlEvidence.ran does not reproduce â€” evidence was altered after recording')
     }
     if (freshAccRtl.passed !== e.acceleratorRtlEvidence.passed) {
-      reasons.push('acceleratorRtlEvidence.passed does not reproduce — evidence was altered after recording')
+      reasons.push('acceleratorRtlEvidence.passed does not reproduce â€” evidence was altered after recording')
     }
   } catch (err) {
     reasons.push(`acceleratorRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
+  // CP-046: independently re-run throughput verification.
+  try {
+    const freshThr = buildThroughputReport(
+      standardAcceleratorCases({
+        rows: e.arrayCaseConfig.rows, cols: e.arrayCaseConfig.cols,
+        randomCount: e.arrayCaseConfig.randomCount, seed: e.arrayCaseConfig.seed,
+      }),
+      { at: e.at },
+    )
+    if (freshThr.allMatch !== e.throughputEvidence.allMatch) {
+      reasons.push('throughputEvidence.allMatch does not reproduce â€” evidence was altered after recording')
+    } else {
+      for (let ci = 0; ci < freshThr.cases.length; ci++) {
+        const fc = freshThr.cases[ci], ec = e.throughputEvidence.cases[ci]
+        if (!ec) { reasons.push(`throughput case ${ci} missing`); break }
+        if (fc.actualCycles !== ec.actualCycles)
+          reasons.push(`throughput case "${ec.name}" actualCycles does not reproduce â€” altered after recording`)
+        if (fc.expectedCycles !== ec.expectedCycles)
+          reasons.push(`throughput case "${ec.name}" expectedCycles does not reproduce â€” altered after recording`)
+        if (reasons.length > 0) break
+      }
+    }
+  } catch (err) {
+    reasons.push(`throughputEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
   // Hardware fingerprint self-consistency (catches tampered fields not covered above).
   const recomputedFp = computeHardwareFingerprint(e)
   if (recomputedFp !== e.fingerprint) {
-    reasons.push('hardware fingerprint does not match stored value — evidence was altered after recording')
+    reasons.push('hardware fingerprint does not match stored value â€” evidence was altered after recording')
   }
 
   return { reproducible: reasons.length === 0, reasons }
