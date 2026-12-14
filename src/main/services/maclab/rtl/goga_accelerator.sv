@@ -25,7 +25,9 @@
 //   Phase 3 — Output (1 cycle after done):
 //     done pulses for one cycle. output_valid[i] asserts the next cycle.
 //     Host reads acc[i] and drives ack[i]=1 to clear output_valid[i].
-//   Total latency: ROWS + 1 + COLS + 1 model cycles (software model only).
+//   Total latency: ROWS+COLS SW model cycles; ROWS+COLS+2 RTL clock cycles.
+//   (SW: loadingCycles=ROWS + computeCycles=COLS; RTL adds 1 activation-load cycle
+//    and 1 DONE-state cycle that the SW model does not count separately.)
 //   No hardware latency, throughput, power or silicon area is claimed.
 //
 // Reset: active-low async rst_n clears all state.
@@ -76,7 +78,8 @@ module goga_accelerator #(
   logic                          wt_loaded, act_loaded;
   logic                          done_pulse;
   logic                          busy_int;
-  // clr: assert during IDLE to clear accumulators before each new run
+  logic                          idle_out;
+  // clr: assert only in IDLE state to clear accumulators before each new run
   logic                          array_clr;
 
   // Gate buffer writes when busy (CP-045 P2: prevent writes during active computation)
@@ -129,14 +132,16 @@ module goga_accelerator #(
     .ready     (ready),
     .busy      (busy_int),
     .done      (done_pulse),
+    .idle      (idle_out),
     .col_idx   (col_idx),
     .en        (en)
   );
 
   assign busy = busy_int;
   assign done = done_pulse;
-  // Assert clr when controller is in IDLE (between runs) to clear accumulators
-  assign array_clr = ~ready & ~busy_int & ~done_pulse & rst_n;
+  // Assert clr only when controller is in IDLE — not during LOADING, READY, RUNNING or DONE.
+  // This prevents clearing accumulators while weights are being loaded.
+  assign array_clr = idle_out & rst_n;
 
   // Output-valid
   goga_mac_output #(.ROWS(ROWS)) out_reg (

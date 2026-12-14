@@ -42,6 +42,7 @@ module goga_mac_controller #(
   output logic                        ready,
   output logic                        busy,
   output logic                        done,
+  output logic                        idle,
   // Datapath outputs
   output logic [$clog2(COLS)-1:0]     col_idx,
   output logic                        en
@@ -89,6 +90,7 @@ module goga_mac_controller #(
   assign ready   = (state == READY);
   assign busy    = (state == RUNNING);
   assign done    = (state == DONE);
+  assign idle    = (state == IDLE);
   assign col_idx = col_cnt;
   assign en      = (state == RUNNING);
 

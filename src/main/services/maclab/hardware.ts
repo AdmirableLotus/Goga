@@ -1257,32 +1257,20 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     reasons.push(`acceleratorRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
-  // CP-046: independently re-run throughput verification.
+  // CP-046/CP-047: reuse reproduceThroughputReport for throughput evidence check.
+  // This catches tampered nested fingerprints that the inline check missed.
   try {
-    const freshThr = buildThroughputReport(
-      standardAcceleratorCases({
-        rows: e.arrayCaseConfig.rows, cols: e.arrayCaseConfig.cols,
-        randomCount: e.arrayCaseConfig.randomCount, seed: e.arrayCaseConfig.seed,
-      }),
-      { at: e.at },
-    )
-    if (freshThr.allMatch !== e.throughputEvidence.allMatch) {
-      reasons.push('throughputEvidence.allMatch does not reproduce â€” evidence was altered after recording')
-    } else {
-      for (let ci = 0; ci < freshThr.cases.length; ci++) {
-        const fc = freshThr.cases[ci], ec = e.throughputEvidence.cases[ci]
-        if (!ec) { reasons.push(`throughput case ${ci} missing`); break }
-        if (fc.actualCycles !== ec.actualCycles)
-          reasons.push(`throughput case "${ec.name}" actualCycles does not reproduce â€” altered after recording`)
-        if (fc.expectedCycles !== ec.expectedCycles)
-          reasons.push(`throughput case "${ec.name}" expectedCycles does not reproduce â€” altered after recording`)
-        if (reasons.length > 0) break
-      }
+    const thrCases = standardAcceleratorCases({
+      rows: e.arrayCaseConfig.rows, cols: e.arrayCaseConfig.cols,
+      randomCount: e.arrayCaseConfig.randomCount, seed: e.arrayCaseConfig.seed,
+    })
+    const thrResult = reproduceThroughputReport(e.throughputEvidence, thrCases)
+    if (!thrResult.reproducible) {
+      for (const r of thrResult.reasons) reasons.push(r)
     }
   } catch (err) {
-    reasons.push(`throughputEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+    reasons.push('throughputEvidence reproduction failed: ' + String(err instanceof Error ? err.message : String(err)))
   }
-
   // Hardware fingerprint self-consistency (catches tampered fields not covered above).
   const recomputedFp = computeHardwareFingerprint(e)
   if (recomputedFp !== e.fingerprint) {
