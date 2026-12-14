@@ -125,11 +125,17 @@ export function controllerLoad(
 
   // loadWeightRow validates row address and INT8 values
   const newWBuf = loadWeightRow(next.weightBuffer, row, values)
-  return {
+  const updatedCtrl: ControllerState = {
     ...next,
     weightBuffer: newWBuf,
     loadingCycles: next.loadingCycles + 1,
   }
+  // If activations are already loaded and all weight rows are now loaded → READY
+  const allWeightsNow = newWBuf.rowLoaded.every(v => v)
+  if (allWeightsNow && updatedCtrl.activationBuffer.loaded) {
+    return transition(updatedCtrl, 'READY', 'all weights and activations loaded')
+  }
+  return updatedCtrl
 }
 
 /** Load the activation vector. Requires at least one weight row to be loaded. */
@@ -311,6 +317,15 @@ export function verifyController(
     throw new Error(`invalid timestamp "${opts.at}"`)
   if (cases.length === 0)
     throw new Error('verifyController requires at least one test case')
+
+  // Bound total work (rows × cols × cases) before allocating.
+  const MAX_TOTAL_STEPS = 1_000_000
+  let totalSteps = 0
+  for (const c of cases) {
+    totalSteps += c.W.length * c.x.length
+    if (totalSteps > MAX_TOTAL_STEPS)
+      throw new Error(`verifyController: aggregate workload ${totalSteps} steps exceeds bound (${MAX_TOTAL_STEPS})`)
+  }
 
   const results: ControllerCaseResult[] = cases.map(c => {
     const rows = c.W.length

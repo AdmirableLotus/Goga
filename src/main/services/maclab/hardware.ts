@@ -21,6 +21,14 @@ import {
   verifyController, standardControllerCases, computeControllerFingerprint,
   type ControllerReport, type ControllerTestCase,
 } from './maccontroller'
+import {
+  verifyOutput, standardOutputCases, computeOutputFingerprint,
+  type OutputReport, type OutputTestCase,
+} from './macoutput'
+import {
+  verifyAccelerator, standardAcceleratorCases, computeAcceleratorFingerprint,
+  type AcceleratorReport, type AcceleratorTestCase,
+} from './macaccelerator'
 
 export const HARDWARE_HARNESS_VERSION = '0.2.0'
 export const MAX_VECTOR_CYCLES = 200_000
@@ -519,6 +527,10 @@ export interface HardwareEvidence {
   bufferEvidence: BufferReport
   /** CP-042: controller execution evidence. */
   controllerEvidence: ControllerReport
+  /** CP-043: output-valid signaling evidence. */
+  outputEvidence: OutputReport
+  /** CP-043: integrated accelerator evidence. */
+  acceleratorEvidence: AcceleratorReport
   fingerprint: string
 }
 
@@ -571,6 +583,10 @@ export function buildHardwareEvidence(opts: {
   const bufferEvidence = verifyBuffer(bufferCases, 'wrap', { at })
   const controllerCases = standardControllerCases({ rows: arrayCaseConfig.rows, cols: arrayCaseConfig.cols, randomCount: arrayCaseConfig.randomCount, seed: arrayCaseConfig.seed })
   const controllerEvidence = verifyController(controllerCases, 'wrap', { at })
+  const outputCases = standardOutputCases({ rows: arrayCaseConfig.rows, cols: arrayCaseConfig.cols, randomCount: arrayCaseConfig.randomCount, seed: arrayCaseConfig.seed })
+  const outputEvidence = verifyOutput(outputCases, 'wrap', { at })
+  const acceleratorCases = standardAcceleratorCases({ rows: arrayCaseConfig.rows, cols: arrayCaseConfig.cols, randomCount: arrayCaseConfig.randomCount, seed: arrayCaseConfig.seed })
+  const acceleratorEvidence = verifyAccelerator(acceleratorCases, 'wrap', { at })
 
   let arrayRtlEvidence: ArrayRtlSimResult
   if (opts.runSimulation) {
@@ -605,6 +621,8 @@ export function buildHardwareEvidence(opts: {
     arrayRtlEvidence,
     bufferEvidence,
     controllerEvidence,
+    outputEvidence,
+    acceleratorEvidence,
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -663,6 +681,30 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
         allRowsMatch: c.allRowsMatch, firstMismatchRow: c.firstMismatchRow,
         loadingCycles: c.loadingCycles, computeCycles: c.computeCycles,
         completionCycle: c.completionCycle, transitions: c.transitions,
+      })),
+    },
+    // CP-043: bind output evidence content.
+    outputEvidenceContent: {
+      modelVersion: e.outputEvidence.modelVersion,
+      mode: e.outputEvidence.mode,
+      allMatch: e.outputEvidence.allMatch,
+      cases: e.outputEvidence.cases.map(c => ({
+        name: c.name, rows: c.rows, cols: c.cols,
+        outputValid: c.outputValid, validAtCycle: c.validAtCycle,
+        completionCycle: c.completionCycle, finalAcc: c.finalAcc,
+        referenceAcc: c.referenceAcc, allRowsMatch: c.allRowsMatch,
+      })),
+    },
+    // CP-043: bind accelerator evidence content.
+    acceleratorEvidenceContent: {
+      modelVersion: e.acceleratorEvidence.modelVersion,
+      mode: e.acceleratorEvidence.mode,
+      allMatch: e.acceleratorEvidence.allMatch,
+      cases: e.acceleratorEvidence.cases.map(c => ({
+        name: c.name, rows: c.rows, cols: c.cols,
+        finalAcc: c.finalAcc, referenceAcc: c.referenceAcc,
+        outputValid: c.outputValid, validAtCycle: c.validAtCycle,
+        completionCycle: c.completionCycle, allRowsMatch: c.allRowsMatch,
       })),
     },
   })
@@ -787,6 +829,58 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     }
   } catch (err) {
     reasons.push(`controller evidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-043: independently re-run output verification.
+  try {
+    const freshOutCases = standardOutputCases({
+      rows: e.arrayCaseConfig.rows, cols: e.arrayCaseConfig.cols,
+      randomCount: e.arrayCaseConfig.randomCount, seed: e.arrayCaseConfig.seed,
+    })
+    const freshOut = verifyOutput(freshOutCases, e.outputEvidence.mode, { at: e.at })
+    if (freshOut.fingerprint !== e.outputEvidence.fingerprint) {
+      reasons.push('output evidence fingerprint does not reproduce — output evidence was altered after recording')
+    } else {
+      for (let ci = 0; ci < freshOut.cases.length; ci++) {
+        const fc = freshOut.cases[ci], ec = e.outputEvidence.cases[ci]
+        if (!ec) { reasons.push(`output evidence case ${ci} missing`); break }
+        for (let ri = 0; ri < fc.validAtCycle.length; ri++) {
+          if (fc.validAtCycle[ri] !== ec.validAtCycle[ri]) {
+            reasons.push(`output evidence case "${ec.name}" row ${ri} validAtCycle does not reproduce — output evidence was altered after recording`)
+            break
+          }
+        }
+        if (reasons.length > 0) break
+      }
+    }
+  } catch (err) {
+    reasons.push(`output evidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-043: independently re-run accelerator verification.
+  try {
+    const freshAccCases = standardAcceleratorCases({
+      rows: e.arrayCaseConfig.rows, cols: e.arrayCaseConfig.cols,
+      randomCount: e.arrayCaseConfig.randomCount, seed: e.arrayCaseConfig.seed,
+    })
+    const freshAcc = verifyAccelerator(freshAccCases, e.acceleratorEvidence.mode, { at: e.at })
+    if (freshAcc.fingerprint !== e.acceleratorEvidence.fingerprint) {
+      reasons.push('accelerator evidence fingerprint does not reproduce — accelerator evidence was altered after recording')
+    } else {
+      for (let ci = 0; ci < freshAcc.cases.length; ci++) {
+        const fc = freshAcc.cases[ci], ec = e.acceleratorEvidence.cases[ci]
+        if (!ec) { reasons.push(`accelerator evidence case ${ci} missing`); break }
+        for (let ri = 0; ri < fc.finalAcc.length; ri++) {
+          if (fc.finalAcc[ri] !== ec.finalAcc[ri]) {
+            reasons.push(`accelerator evidence case "${ec.name}" row ${ri} finalAcc does not reproduce — accelerator evidence was altered after recording`)
+            break
+          }
+        }
+        if (reasons.length > 0) break
+      }
+    }
+  } catch (err) {
+    reasons.push(`accelerator evidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
   // Hardware fingerprint self-consistency (catches tampered fields not covered above).
