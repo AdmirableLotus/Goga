@@ -1,14 +1,22 @@
-# Reproducible generic synthesis of goga_mac — W-07 CP-028 P4 (Yosys).
+# Reproducible generic synthesis of goga_mac — W-07 CP-028 P4 / CP-040 P4 (Yosys).
 #
-# Elaborates the design to technology-independent gates and reports cell/area statistics and
-# structural checks. This is NOT silicon and NOT a functional proof: functional equivalence is the
-# job of goga_mac_vec_tb.sv against the software reference. Run from this rtl/ directory:
+# Elaborates the scalar MAC design to technology-independent gates and reports cell/area
+# statistics and structural checks. This is NOT silicon and NOT a functional proof:
+# functional equivalence is the job of goga_mac_vec_tb.sv against the software reference.
 #
+# CP-040 P4: goga_mac_array.sv is read alongside goga_mac.sv so the array module is
+# available for elaboration. The top-level target here is goga_mac (scalar).
+# Use synth_goga_mac_array.ys to target goga_mac_array.
+#
+# Run from this rtl/ directory:
 #   yosys -s synth_goga_mac.ys
 #
-# or the one-liner in maclab/hardware.ts synthesisPlan().command.
+# Toolchain blocker on this host: yosys is not installed.
+# Install: apt install yosys  /  brew install yosys  /
+#          OSS CAD Suite: https://github.com/YosysHQ/oss-cad-suite-build/releases
 
 read_verilog -sv goga_mac.sv
+read_verilog -sv goga_mac_array.sv
 hierarchy -top goga_mac
 proc
 opt

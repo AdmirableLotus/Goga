@@ -526,7 +526,7 @@ export function buildHardwareEvidence(opts: {
   const toolchain = probeRtlToolchain()
   const rtlDir = opts.rtlDir ?? path.join(__dirname, 'rtl')
   const rtlSourceHashes: Record<string, string> = {}
-  for (const name of ['goga_mac.sv', 'goga_mac_vec_tb.sv', 'synth_goga_mac.ys', 'goga_mac_array.sv', 'goga_mac_array_tb.sv', 'goga_mac_array_vec_tb.sv']) {
+  for (const name of ['goga_mac.sv', 'goga_mac_vec_tb.sv', 'synth_goga_mac.ys', 'synth_goga_mac_array.ys', 'goga_mac_array.sv', 'goga_mac_array_tb.sv', 'goga_mac_array_vec_tb.sv']) {
     try {
       const content = fs.readFileSync(path.join(rtlDir, name), 'utf8')
       rtlSourceHashes[name] = crypto.createHash('sha256').update(content).digest('hex')

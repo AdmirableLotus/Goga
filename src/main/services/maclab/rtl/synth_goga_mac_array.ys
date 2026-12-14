@@ -1,0 +1,28 @@
+# Reproducible generic synthesis of goga_mac_array — W-07 CP-040 P4 (Yosys).
+#
+# Elaborates the parameterized N×M MAC array to technology-independent gates and reports
+# cell/area statistics and structural checks. This is NOT silicon and NOT a functional
+# proof: functional equivalence is the job of goga_mac_array_vec_tb.sv against the
+# software reference (macarray.ts / hardware.ts).
+#
+# Run from this rtl/ directory:
+#   yosys -s synth_goga_mac_array.ys
+#
+# Toolchain blocker on this host: yosys is not installed.
+# Install: apt install yosys  /  brew install yosys  /
+#          OSS CAD Suite: https://github.com/YosysHQ/oss-cad-suite-build/releases
+
+read_verilog -sv goga_mac.sv
+read_verilog -sv goga_mac_array.sv
+hierarchy -top goga_mac_array
+proc
+opt
+fsm
+opt
+memory
+opt
+techmap
+opt
+stat
+check -assert
+write_json goga_mac_array_netlist.json
