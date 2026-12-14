@@ -385,6 +385,106 @@ export function parseArrayVectorFile(text: string): ParsedArrayVectorFile {
   return { rows, cols, cycles, cycles_data, hash }
 }
 
+// ── Accelerator vector format ────────────────────────────────────────────────────────────────────
+//
+// CP-045 P1: accelerator vector file format for the integrated testbench.
+//
+// Header line:  rows cols n_tests
+// Per-test block (one block per test case):
+//   rows lines of COLS INT8 weight values (one row per line)
+//   1 line of COLS INT8 activation values
+//   1 line of ROWS INT32 expected accumulators
+//   1 line of ROWS expected overflow flags
+//   1 line: expCompletionCycle (integer)
+
+export interface AcceleratorVectorTest {
+  W: number[][]          // rows × cols weight matrix
+  x: number[]            // cols activation vector
+  expAcc: number[]       // rows expected INT32 accumulators
+  expOvf: number[]       // rows expected overflow flags
+  expCompletionCycle: number
+}
+
+export interface AcceleratorVectorFile {
+  rows: number
+  cols: number
+  nTests: number
+  tests: AcceleratorVectorTest[]
+  hash: string
+}
+
+/** Emit an accelerator vector file from a set of test cases.
+ *  Uses the SW accelerator model to compute expected outputs and completion cycles. */
+export function emitAcceleratorVectorFile(
+  cases: Array<{ name: string; W: number[][]; x: number[] }>,
+  mode: 'wrap' | 'saturate' = 'wrap',
+): string {
+  if (cases.length === 0) throw new Error('emitAcceleratorVectorFile: no cases provided')
+  const rows = cases[0].W.length
+  const cols = cases[0].x.length
+  const lines: string[] = [`${rows} ${cols} ${cases.length}`]
+  for (const c of cases) {
+    // Weight rows
+    for (let r = 0; r < c.W.length; r++) lines.push(c.W[r].join(' '))
+    // Activations
+    lines.push(c.x.join(' '))
+    // Expected outputs via independent BigInt reference
+    const expAcc: number[] = []
+    const expOvf: number[] = []
+    for (let r = 0; r < c.W.length; r++) {
+      let exact = 0n
+      for (let j = 0; j < c.x.length; j++) exact += BigInt(c.W[r][j]) * BigInt(c.x[j])
+      const overflows = exact > BigInt(INT32_MAX) || exact < BigInt(INT32_MIN)
+      expAcc.push(mode === 'saturate'
+        ? (exact > BigInt(INT32_MAX) ? INT32_MAX : exact < BigInt(INT32_MIN) ? INT32_MIN : Number(exact))
+        : bigIntWrapInt32(exact))
+      expOvf.push(overflows ? 1 : 0)
+    }
+    lines.push(expAcc.join(' '))
+    lines.push(expOvf.join(' '))
+    // Completion cycle: rows (loading) + 1 (activation) + cols (compute) + 1 (done→output_valid)
+    lines.push(String(c.W.length + 1 + c.x.length + 1))
+  }
+  return lines.join('\n') + '\n'
+}
+
+/** Parse an accelerator vector file produced by emitAcceleratorVectorFile. */
+export function parseAcceleratorVectorFile(text: string): AcceleratorVectorFile {
+  if (!text || text.trim() === '') throw new Error('empty accelerator vector file')
+  const raw = text.split('\n').filter(l => l.trim() !== '')
+  if (raw.length < 2) throw new Error('accelerator vector file missing header')
+  const hdr = raw[0].trim().split(/\s+/).map(Number)
+  if (hdr.length !== 3 || hdr.some(v => !Number.isInteger(v) || v < 1))
+    throw new Error(`malformed accelerator vector file header: "${raw[0]}"`)
+  const [rows, cols, nTests] = hdr
+  // Each test block: rows weight lines + 1 activation line + 1 expAcc + 1 expOvf + 1 completion = rows+4
+  const linesPerTest = rows + 4
+  if (raw.length - 1 !== nTests * linesPerTest)
+    throw new Error(`accelerator vector file test count mismatch: header says ${nTests} tests (${nTests * linesPerTest} data lines), found ${raw.length - 1}`)
+  const tests: AcceleratorVectorTest[] = []
+  let idx = 1
+  for (let ti = 0; ti < nTests; ti++) {
+    const W: number[][] = []
+    for (let r = 0; r < rows; r++) {
+      const row = raw[idx++].trim().split(/\s+/).map(Number)
+      if (row.length !== cols) throw new Error(`test ${ti} weight row ${r}: expected ${cols} values, got ${row.length}`)
+      W.push(row)
+    }
+    const x = raw[idx++].trim().split(/\s+/).map(Number)
+    if (x.length !== cols) throw new Error(`test ${ti} activation: expected ${cols} values, got ${x.length}`)
+    const expAcc = raw[idx++].trim().split(/\s+/).map(Number)
+    if (expAcc.length !== rows) throw new Error(`test ${ti} expAcc: expected ${rows} values, got ${expAcc.length}`)
+    const expOvf = raw[idx++].trim().split(/\s+/).map(Number)
+    if (expOvf.length !== rows) throw new Error(`test ${ti} expOvf: expected ${rows} values, got ${expOvf.length}`)
+    const expCompletionCycle = Number(raw[idx++].trim())
+    if (!Number.isInteger(expCompletionCycle) || expCompletionCycle < 1)
+      throw new Error(`test ${ti} expCompletionCycle: invalid value`)
+    tests.push({ W, x, expAcc, expOvf, expCompletionCycle })
+  }
+  const hash = crypto.createHash('sha256').update(text).digest('hex')
+  return { rows, cols, nTests, tests, hash }
+}
+
 export interface ArrayRtlSimResult {
   ran: boolean
   passed: boolean
@@ -401,6 +501,95 @@ export interface ArrayRtlSimResult {
   vectorHashes: Record<string, string>
   /** Raw simulator exit status (null when not run). */
   exitStatus: number | null
+}
+
+/** CP-045 P1: run the accelerator SW-vs-RTL comparison using the vector-driven testbench.
+ *  Emits vector hashes before attempting simulation. NEVER fabricates a pass. */
+export function runRtlAcceleratorComparison(
+  cases: Array<{ name: string; W: number[][]; x: number[] }>,
+  mode: 'wrap' | 'saturate' = 'wrap',
+  rtlDir: string = path.join(__dirname, 'rtl'),
+): ArrayRtlSimResult {
+  const casesAttempted = cases.length
+  // Always compute vector hashes — even when simulation cannot run.
+  const vectorHashes: Record<string, string> = {}
+  for (const c of cases) {
+    try {
+      const vecText = emitAcceleratorVectorFile([c], mode)
+      vectorHashes[c.name] = crypto.createHash('sha256').update(vecText).digest('hex')
+    } catch { vectorHashes[c.name] = '(error)' }
+  }
+  const noSim: ArrayRtlSimResult = {
+    ran: false, passed: false, output: '', blocker: '', failureKind: 'toolchain-missing',
+    casesAttempted, cyclesCompleted: 0, rowComparisons: 0, vectorHashes, exitStatus: null,
+  }
+  const tc = probeRtlToolchain()
+  if (!tc.simulatorAvailable) return { ...noSim, blocker: tc.blockerMessage }
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-acc-vec-'))
+  try {
+    // Emit all cases into a single vector file
+    const vecText = emitAcceleratorVectorFile(cases, mode)
+    const vecPath = path.join(tmp, 'goga_accelerator_vectors.txt')
+    fs.writeFileSync(vecPath, vecText)
+
+    const outBin = path.join(tmp, 'goga_accelerator_vec_tb.vvp')
+    const srcFiles = [
+      'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+      'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+      'goga_mac_output.sv', 'goga_accelerator.sv', 'goga_accelerator_vec_tb.sv',
+    ].map(f => path.join(rtlDir, f))
+
+    try {
+      execFileSync('iverilog', ['-g2012', '-o', outBin, ...srcFiles],
+        { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch (err) {
+      return { ...noSim, failureKind: 'compile-error',
+        blocker: `RTL accelerator compile failed: ${err instanceof Error ? err.message : String(err)}`,
+        vectorHashes }
+    }
+
+    let sim: string
+    let exitStatus = 0
+    try {
+      sim = execFileSync('vvp', [outBin, `+vectors=${vecPath}`],
+        { encoding: 'utf8', timeout: 300_000, stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch (err: any) {
+      exitStatus = err?.status ?? 1
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: `RTL accelerator simulation runtime error: ${err instanceof Error ? err.message : String(err)}`,
+        output: err?.stdout ?? '', vectorHashes, exitStatus,
+        cyclesCompleted: 0, rowComparisons: 0 }
+    }
+
+    // Require exact PASS line: "PASS: N tests, M cycles"
+    const passMatch = sim.match(/PASS[^\n]*?(\d+)\s+tests[^\n]*?(\d+)\s+cycles/i)
+    const hasFail = /\b(FAIL|MISMATCH|ERROR)\b/i.test(sim)
+    if (!passMatch || hasFail) {
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: 'RTL accelerator testbench did not report a valid PASS summary',
+        output: sim.trim(), vectorHashes, exitStatus: 0,
+        cyclesCompleted: 0, rowComparisons: 0 }
+    }
+    const reportedTests = Number(passMatch[1])
+    const reportedCycles = Number(passMatch[2])
+    if (reportedTests !== cases.length) {
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: `RTL accelerator testbench reported ${reportedTests} tests but expected ${cases.length}`,
+        output: sim.trim(), vectorHashes, exitStatus: 0,
+        cyclesCompleted: reportedCycles, rowComparisons: 0 }
+    }
+    // row comparisons = cases × rows (each test checks all rows)
+    const rows = cases[0]?.W.length ?? 0
+    return {
+      ran: true, passed: true, output: sim.trim(), blocker: null, failureKind: null,
+      casesAttempted, cyclesCompleted: reportedCycles,
+      rowComparisons: cases.length * rows,
+      vectorHashes, exitStatus: 0,
+    }
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
 }
 
 /** CP-040 P1: run the array SW-vs-RTL comparison using the vector-driven testbench.
@@ -631,13 +820,26 @@ export function buildHardwareEvidence(opts: {
     controllerEvidence,
     outputEvidence,
     acceleratorEvidence,
-    acceleratorRtlEvidence: {
-      ran: false, passed: false, output: '',
-      blocker: toolchain.blockerMessage ?? 'runSimulation not requested',
-      failureKind: toolchain.simulatorAvailable ? null : 'toolchain-missing',
-      casesAttempted: 0, cyclesCompleted: 0, rowComparisons: 0,
-      vectorHashes: {}, exitStatus: null,
-    },
+    acceleratorRtlEvidence: opts.runSimulation
+      ? runRtlAcceleratorComparison(acceleratorCases, 'wrap', rtlDir)
+      : {
+          ran: false, passed: false, output: '',
+          blocker: toolchain.blockerMessage ?? 'runSimulation not requested',
+          failureKind: toolchain.simulatorAvailable ? null : 'toolchain-missing',
+          casesAttempted: acceleratorCases.length,
+          cyclesCompleted: 0, rowComparisons: 0,
+          vectorHashes: (() => {
+            const vh: Record<string, string> = {}
+            for (const c of acceleratorCases) {
+              try {
+                const t = emitAcceleratorVectorFile([c], 'wrap')
+                vh[c.name] = crypto.createHash('sha256').update(t).digest('hex')
+              } catch { vh[c.name] = '(error)' }
+            }
+            return vh
+          })(),
+          exitStatus: null,
+        },
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -673,9 +875,13 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     arrayRtlRan: e.arrayRtlEvidence.ran,
     arrayRtlPassed: e.arrayRtlEvidence.passed,
     arrayRtlCasesAttempted: e.arrayRtlEvidence.casesAttempted,
-    // CP-044: bind accelerator RTL evidence.
+    // CP-045: bind full accelerator RTL evidence.
     acceleratorRtlRan: e.acceleratorRtlEvidence.ran,
     acceleratorRtlPassed: e.acceleratorRtlEvidence.passed,
+    acceleratorRtlCasesAttempted: e.acceleratorRtlEvidence.casesAttempted,
+    acceleratorRtlCyclesCompleted: e.acceleratorRtlEvidence.cyclesCompleted,
+    acceleratorRtlRowComparisons: e.acceleratorRtlEvidence.rowComparisons,
+    acceleratorRtlVectorHashes: e.acceleratorRtlEvidence.vectorHashes,
     // CP-041: bind full buffer evidence content.
     bufferEvidenceContent: {
       modelVersion: e.bufferEvidence.modelVersion,
@@ -899,6 +1105,28 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     }
   } catch (err) {
     reasons.push(`accelerator evidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-045: directly check acceleratorRtlEvidence ran/passed against independent re-run.
+  // The independent re-run always produces ran=false on this host (no simulator).
+  // If the stored value claims ran=true or passed=true but the re-run produces false,
+  // that is a fabrication and must be caught.
+  try {
+    const freshAccRtl = runRtlAcceleratorComparison(
+      standardAcceleratorCases({
+        rows: e.arrayCaseConfig.rows, cols: e.arrayCaseConfig.cols,
+        randomCount: e.arrayCaseConfig.randomCount, seed: e.arrayCaseConfig.seed,
+      }),
+      'wrap',
+    )
+    if (freshAccRtl.ran !== e.acceleratorRtlEvidence.ran) {
+      reasons.push('acceleratorRtlEvidence.ran does not reproduce — evidence was altered after recording')
+    }
+    if (freshAccRtl.passed !== e.acceleratorRtlEvidence.passed) {
+      reasons.push('acceleratorRtlEvidence.passed does not reproduce — evidence was altered after recording')
+    }
+  } catch (err) {
+    reasons.push(`acceleratorRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
   // Hardware fingerprint self-consistency (catches tampered fields not covered above).

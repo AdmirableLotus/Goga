@@ -1,5 +1,10 @@
-// goga_accelerator.sv — W-07 CP-044
+// goga_accelerator.sv — W-07 CP-045
 // Top-level integrated Goga-MAC accelerator.
+//
+// CP-045 P2 fixes:
+//   - Buffer writes gated when busy (prevents writes during active computation).
+//   - MAC array clr driven from IDLE state to clear accumulators before each new run.
+//   - $clog2 address widths correct for dimensions of 1.
 //
 // Connects:
 //   goga_weight_buffer    — ROWS × COLS INT8 weight storage
@@ -12,6 +17,7 @@
 //   Phase 1 — Loading (ROWS + 1 cycles minimum):
 //     Host drives wt_wr_en=1 for ROWS cycles (one row per cycle) and
 //     act_wr_en=1 for 1 cycle. Order is flexible; controller waits for both.
+//     Buffer writes are blocked (ignored) while busy=1.
 //   Phase 2 — Execution (COLS cycles):
 //     Host drives start=1 for one cycle when ready=1.
 //     Controller drives en=1 and increments col_idx each cycle.
@@ -69,12 +75,20 @@ module goga_accelerator #(
   logic                          en;
   logic                          wt_loaded, act_loaded;
   logic                          done_pulse;
+  logic                          busy_int;
+  // clr: assert during IDLE to clear accumulators before each new run
+  logic                          array_clr;
+
+  // Gate buffer writes when busy (CP-045 P2: prevent writes during active computation)
+  logic wt_wr_en_gated, act_wr_en_gated;
+  assign wt_wr_en_gated  = wt_wr_en  & ~busy_int;
+  assign act_wr_en_gated = act_wr_en & ~busy_int;
 
   // Weight buffer
   goga_weight_buffer #(.ROWS(ROWS), .COLS(COLS)) wbuf (
     .clk       (clk),
     .rst_n     (rst_n),
-    .wr_en     (wt_wr_en),
+    .wr_en     (wt_wr_en_gated),
     .wr_row    (wt_wr_row),
     .wr_data   (wt_wr_data),
     .col_idx   (col_idx),
@@ -86,18 +100,18 @@ module goga_accelerator #(
   goga_activation_buffer #(.COLS(COLS)) abuf (
     .clk     (clk),
     .rst_n   (rst_n),
-    .wr_en   (act_wr_en),
+    .wr_en   (act_wr_en_gated),
     .wr_data (act_wr_data),
     .col_idx (col_idx),
     .x_out   (x_out),
     .loaded  (act_loaded)
   );
 
-  // MAC array
+  // MAC array — clr asserted during IDLE to clear accumulators before each new run
   goga_mac_array #(.ROWS(ROWS), .COLS(COLS), .ACC_W(ACC_W)) array (
     .clk   (clk),
     .rst_n (rst_n),
-    .clr   (1'b0),
+    .clr   (array_clr),
     .en    (en),
     .w_col (w_col),
     .x_in  (x_out),
@@ -113,13 +127,16 @@ module goga_accelerator #(
     .wt_loaded (wt_loaded),
     .act_loaded(act_loaded),
     .ready     (ready),
-    .busy      (busy),
+    .busy      (busy_int),
     .done      (done_pulse),
     .col_idx   (col_idx),
     .en        (en)
   );
 
+  assign busy = busy_int;
   assign done = done_pulse;
+  // Assert clr when controller is in IDLE (between runs) to clear accumulators
+  assign array_clr = ~ready & ~busy_int & ~done_pulse & rst_n;
 
   // Output-valid
   goga_mac_output #(.ROWS(ROWS)) out_reg (

@@ -67,7 +67,7 @@ module goga_mac_controller #(
       state <= next_state;
       if (state == RUNNING)
         col_cnt <= col_cnt + 1'b1;
-      else if (state != RUNNING)
+      else
         col_cnt <= '0;
     end
   end
@@ -77,7 +77,6 @@ module goga_mac_controller #(
     next_state = state;
     case (state)
       IDLE:    if (wt_loaded || act_loaded) next_state = LOADING;
-               else if (start && wt_loaded && act_loaded) next_state = RUNNING;
       LOADING: if (wt_loaded && act_loaded) next_state = READY;
       READY:   if (start) next_state = RUNNING;
       RUNNING: if (col_cnt == COLS[$clog2(COLS)-1:0] - 1) next_state = DONE;

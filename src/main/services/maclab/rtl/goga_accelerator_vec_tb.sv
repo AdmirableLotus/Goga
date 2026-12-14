@@ -1,19 +1,23 @@
-// goga_accelerator_vec_tb.sv — W-07 CP-044
+// goga_accelerator_vec_tb.sv — W-07 CP-045
 // Vector-driven testbench for goga_accelerator.
 //
-// Reads a vector file produced by the TypeScript SW reference (macaccelerator.ts).
+// Reads a vector file produced by the TypeScript SW reference (hardware.ts emitAcceleratorVectorFile).
 // Verifies arithmetic, loading, execution sequencing, reset, output_valid timing,
 // acknowledgment and repeated calculations.
+//
+// CP-045 P2 fixes:
+//   - Bounded watchdog (MAX_CYCLES) prevents infinite loops.
+//   - Guard prevents starting a new calculation while output_valid is still asserted.
+//   - Accumulator clear via rst_n between tests.
 //
 // Vector file format (produced by emitAcceleratorVectorFile):
 //   Header: rows cols n_tests
 //   Per-test block:
-//     Line 1: n_wt_rows  (= rows, one weight row per line follows)
-//     Lines 2..rows+1: w_row[0..rows-1]  (COLS INT8 values per line)
-//     Line rows+2: x[0..cols-1]          (COLS INT8 activation values)
-//     Line rows+3: expAcc[0..rows-1]     (ROWS INT32 expected accumulators)
-//     Line rows+4: expOvf[0..rows-1]     (ROWS expected overflow flags)
-//     Line rows+5: expCompletionCycle    (integer)
+//     rows lines of COLS INT8 weight values (one row per line)
+//     1 line of COLS INT8 activation values
+//     1 line of ROWS INT32 expected accumulators
+//     1 line of ROWS expected overflow flags
+//     1 line: expCompletionCycle (integer)
 //
 // Emits: "PASS: N tests, M cycles" on success.
 // Uses $fatal on any mismatch.
@@ -31,9 +35,10 @@
 `timescale 1ns/1ps
 module goga_accelerator_vec_tb;
 
-  parameter int ROWS  = 4;
-  parameter int COLS  = 4;
-  parameter int ACC_W = 32;
+  parameter int ROWS      = 4;
+  parameter int COLS      = 4;
+  parameter int ACC_W     = 32;
+  parameter int MAX_CYCLES = 100000;  // watchdog: $fatal if exceeded
 
   logic                                clk = 0;
   logic                                rst_n;
@@ -68,13 +73,26 @@ module goga_accelerator_vec_tb;
   integer exp_ovf    [ROWS-1:0];
   integer exp_completion;
 
+  // Watchdog counter — incremented every clock, reset per test
+  integer watchdog_cnt;
+
   task reset_dut;
     rst_n      = 0; wt_wr_en = 0; act_wr_en = 0;
     start      = 0; ack      = '0;
     @(posedge clk); @(posedge clk);
     rst_n = 1;
     @(posedge clk);
+    watchdog_cnt = 0;
   endtask
+
+  // Watchdog: abort if any test takes too long
+  always @(posedge clk) begin
+    if (rst_n) begin
+      watchdog_cnt <= watchdog_cnt + 1;
+      if (watchdog_cnt >= MAX_CYCLES)
+        $fatal(1, "TIMEOUT: watchdog exceeded %0d cycles", MAX_CYCLES);
+    end
+  end
 
   initial begin
     if (!$value$plusargs("vectors=%s", vec_file))
@@ -173,7 +191,15 @@ module goga_accelerator_vec_tb;
           $fatal(1, "Test %0d: output_valid[%0d] not cleared after ack", test_idx, r);
       end
 
+      // Guard: ensure output_valid is fully cleared before next test
+      // (prevents new calculation overwriting unacknowledged results)
+      for (int r = 0; r < n_rows; r++) begin
+        if (output_valid[r])
+          $fatal(1, "Test %0d: output_valid[%0d] still asserted before next test start", test_idx, r);
+      end
+
       total_cycles += cycle_cnt;
+      watchdog_cnt = 0;  // reset watchdog between tests
     end
 
     $fclose(fd);
