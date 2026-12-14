@@ -17,6 +17,10 @@ import {
   verifyBuffer, standardBufferCases, computeBufferFingerprint, reproduceBuffer,
   type BufferReport, type BufferTestCase,
 } from './macbuffer'
+import {
+  verifyController, standardControllerCases, computeControllerFingerprint,
+  type ControllerReport, type ControllerTestCase,
+} from './maccontroller'
 
 export const HARDWARE_HARNESS_VERSION = '0.2.0'
 export const MAX_VECTOR_CYCLES = 200_000
@@ -513,6 +517,8 @@ export interface HardwareEvidence {
   arrayRtlEvidence: ArrayRtlSimResult
   /** CP-041: buffer model evidence. */
   bufferEvidence: BufferReport
+  /** CP-042: controller execution evidence. */
+  controllerEvidence: ControllerReport
   fingerprint: string
 }
 
@@ -563,6 +569,8 @@ export function buildHardwareEvidence(opts: {
   const arrayEvidence = verifyMacArray(arrayCases, 'wrap', { at })
   const bufferCases = standardBufferCases({ rows: arrayCaseConfig.rows, cols: arrayCaseConfig.cols, randomCount: arrayCaseConfig.randomCount, seed: arrayCaseConfig.seed })
   const bufferEvidence = verifyBuffer(bufferCases, 'wrap', { at })
+  const controllerCases = standardControllerCases({ rows: arrayCaseConfig.rows, cols: arrayCaseConfig.cols, randomCount: arrayCaseConfig.randomCount, seed: arrayCaseConfig.seed })
+  const controllerEvidence = verifyController(controllerCases, 'wrap', { at })
 
   let arrayRtlEvidence: ArrayRtlSimResult
   if (opts.runSimulation) {
@@ -596,6 +604,7 @@ export function buildHardwareEvidence(opts: {
     arrayCaseConfig,
     arrayRtlEvidence,
     bufferEvidence,
+    controllerEvidence,
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -641,6 +650,19 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
         model: c.model, reference: c.reference,
         allRowsMatch: c.allRowsMatch, firstMismatchRow: c.firstMismatchRow,
         steps: c.steps,
+      })),
+    },
+    // CP-042: bind full controller evidence content.
+    controllerEvidenceContent: {
+      modelVersion: e.controllerEvidence.modelVersion,
+      mode: e.controllerEvidence.mode,
+      allMatch: e.controllerEvidence.allMatch,
+      cases: e.controllerEvidence.cases.map(c => ({
+        name: c.name, rows: c.rows, cols: c.cols,
+        finalAcc: c.finalAcc, referenceAcc: c.referenceAcc,
+        allRowsMatch: c.allRowsMatch, firstMismatchRow: c.firstMismatchRow,
+        loadingCycles: c.loadingCycles, computeCycles: c.computeCycles,
+        completionCycle: c.completionCycle, transitions: c.transitions,
       })),
     },
   })
@@ -739,6 +761,32 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     }
   } catch (err) {
     reasons.push(`buffer evidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-042: independently re-run controller verification and compare fingerprints.
+  try {
+    const freshCtrlCases = standardControllerCases({
+      rows: e.arrayCaseConfig.rows, cols: e.arrayCaseConfig.cols,
+      randomCount: e.arrayCaseConfig.randomCount, seed: e.arrayCaseConfig.seed,
+    })
+    const freshCtrl = verifyController(freshCtrlCases, e.controllerEvidence.mode, { at: e.at })
+    if (freshCtrl.fingerprint !== e.controllerEvidence.fingerprint) {
+      reasons.push('controller evidence fingerprint does not reproduce — controller evidence was altered after recording')
+    } else {
+      for (let ci = 0; ci < freshCtrl.cases.length; ci++) {
+        const fc = freshCtrl.cases[ci], ec = e.controllerEvidence.cases[ci]
+        if (!ec) { reasons.push(`controller evidence case ${ci} missing`); break }
+        for (let ri = 0; ri < fc.finalAcc.length; ri++) {
+          if (fc.finalAcc[ri] !== ec.finalAcc[ri]) {
+            reasons.push(`controller evidence case "${ec.name}" row ${ri} finalAcc does not reproduce — controller evidence was altered after recording`)
+            break
+          }
+        }
+        if (reasons.length > 0) break
+      }
+    }
+  } catch (err) {
+    reasons.push(`controller evidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
   // Hardware fingerprint self-consistency (catches tampered fields not covered above).
