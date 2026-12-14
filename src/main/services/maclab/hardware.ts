@@ -28,6 +28,7 @@ import {
 } from './macoutput'
 import {
   verifyAccelerator, standardAcceleratorCases, computeAcceleratorFingerprint,
+  reproduceAccelerator,
   type AcceleratorReport, type AcceleratorTestCase,
 } from './macaccelerator'
 
@@ -469,12 +470,16 @@ export function parseAcceleratorVectorFile(text: string): AcceleratorVectorFile 
     for (let r = 0; r < rows; r++) {
       const row = raw[idx++].trim().split(/\s+/).map(Number)
       if (row.length !== cols) throw new Error(`test ${ti} weight row ${r}: expected ${cols} values, got ${row.length}`)
+      if (row.some(v => !Number.isInteger(v) || v < -128 || v > 127))
+        throw new Error(`test ${ti} weight row ${r}: values must be integers in INT8 range [-128, 127]`)
       W.push(row)
     }
     const x = raw[idx++].trim().split(/\s+/).map(Number)
     if (x.length !== cols) throw new Error(`test ${ti} activation: expected ${cols} values, got ${x.length}`)
     const expAcc = raw[idx++].trim().split(/\s+/).map(Number)
     if (expAcc.length !== rows) throw new Error(`test ${ti} expAcc: expected ${rows} values, got ${expAcc.length}`)
+    if (expAcc.some(v => !Number.isInteger(v) || v < -2147483648 || v > 2147483647))
+      throw new Error(`test ${ti} expAcc: values must be integers in INT32 range`)
     const expOvf = raw[idx++].trim().split(/\s+/).map(Number)
     if (expOvf.length !== rows) throw new Error(`test ${ti} expOvf: expected ${rows} values, got ${expOvf.length}`)
     const expCompletionCycle = Number(raw[idx++].trim())
@@ -1038,14 +1043,16 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
         referenceAcc: c.referenceAcc, allRowsMatch: c.allRowsMatch,
       })),
     },
-    // CP-043: bind accelerator evidence content.
+    // CP-043/CP-048: bind accelerator evidence content including outputChecksum.
     acceleratorEvidenceContent: {
       modelVersion: e.acceleratorEvidence.modelVersion,
       mode: e.acceleratorEvidence.mode,
       allMatch: e.acceleratorEvidence.allMatch,
+      outputChecksum: e.acceleratorEvidence.outputChecksum,
       cases: e.acceleratorEvidence.cases.map(c => ({
         name: c.name, rows: c.rows, cols: c.cols,
         finalAcc: c.finalAcc, referenceAcc: c.referenceAcc,
+        overflowFlags: c.overflowFlags,
         outputValid: c.outputValid, validAtCycle: c.validAtCycle,
         completionCycle: c.completionCycle, allRowsMatch: c.allRowsMatch,
       })),
@@ -1209,33 +1216,22 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     reasons.push(`output evidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
-  // CP-043: independently re-run accelerator verification.
+  // CP-043/CP-048: reuse reproduceAccelerator for accelerator evidence check.
+  // This catches tampered finalAcc, referenceAcc, overflowFlags, outputChecksum, and nested fingerprint.
   try {
     const freshAccCases = standardAcceleratorCases({
       rows: e.arrayCaseConfig.rows, cols: e.arrayCaseConfig.cols,
       randomCount: e.arrayCaseConfig.randomCount, seed: e.arrayCaseConfig.seed,
     })
-    const freshAcc = verifyAccelerator(freshAccCases, e.acceleratorEvidence.mode, { at: e.at })
-    if (freshAcc.fingerprint !== e.acceleratorEvidence.fingerprint) {
-      reasons.push('accelerator evidence fingerprint does not reproduce â€” accelerator evidence was altered after recording')
-    } else {
-      for (let ci = 0; ci < freshAcc.cases.length; ci++) {
-        const fc = freshAcc.cases[ci], ec = e.acceleratorEvidence.cases[ci]
-        if (!ec) { reasons.push(`accelerator evidence case ${ci} missing`); break }
-        for (let ri = 0; ri < fc.finalAcc.length; ri++) {
-          if (fc.finalAcc[ri] !== ec.finalAcc[ri]) {
-            reasons.push(`accelerator evidence case "${ec.name}" row ${ri} finalAcc does not reproduce â€” accelerator evidence was altered after recording`)
-            break
-          }
-        }
-        if (reasons.length > 0) break
-      }
+    const accResult = reproduceAccelerator(e.acceleratorEvidence, freshAccCases)
+    if (!accResult.reproducible) {
+      for (const r of accResult.reasons) reasons.push(`accelerator evidence: ${r}`)
     }
   } catch (err) {
     reasons.push(`accelerator evidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
-  // CP-045: directly check acceleratorRtlEvidence ran/passed against independent re-run.
+    // CP-045: directly check acceleratorRtlEvidence ran/passed against independent re-run.
   // The independent re-run always produces ran=false on this host (no simulator).
   // If the stored value claims ran=true or passed=true but the re-run produces false,
   // that is a fabrication and must be caught.

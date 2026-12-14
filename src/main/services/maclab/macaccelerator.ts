@@ -105,6 +105,8 @@ export interface AcceleratorCaseResult {
   x: number[]
   finalAcc: number[]
   referenceAcc: number[]
+  /** Per-row sticky overflow flag from the controller's arrayState after execution. */
+  overflowFlags: boolean[]
   outputValid: boolean[]
   validAtCycle: (number | null)[]
   completionCycle: number | null
@@ -121,6 +123,11 @@ export interface AcceleratorReport {
   mode: OverflowMode
   cases: AcceleratorCaseResult[]
   allMatch: boolean
+  /**
+   * SHA-256 of ordered inputs (W, x, dims), output values (finalAcc), overflow flags,
+   * and execution mode — binds the full numerical result to the report.
+   */
+  outputChecksum: string
   fingerprint: string
 }
 
@@ -176,6 +183,7 @@ export function verifyAccelerator(
 
     const finalAcc = acc.controller.arrayState.map(r => r.acc)
     const referenceAcc = bigIntRef(c.W, c.x, mode)
+    const overflowFlags = acc.controller.arrayState.map(r => r.overflow)
 
     let firstMismatchRow: number | null = null
     for (let i = 0; i < rows; i++) {
@@ -185,7 +193,7 @@ export function verifyAccelerator(
     return {
       name: c.name, rows, cols, mode,
       W: c.W, x: c.x,
-      finalAcc, referenceAcc,
+      finalAcc, referenceAcc, overflowFlags,
       outputValid: [...acc.outputSignal.outputValid],
       validAtCycle: [...acc.outputSignal.validAtCycle],
       completionCycle: acc.controller.completionCycle,
@@ -203,10 +211,30 @@ export function verifyAccelerator(
     mode,
     cases: results,
     allMatch: results.every(r => r.allRowsMatch),
+    outputChecksum: computeAcceleratorOutputChecksum(results, cases, mode),
     fingerprint: '',
   }
   report.fingerprint = computeAcceleratorFingerprint(report, cases)
   return report
+}
+
+function computeAcceleratorOutputChecksum(
+  results: AcceleratorCaseResult[],
+  cases: AcceleratorTestCase[],
+  mode: OverflowMode,
+): string {
+  return crypto.createHash('sha256').update(JSON.stringify({
+    mode,
+    cases: cases.map((c, i) => ({
+      name: c.name,
+      rows: c.W.length,
+      cols: c.x.length,
+      W: c.W,
+      x: c.x,
+      finalAcc: results[i].finalAcc,
+      overflowFlags: results[i].overflowFlags,
+    })),
+  })).digest('hex')
 }
 
 export function computeAcceleratorFingerprint(
@@ -216,10 +244,11 @@ export function computeAcceleratorFingerprint(
   return exactHash({
     modelVersion: report.modelVersion,
     mode: report.mode,
+    outputChecksum: report.outputChecksum,
     inputs: cases.map(c => ({ name: c.name, rows: c.W.length, cols: c.x.length, W: c.W, x: c.x })),
     cases: report.cases.map(c => ({
       name: c.name, rows: c.rows, cols: c.cols, mode: c.mode,
-      finalAcc: c.finalAcc, referenceAcc: c.referenceAcc,
+      finalAcc: c.finalAcc, referenceAcc: c.referenceAcc, overflowFlags: c.overflowFlags,
       outputValid: c.outputValid, validAtCycle: c.validAtCycle,
       completionCycle: c.completionCycle,
       loadingCycles: c.loadingCycles, computeCycles: c.computeCycles,
@@ -240,12 +269,23 @@ export function reproduceAccelerator(
   if (fresh.fingerprint !== report.fingerprint) {
     reasons.push('re-running the verification produced a different fingerprint — it does not reproduce')
   } else {
+    // Check outputChecksum independently.
+    if (fresh.outputChecksum !== report.outputChecksum)
+      reasons.push('outputChecksum does not reproduce — output values or overflow flags were altered after recording')
     for (let ci = 0; ci < fresh.cases.length; ci++) {
       const fc = fresh.cases[ci], ec = report.cases[ci]
       if (!ec) { reasons.push(`case ${ci} missing`); break }
       for (let ri = 0; ri < fc.finalAcc.length; ri++) {
         if (fc.finalAcc[ri] !== ec.finalAcc[ri]) {
           reasons.push(`case "${ec.name}" row ${ri} finalAcc does not reproduce — altered after recording`)
+          break
+        }
+        if (fc.referenceAcc[ri] !== ec.referenceAcc[ri]) {
+          reasons.push(`case "${ec.name}" row ${ri} referenceAcc does not reproduce — altered after recording`)
+          break
+        }
+        if (fc.overflowFlags[ri] !== ec.overflowFlags[ri]) {
+          reasons.push(`case "${ec.name}" row ${ri} overflowFlags does not reproduce — altered after recording`)
           break
         }
         if (fc.validAtCycle[ri] !== ec.validAtCycle[ri]) {
