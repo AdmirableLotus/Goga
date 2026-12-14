@@ -11,10 +11,10 @@ import {
 import { probeRtlToolchain, type RtlToolchainReport } from './rtl/toolchain'
 import {
   verifyMacArray, standardArrayCases, computeArrayFingerprint,
-  type MacArrayReport,
+  type MacArrayReport, type ArrayTestCase,
 } from './macarray'
 
-export const HARDWARE_HARNESS_VERSION = '0.1.0'
+export const HARDWARE_HARNESS_VERSION = '0.2.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -208,12 +208,10 @@ export function rtlPrerequisites(rtlDir = 'src/main/services/maclab/rtl'): ToolP
 export interface SynthesisPlan {
   yosysScript: string[]
   command: string
-  /** CP-039 P3-B: synthesis command targeting the array top-level. */
   arrayCommand: string
   note: string
 }
 
-/** CP-039 P3-B: synthesis plan covers both scalar (goga_mac) and array (goga_mac_array). */
 export function synthesisPlan(rtlDir = 'src/main/services/maclab/rtl'): SynthesisPlan {
   return {
     yosysScript: [
@@ -270,10 +268,24 @@ export function runRtlVectorComparison(ops: MacCycle[], rtlDir: string = path.jo
   }
 }
 
-/** CP-039 P3: serialize an N×M array vector sequence for the array RTL testbench.
- *  Format: header "rows cols cycles", then one line per cycle:
- *  "en xj expAcc[0]..expAcc[rows-1] expOvf[0]..expOvf[rows-1]"
- *  Expectations come from the independent BigInt reference. */
+// ── Array vector format ───────────────────────────────────────────────────────────────────────────
+//
+// CP-040 P1: the array vector file format includes weight columns so the RTL testbench can
+// drive the DUT without any hardcoded stimulus.
+//
+// Header line:  rows cols cycles
+// Data lines (one per cycle, cycles = cols for a full MVM):
+//   en  w_col[0] w_col[1] ... w_col[rows-1]  x_in
+//   expAcc[0] expAcc[1] ... expAcc[rows-1]
+//   expOvf[0] expOvf[1] ... expOvf[rows-1]
+//
+// All on one line, space-separated:
+//   en w_col[0..rows-1] x_in expAcc[0..rows-1] expOvf[0..rows-1]
+// Total fields per data line: 2 + 3*rows  (en + rows weights + x_in + rows accs + rows ovfs)
+
+/** Serialize an N×M array vector sequence for the vector-driven RTL testbench.
+ *  Each data line: en w_col[0..rows-1] x_in expAcc[0..rows-1] expOvf[0..rows-1]
+ *  Expectations come from the independent BigInt reference (per-step fold). */
 export function emitArrayVectorFile(
   W: number[][], x: number[], mode: 'wrap' | 'saturate' = 'wrap',
 ): string {
@@ -283,10 +295,11 @@ export function emitArrayVectorFile(
   const lines: string[] = [`${rows} ${cols} ${cols}`]
   for (let j = 0; j < cols; j++) {
     const xj = x[j]
+    const wCol = W.map(row => row[j])
     const expAccs: number[] = []
     const expOvfs: number[] = []
     for (let i = 0; i < rows; i++) {
-      rowAccs[i] += BigInt(W[i][j]) * BigInt(xj)
+      rowAccs[i] += BigInt(wCol[i]) * BigInt(xj)
       const overflows = rowAccs[i] > BigInt(INT32_MAX) || rowAccs[i] < BigInt(INT32_MIN)
       const acc = mode === 'saturate'
         ? (rowAccs[i] > BigInt(INT32_MAX) ? INT32_MAX : rowAccs[i] < BigInt(INT32_MIN) ? INT32_MIN : Number(rowAccs[i]))
@@ -294,9 +307,56 @@ export function emitArrayVectorFile(
       expAccs.push(acc)
       expOvfs.push(overflows ? 1 : 0)
     }
-    lines.push(`1 ${xj} ${expAccs.join(' ')} ${expOvfs.join(' ')}`)
+    // en=1, w_col[0..rows-1], x_in, expAcc[0..rows-1], expOvf[0..rows-1]
+    lines.push(`1 ${wCol.join(' ')} ${xj} ${expAccs.join(' ')} ${expOvfs.join(' ')}`)
   }
   return lines.join('\n') + '\n'
+}
+
+export interface ArrayVectorCycle {
+  en: number
+  wCol: number[]
+  xIn: number
+  expAcc: number[]
+  expOvf: number[]
+}
+
+export interface ParsedArrayVectorFile {
+  rows: number
+  cols: number
+  cycles: number
+  cycles_data: ArrayVectorCycle[]
+  /** SHA-256 of the raw file text, for evidence binding. */
+  hash: string
+}
+
+/** Parse an array vector file produced by emitArrayVectorFile. Rejects malformed input. */
+export function parseArrayVectorFile(text: string): ParsedArrayVectorFile {
+  if (!text || text.trim() === '') throw new Error('empty or missing array vector file')
+  const raw = text.split('\n').filter(l => l.trim() !== '')
+  if (raw.length < 2) throw new Error('array vector file missing header or data lines')
+  const hdr = raw[0].trim().split(/\s+/).map(Number)
+  if (hdr.length !== 3 || hdr.some(v => !Number.isInteger(v) || v < 1))
+    throw new Error(`malformed array vector file header: "${raw[0]}"`)
+  const [rows, cols, cycles] = hdr
+  if (raw.length - 1 !== cycles)
+    throw new Error(`array vector file cycle count mismatch: header says ${cycles}, found ${raw.length - 1} data lines`)
+  const expectedFields = 2 + 3 * rows  // en + w_col[rows] + x_in + expAcc[rows] + expOvf[rows]
+  const cycles_data: ArrayVectorCycle[] = []
+  for (let c = 1; c <= cycles; c++) {
+    const f = raw[c].trim().split(/\s+/).map(Number)
+    if (f.length !== expectedFields || f.some(v => !Number.isFinite(v)))
+      throw new Error(`malformed array vector file line ${c}: expected ${expectedFields} fields, got ${f.length}`)
+    let idx = 0
+    const en = f[idx++]
+    const wCol = f.slice(idx, idx + rows); idx += rows
+    const xIn = f[idx++]
+    const expAcc = f.slice(idx, idx + rows); idx += rows
+    const expOvf = f.slice(idx, idx + rows)
+    cycles_data.push({ en, wCol, xIn, expAcc, expOvf })
+  }
+  const hash = crypto.createHash('sha256').update(text).digest('hex')
+  return { rows, cols, cycles, cycles_data, hash }
 }
 
 export interface ArrayRtlSimResult {
@@ -305,41 +365,118 @@ export interface ArrayRtlSimResult {
   output: string
   blocker: string | null
   failureKind: RtlSimFailureKind
+  /** Number of cases attempted (all standard cases, not just arrayCases[0]). */
+  casesAttempted: number
+  /** Exact cycle count completed across all cases (for strict summary validation). */
+  cyclesCompleted: number
+  /** Exact row-comparison count completed across all cases. */
+  rowComparisons: number
+  /** SHA-256 hash of each vector file emitted, keyed by case name. */
+  vectorHashes: Record<string, string>
+  /** Raw simulator exit status (null when not run). */
+  exitStatus: number | null
 }
 
-/** CP-039 P3: run the array SW-vs-RTL comparison. NEVER fabricates a pass. */
+/** CP-040 P1: run the array SW-vs-RTL comparison using the vector-driven testbench.
+ *  Runs ALL provided cases (not just the first). NEVER fabricates a pass. */
 export function runRtlArrayComparison(
-  W: number[][], x: number[], mode: 'wrap' | 'saturate' = 'wrap',
+  cases: ArrayTestCase[],
+  mode: 'wrap' | 'saturate' = 'wrap',
   rtlDir: string = path.join(__dirname, 'rtl'),
 ): ArrayRtlSimResult {
+  const casesAttempted = cases.length
+  const noSim: ArrayRtlSimResult = {
+    ran: false, passed: false, output: '', blocker: '', failureKind: 'toolchain-missing',
+    casesAttempted, cyclesCompleted: 0, rowComparisons: 0, vectorHashes: {}, exitStatus: null,
+  }
   const tc = probeRtlToolchain()
-  if (!tc.simulatorAvailable) return { ran: false, passed: false, output: '', blocker: tc.blockerMessage, failureKind: 'toolchain-missing' }
+  if (!tc.simulatorAvailable) return { ...noSim, blocker: tc.blockerMessage }
+
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-mac-arr-'))
   try {
-    const vecPath = path.join(tmp, 'goga_mac_array_vectors.txt')
-    fs.writeFileSync(vecPath, emitArrayVectorFile(W, x, mode))
-    const outBin = path.join(tmp, 'goga_mac_array_tb.vvp')
-    try {
-      execFileSync('iverilog', ['-g2012', '-o', outBin,
-        path.join(rtlDir, 'goga_mac.sv'),
-        path.join(rtlDir, 'goga_mac_array.sv'),
-        path.join(rtlDir, 'goga_mac_array_tb.sv'),
-      ], { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'] })
-    } catch (err) {
-      return { ran: false, passed: false, output: '', blocker: `RTL array compile failed: ${err instanceof Error ? err.message : String(err)}`, failureKind: 'compile-error' }
+    let totalCycles = 0, totalRowComparisons = 0
+    const vectorHashes: Record<string, string> = {}
+    let allOutput = ''
+
+    for (const c of cases) {
+      const vecText = emitArrayVectorFile(c.W, c.x, mode)
+      const parsed = parseArrayVectorFile(vecText)
+      vectorHashes[c.name] = parsed.hash
+      const vecPath = path.join(tmp, `vec_${c.name.replace(/[^a-z0-9]/gi, '_')}.txt`)
+      fs.writeFileSync(vecPath, vecText)
+
+      const outBin = path.join(tmp, `tb_${c.name.replace(/[^a-z0-9]/gi, '_')}.vvp`)
+      try {
+        execFileSync('iverilog', ['-g2012', '-o', outBin,
+          path.join(rtlDir, 'goga_mac.sv'),
+          path.join(rtlDir, 'goga_mac_array.sv'),
+          path.join(rtlDir, 'goga_mac_array_vec_tb.sv'),
+        ], { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'] })
+      } catch (err) {
+        return { ...noSim, failureKind: 'compile-error', blocker: `RTL array compile failed: ${err instanceof Error ? err.message : String(err)}`, vectorHashes }
+      }
+
+      let sim: string
+      let exitStatus = 0
+      try {
+        sim = execFileSync('vvp', [outBin, `+vectors=${vecPath}`], { encoding: 'utf8', timeout: 300_000, stdio: ['ignore', 'pipe', 'pipe'] })
+      } catch (err: any) {
+        exitStatus = err?.status ?? 1
+        const out = err?.stdout ?? ''
+        return {
+          ...noSim, failureKind: 'runtime-error',
+          blocker: `RTL array simulation runtime error on case "${c.name}": ${err instanceof Error ? err.message : String(err)}`,
+          output: out, vectorHashes, exitStatus,
+          cyclesCompleted: totalCycles, rowComparisons: totalRowComparisons,
+        }
+      }
+
+      allOutput += sim
+      // CP-040 P1: strict summary validation — require exact counts in the PASS line.
+      // Expected format: "PASS: ... N cycles ... M row-comparisons ..."
+      const passMatch = sim.match(/PASS[^\n]*?(\d+)\s+cycles[^\n]*?(\d+)\s+row.comparisons/i)
+      if (!passMatch || /\b(FAIL|MISMATCH|ERROR)\b/i.test(sim)) {
+        return {
+          ...noSim, failureKind: 'runtime-error',
+          blocker: `RTL array testbench did not report a valid PASS summary for case "${c.name}"`,
+          output: allOutput.trim(), vectorHashes, exitStatus: 0,
+          cyclesCompleted: totalCycles, rowComparisons: totalRowComparisons,
+        }
+      }
+      const reportedCycles = Number(passMatch[1])
+      const reportedRows = Number(passMatch[2])
+      if (reportedCycles !== parsed.cycles || reportedRows !== parsed.cycles * parsed.rows) {
+        return {
+          ...noSim, failureKind: 'runtime-error',
+          blocker: `RTL array testbench reported ${reportedCycles} cycles and ${reportedRows} row-comparisons but expected ${parsed.cycles} and ${parsed.cycles * parsed.rows} for case "${c.name}"`,
+          output: allOutput.trim(), vectorHashes, exitStatus: 0,
+          cyclesCompleted: totalCycles, rowComparisons: totalRowComparisons,
+        }
+      }
+      totalCycles += reportedCycles
+      totalRowComparisons += reportedRows
     }
-    let sim: string
-    try {
-      sim = execFileSync('vvp', [outBin, `+vectors=${vecPath}`], { encoding: 'utf8', timeout: 300_000, stdio: ['ignore', 'pipe', 'pipe'] })
-    } catch (err) {
-      return { ran: false, passed: false, output: '', blocker: `RTL array simulation runtime error: ${err instanceof Error ? err.message : String(err)}`, failureKind: 'runtime-error' }
+
+    return {
+      ran: true, passed: true, output: allOutput.trim(), blocker: null, failureKind: null,
+      casesAttempted, cyclesCompleted: totalCycles, rowComparisons: totalRowComparisons,
+      vectorHashes, exitStatus: 0,
     }
-    const passed = /\bPASS\b/.test(sim) && !/\b(FAIL|MISMATCH|ERROR)\b/i.test(sim)
-    return { ran: true, passed, output: sim.trim(), blocker: passed ? null : 'RTL array testbench did not report PASS', failureKind: passed ? null : 'runtime-error' }
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
   }
 }
+
+// ── Array case configuration (stored for independent reproduction) ────────────────────────────────
+
+export interface ArrayCaseConfig {
+  rows: number
+  cols: number
+  randomCount: number
+  seed: number
+}
+
+const DEFAULT_ARRAY_CASE_CONFIG: ArrayCaseConfig = { rows: 4, cols: 4, randomCount: 4, seed: 0xDEADBEEF }
 
 export interface HardwareEvidence {
   id: string
@@ -350,16 +487,15 @@ export interface HardwareEvidence {
   softwareEquivalent: boolean
   firstSoftwareMismatch: number | null
   toolchain: RtlToolchainReport
-  /** CP-029 P2 + CP-039 P3: SHA-256 hashes of all RTL source files (scalar + array). */
   rtlSourceHashes: Record<string, string>
   rtlRan: boolean
   rtlVerified: boolean
   rtlBlocker: string | null
   prerequisites: ToolPrerequisite[]
   synthesis: SynthesisPlan
-  /** CP-038: array software verification report. */
   arrayEvidence: MacArrayReport
-  /** CP-039 P3: array RTL simulation result (ran=false when no simulator present). */
+  /** CP-040 P2: stored configuration so reproduction can regenerate the same cases. */
+  arrayCaseConfig: ArrayCaseConfig
   arrayRtlEvidence: ArrayRtlSimResult
   fingerprint: string
 }
@@ -389,9 +525,8 @@ export function buildHardwareEvidence(opts: {
 
   const toolchain = probeRtlToolchain()
   const rtlDir = opts.rtlDir ?? path.join(__dirname, 'rtl')
-  // CP-029 P2 + CP-039 P3: hash all RTL source files (scalar + array).
   const rtlSourceHashes: Record<string, string> = {}
-  for (const name of ['goga_mac.sv', 'goga_mac_vec_tb.sv', 'synth_goga_mac.ys', 'goga_mac_array.sv', 'goga_mac_array_tb.sv']) {
+  for (const name of ['goga_mac.sv', 'goga_mac_vec_tb.sv', 'synth_goga_mac.ys', 'goga_mac_array.sv', 'goga_mac_array_tb.sv', 'goga_mac_array_vec_tb.sv']) {
     try {
       const content = fs.readFileSync(path.join(rtlDir, name), 'utf8')
       rtlSourceHashes[name] = crypto.createHash('sha256').update(content).digest('hex')
@@ -407,18 +542,20 @@ export function buildHardwareEvidence(opts: {
   }
 
   const at = (opts.at !== undefined ? new Date(opts.at) : new Date()).toISOString()
-  const arrayCases = standardArrayCases({ rows: 4, cols: 4, randomCount: 4 })
+  const arrayCaseConfig = DEFAULT_ARRAY_CASE_CONFIG
+  const arrayCases = standardArrayCases(arrayCaseConfig)
   const arrayEvidence = verifyMacArray(arrayCases, 'wrap', { at })
 
-  // CP-039 P3: run array RTL comparison (no-op when no simulator present).
   let arrayRtlEvidence: ArrayRtlSimResult
   if (opts.runSimulation) {
-    arrayRtlEvidence = runRtlArrayComparison(arrayCases[0].W, arrayCases[0].x, 'wrap', rtlDir)
+    arrayRtlEvidence = runRtlArrayComparison(arrayCases, 'wrap', rtlDir)
   } else {
     arrayRtlEvidence = {
       ran: false, passed: false, output: '',
       blocker: toolchain.blockerMessage ?? 'runSimulation not requested',
       failureKind: toolchain.simulatorAvailable ? null : 'toolchain-missing',
+      casesAttempted: arrayCases.length,
+      cyclesCompleted: 0, rowComparisons: 0, vectorHashes: {}, exitStatus: null,
     }
   }
 
@@ -438,6 +575,7 @@ export function buildHardwareEvidence(opts: {
     prerequisites: rtlPrerequisites(opts.rtlDir ? opts.rtlDir : undefined),
     synthesis: synthesisPlan(opts.rtlDir ? opts.rtlDir : undefined),
     arrayEvidence,
+    arrayCaseConfig,
     arrayRtlEvidence,
     fingerprint: '',
   }
@@ -445,8 +583,6 @@ export function buildHardwareEvidence(opts: {
   return evidence
 }
 
-/** CP-039 P1-C: bind full array evidence content (not just stored sub-fingerprint) so a tampered
- *  row result changes the hardware fingerprint even if arrayEvidence.fingerprint is not updated. */
 export function computeHardwareFingerprint(e: HardwareEvidence): string {
   return exactHash({
     harnessVersion: e.harnessVersion,
@@ -460,6 +596,7 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     rtlSourceHashes: e.rtlSourceHashes,
     rtlRan: e.rtlRan,
     rtlVerified: e.rtlVerified,
+    arrayCaseConfig: e.arrayCaseConfig,
     // Bind full array evidence content — not the stored sub-fingerprint.
     arrayEvidenceContent: {
       modelVersion: e.arrayEvidence.modelVersion,
@@ -474,12 +611,16 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     },
     arrayRtlRan: e.arrayRtlEvidence.ran,
     arrayRtlPassed: e.arrayRtlEvidence.passed,
+    arrayRtlCasesAttempted: e.arrayRtlEvidence.casesAttempted,
   })
 }
 
-/** CP-039 P1-A: reproduce validates both scalar and array evidence. */
+/** CP-040 P2: reproduce validates both scalar and array evidence independently.
+ *  Re-runs verifyMacArray from the stored arrayCaseConfig and checks the nested fingerprint. */
 export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: boolean; reasons: string[] } {
   const reasons: string[] = []
+
+  // Scalar SW equivalence.
   const ops = standardComparisonVectors(e.vectorOptions)
   if (ops.length !== e.cycleCount) reasons.push(`cycle count ${ops.length} != recorded ${e.cycleCount}`)
   const model = simulateModel(ops)
@@ -488,14 +629,44 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
   for (let i = 0; i < ops.length; i++) {
     if (model[i].acc !== reference[i].acc || model[i].ovf !== reference[i].ovf) { firstMismatch = i; break }
   }
-  const softwareEquivalent = firstMismatch === null
-  if (softwareEquivalent !== e.softwareEquivalent) reasons.push('software-equivalence verdict does not reproduce')
+  if ((firstMismatch === null) !== e.softwareEquivalent) reasons.push('software-equivalence verdict does not reproduce')
   if (firstMismatch !== e.firstSoftwareMismatch) reasons.push('first software mismatch index does not reproduce')
-  // CP-039 P1-A: validate array evidence by recomputing the hardware fingerprint from stored content.
-  // A tampered row result, modelVersion, or allMatch will produce a different fingerprint.
+
+  // CP-040 P2: independently re-run verifyMacArray from the stored config and compare fingerprints.
+  // Also compare allMatch and per-case verdicts directly so a tampered row result is caught
+  // even when the stored arrayEvidence.fingerprint has not been updated.
+  try {
+    const freshCases = standardArrayCases(e.arrayCaseConfig)
+    const freshArray = verifyMacArray(freshCases, e.arrayEvidence.mode, { at: e.at })
+    if (freshArray.fingerprint !== e.arrayEvidence.fingerprint) {
+      reasons.push('array evidence nested fingerprint does not reproduce — array evidence was altered after recording')
+    } else if (freshArray.allMatch !== e.arrayEvidence.allMatch) {
+      reasons.push('array evidence allMatch verdict does not reproduce — array evidence was altered after recording')
+    } else {
+      // Compare per-case per-row model results directly.
+      for (let ci = 0; ci < freshArray.cases.length; ci++) {
+        const fc = freshArray.cases[ci]
+        const ec = e.arrayEvidence.cases[ci]
+        if (!ec) { reasons.push(`array evidence case ${ci} missing`); break }
+        for (let ri = 0; ri < fc.model.length; ri++) {
+          const fm = fc.model[ri], em = ec.model[ri]
+          if (!em || fm.acc !== em.acc || fm.overflow !== em.overflow || fm.saturated !== em.saturated) {
+            reasons.push(`array evidence case "${ec.name}" row ${ri} model result does not reproduce — array evidence was altered after recording`)
+            break
+          }
+        }
+        if (reasons.length > 0) break
+      }
+    }
+  } catch (err) {
+    reasons.push(`array evidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // Hardware fingerprint self-consistency (catches tampered fields not covered above).
   const recomputedFp = computeHardwareFingerprint(e)
   if (recomputedFp !== e.fingerprint) {
-    reasons.push('array evidence content does not match the hardware fingerprint — array evidence was altered after recording')
+    reasons.push('hardware fingerprint does not match stored value — evidence was altered after recording')
   }
+
   return { reproducible: reasons.length === 0, reasons }
 }

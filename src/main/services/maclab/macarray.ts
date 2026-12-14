@@ -255,9 +255,13 @@ export interface ArrayRowStep {
   col: number
   wij: number
   xj: number
-  /** Model accumulator after this step. */
+  /** Model accumulator after this step (from production arrayStep). */
   modelAcc: number
-  /** Independent BigInt reference accumulator after this step. */
+  /** Model overflow flag after this step (from production arrayStep). */
+  overflow: boolean
+  /** Model saturated flag after this step (from production arrayStep). */
+  saturated: boolean
+  /** Independent BigInt reference accumulator after this step (per-step fold). */
   refAcc: number
   match: boolean
 }
@@ -311,6 +315,15 @@ export function verifyMacArray(
     throw new Error('verifyMacArray requires at least one test case (empty suite rejected)')
   if (cases.length > MAX_ARRAY_VECTORS)
     throw new Error(`too many test cases (${cases.length} > MAX_ARRAY_VECTORS ${MAX_ARRAY_VECTORS})`)
+  // CP-040 P3-B: bound total work (rows × cols × cases) before allocating row traces.
+  const MAX_TOTAL_STEPS = 1_000_000
+  let totalSteps = 0
+  for (const c of cases) {
+    const r = c.W.length, cl = c.x.length
+    totalSteps += r * cl
+    if (totalSteps > MAX_TOTAL_STEPS)
+      throw new Error(`verifyMacArray: aggregate workload ${totalSteps} steps exceeds bound (${MAX_TOTAL_STEPS})`)
+  }
   const results: ArrayCaseResult[] = cases.map(c => {
     const rows = c.W.length
     const cols = c.x.length
@@ -318,21 +331,29 @@ export function verifyMacArray(
     assertDim('cols', cols, MAX_ARRAY_COLS)
     const model = arrayDotProduct(c.W, c.x, mode)
     const reference = arrayDotProductBigInt(c.W, c.x, mode)
-    // CP-039 P2-A: build per-row cycle-by-cycle step evidence using independent BigInt.
+    // CP-040 P3-A: build per-row cycle-by-cycle step evidence using the PRODUCTION arrayStep.
+    // Each row is stepped independently through all columns so a bug in arrayStep is caught here.
     const rowSteps: ArrayRowStep[][] = Array.from({ length: rows }, (_, i) => {
-      let modelAcc = 0
+      let rowState = zeroArrayState(1)  // single-row state for row i
       let refAcc = 0n
       return Array.from({ length: cols }, (_, j) => {
         const wij = c.W[i][j]
         const xj = c.x[j]
-        modelAcc += int8Mul(wij, xj)
-        // Fold model accumulator to INT32 after each step (mirrors arrayStep wrap behaviour).
-        if (modelAcc > INT32_MAX || modelAcc < INT32_MIN) modelAcc = wrapInt32(modelAcc)
+        // Drive production arrayStep for this single row.
+        rowState = arrayStep(rowState, [wij], xj, mode)
+        // Independent BigInt reference: per-step fold (not exact running sum).
         refAcc += BigInt(wij) * BigInt(xj)
         const refFolded = mode === 'saturate'
           ? bigIntSaturateInt32(refAcc)
           : bigIntWrapInt32(refAcc)
-        return { col: j, wij, xj, modelAcc, refAcc: refFolded, match: modelAcc === refFolded }
+        return {
+          col: j, wij, xj,
+          modelAcc: rowState[0].acc,
+          overflow: rowState[0].overflow,
+          saturated: rowState[0].saturated,
+          refAcc: refFolded,
+          match: rowState[0].acc === refFolded,
+        }
       })
     })
     let firstMismatchRow: number | null = null
