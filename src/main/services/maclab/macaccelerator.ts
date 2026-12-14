@@ -155,6 +155,14 @@ export function verifyAccelerator(
   if (cases.length === 0)
     throw new Error('verifyAccelerator requires at least one test case')
 
+  const MAX_TOTAL_STEPS = 1_000_000
+  let totalSteps = 0
+  for (const c of cases) {
+    totalSteps += c.W.length * c.x.length
+    if (totalSteps > MAX_TOTAL_STEPS)
+      throw new Error(`verifyAccelerator: aggregate workload ${totalSteps} steps exceeds bound (${MAX_TOTAL_STEPS})`)
+  }
+
   const results: AcceleratorCaseResult[] = cases.map(c => {
     const rows = c.W.length
     const cols = c.x.length
@@ -238,6 +246,14 @@ export function reproduceAccelerator(
       for (let ri = 0; ri < fc.finalAcc.length; ri++) {
         if (fc.finalAcc[ri] !== ec.finalAcc[ri]) {
           reasons.push(`case "${ec.name}" row ${ri} finalAcc does not reproduce — altered after recording`)
+          break
+        }
+        if (fc.validAtCycle[ri] !== ec.validAtCycle[ri]) {
+          reasons.push(`case "${ec.name}" row ${ri} validAtCycle does not reproduce — altered after recording`)
+          break
+        }
+        if (fc.outputValid[ri] !== ec.outputValid[ri]) {
+          reasons.push(`case "${ec.name}" row ${ri} outputValid does not reproduce — altered after recording`)
           break
         }
       }

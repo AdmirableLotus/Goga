@@ -531,6 +531,8 @@ export interface HardwareEvidence {
   outputEvidence: OutputReport
   /** CP-043: integrated accelerator evidence. */
   acceleratorEvidence: AcceleratorReport
+  /** CP-044: accelerator RTL simulation result. */
+  acceleratorRtlEvidence: ArrayRtlSimResult
   fingerprint: string
 }
 
@@ -560,7 +562,13 @@ export function buildHardwareEvidence(opts: {
   const toolchain = probeRtlToolchain()
   const rtlDir = opts.rtlDir ?? path.join(__dirname, 'rtl')
   const rtlSourceHashes: Record<string, string> = {}
-  for (const name of ['goga_mac.sv', 'goga_mac_vec_tb.sv', 'synth_goga_mac.ys', 'synth_goga_mac_array.ys', 'goga_mac_array.sv', 'goga_mac_array_tb.sv', 'goga_mac_array_vec_tb.sv']) {
+  for (const name of [
+    'goga_mac.sv', 'goga_mac_vec_tb.sv', 'synth_goga_mac.ys', 'synth_goga_mac_array.ys',
+    'goga_mac_array.sv', 'goga_mac_array_tb.sv', 'goga_mac_array_vec_tb.sv',
+    'goga_weight_buffer.sv', 'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+    'goga_mac_output.sv', 'goga_accelerator.sv', 'goga_accelerator_vec_tb.sv',
+    'synth_goga_accelerator.ys',
+  ]) {
     try {
       const content = fs.readFileSync(path.join(rtlDir, name), 'utf8')
       rtlSourceHashes[name] = crypto.createHash('sha256').update(content).digest('hex')
@@ -623,6 +631,13 @@ export function buildHardwareEvidence(opts: {
     controllerEvidence,
     outputEvidence,
     acceleratorEvidence,
+    acceleratorRtlEvidence: {
+      ran: false, passed: false, output: '',
+      blocker: toolchain.blockerMessage ?? 'runSimulation not requested',
+      failureKind: toolchain.simulatorAvailable ? null : 'toolchain-missing',
+      casesAttempted: 0, cyclesCompleted: 0, rowComparisons: 0,
+      vectorHashes: {}, exitStatus: null,
+    },
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -658,6 +673,9 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     arrayRtlRan: e.arrayRtlEvidence.ran,
     arrayRtlPassed: e.arrayRtlEvidence.passed,
     arrayRtlCasesAttempted: e.arrayRtlEvidence.casesAttempted,
+    // CP-044: bind accelerator RTL evidence.
+    acceleratorRtlRan: e.acceleratorRtlEvidence.ran,
+    acceleratorRtlPassed: e.acceleratorRtlEvidence.passed,
     // CP-041: bind full buffer evidence content.
     bufferEvidenceContent: {
       modelVersion: e.bufferEvidence.modelVersion,

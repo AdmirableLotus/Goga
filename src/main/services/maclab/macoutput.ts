@@ -72,23 +72,25 @@ export function createOutputSignal(rows: number): OutputSignal {
 
 /**
  * Update the output signal from the current controller state.
- * Sets outputValid=true and validAtCycle=completionCycle for all rows when DONE.
+ * Sets outputValid=true and validAtCycle=completionCycle for all rows when DONE,
+ * EXCEPT rows that have already been acknowledged (prevents reassertion).
  * No-op for any other state — prevents premature validity.
  */
 export function updateOutputSignal(sig: OutputSignal, ctrl: ControllerState): OutputSignal {
   if (sig.rows !== ctrl.rows)
     throw new Error(`updateOutputSignal: rows mismatch — signal has ${sig.rows}, controller has ${ctrl.rows}`)
   if (ctrl.status !== 'DONE') return { ...sig }
-  return {
-    ...sig,
-    outputValid: Array(sig.rows).fill(true),
-    validAtCycle: Array(sig.rows).fill(ctrl.completionCycle),
-  }
+  // Do not reassert outputValid for rows that have already been acknowledged.
+  const outputValid = sig.outputValid.map((v, i) => sig.acknowledged[i] ? false : true)
+  const validAtCycle = sig.validAtCycle.map((v, i) => sig.acknowledged[i] ? null : ctrl.completionCycle)
+  return { ...sig, outputValid, validAtCycle }
 }
 
-/** Acknowledge result for one row. */
+/** Acknowledge result for one row. Rejects if outputValid[row] is false. */
 export function acknowledgeOutput(sig: OutputSignal, row: number): OutputSignal {
   assertAddr('row', row, sig.rows)
+  if (!sig.outputValid[row])
+    throw new Error(`acknowledgeOutput: row ${row} outputValid is false — result not yet available`)
   const acknowledged = [...sig.acknowledged]
   acknowledged[row] = true
   return { ...sig, acknowledged }
@@ -167,6 +169,15 @@ export function verifyOutput(
   if (cases.length === 0)
     throw new Error('verifyOutput requires at least one test case')
 
+  // Bound total work before allocating.
+  const MAX_TOTAL_STEPS = 1_000_000
+  let totalSteps = 0
+  for (const c of cases) {
+    totalSteps += c.W.length * c.x.length
+    if (totalSteps > MAX_TOTAL_STEPS)
+      throw new Error(`verifyOutput: aggregate workload ${totalSteps} steps exceeds bound (${MAX_TOTAL_STEPS})`)
+  }
+
   const results: OutputCaseResult[] = cases.map(c => {
     const rows = c.W.length
     const cols = c.x.length
@@ -185,6 +196,8 @@ export function verifyOutput(
     const finalAcc = ctrl.arrayState.map(r => r.acc)
     const referenceAcc = bigIntRef(c.W, c.x, mode)
     const allRowsMatch = finalAcc.every((v, i) => v === referenceAcc[i])
+      && sig.outputValid.every(v => v === true)
+      && sig.validAtCycle.every(v => v === ctrl.completionCycle)
 
     return {
       name: c.name, rows, cols, mode,
@@ -242,6 +255,14 @@ export function reproduceOutput(
       for (let ri = 0; ri < fc.validAtCycle.length; ri++) {
         if (fc.validAtCycle[ri] !== ec.validAtCycle[ri]) {
           reasons.push(`case "${ec.name}" row ${ri} validAtCycle does not reproduce — altered after recording`)
+          break
+        }
+        if (fc.outputValid[ri] !== ec.outputValid[ri]) {
+          reasons.push(`case "${ec.name}" row ${ri} outputValid does not reproduce — altered after recording`)
+          break
+        }
+        if (fc.finalAcc[ri] !== ec.finalAcc[ri]) {
+          reasons.push(`case "${ec.name}" row ${ri} finalAcc does not reproduce — altered after recording`)
           break
         }
       }
