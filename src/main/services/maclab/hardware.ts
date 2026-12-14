@@ -13,6 +13,10 @@ import {
   verifyMacArray, standardArrayCases, computeArrayFingerprint,
   type MacArrayReport, type ArrayTestCase,
 } from './macarray'
+import {
+  verifyBuffer, standardBufferCases, computeBufferFingerprint, reproduceBuffer,
+  type BufferReport, type BufferTestCase,
+} from './macbuffer'
 
 export const HARDWARE_HARNESS_VERSION = '0.2.0'
 export const MAX_VECTOR_CYCLES = 200_000
@@ -261,8 +265,18 @@ export function runRtlVectorComparison(ops: MacCycle[], rtlDir: string = path.jo
     } catch (err) {
       return { ran: false, passed: false, output: '', blocker: `RTL simulation runtime error: ${err instanceof Error ? err.message : String(err)}`, failureKind: 'runtime-error' }
     }
-    const passed = /\bPASS\b/.test(sim) && !/\b(FAIL|MISMATCH|ERROR)\b/i.test(sim)
-    return { ran: true, passed, output: sim.trim(), blocker: passed ? null : 'RTL vector testbench did not report PASS (mismatch or error)', failureKind: passed ? null : 'runtime-error' }
+    // CP-041: require exact cycle count in the PASS line, not just a generic PASS token.
+    // Expected format: "PASS: ... N cycles ..."
+    const passMatch = sim.match(/PASS[^\n]*?(\d+)\s+cycles/i)
+    const hasFail = /\b(FAIL|MISMATCH|ERROR)\b/i.test(sim)
+    if (!passMatch || hasFail) {
+      return { ran: true, passed: false, output: sim.trim(), blocker: 'RTL vector testbench did not report a valid PASS summary with cycle count', failureKind: 'runtime-error' }
+    }
+    const reportedCycles = Number(passMatch[1])
+    if (reportedCycles !== ops.length) {
+      return { ran: true, passed: false, output: sim.trim(), blocker: `RTL vector testbench reported ${reportedCycles} cycles but expected ${ops.length}`, failureKind: 'runtime-error' }
+    }
+    return { ran: true, passed: true, output: sim.trim(), blocker: null, failureKind: null }
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
   }
@@ -497,6 +511,8 @@ export interface HardwareEvidence {
   /** CP-040 P2: stored configuration so reproduction can regenerate the same cases. */
   arrayCaseConfig: ArrayCaseConfig
   arrayRtlEvidence: ArrayRtlSimResult
+  /** CP-041: buffer model evidence. */
+  bufferEvidence: BufferReport
   fingerprint: string
 }
 
@@ -545,6 +561,8 @@ export function buildHardwareEvidence(opts: {
   const arrayCaseConfig = DEFAULT_ARRAY_CASE_CONFIG
   const arrayCases = standardArrayCases(arrayCaseConfig)
   const arrayEvidence = verifyMacArray(arrayCases, 'wrap', { at })
+  const bufferCases = standardBufferCases({ rows: arrayCaseConfig.rows, cols: arrayCaseConfig.cols, randomCount: arrayCaseConfig.randomCount, seed: arrayCaseConfig.seed })
+  const bufferEvidence = verifyBuffer(bufferCases, 'wrap', { at })
 
   let arrayRtlEvidence: ArrayRtlSimResult
   if (opts.runSimulation) {
@@ -577,6 +595,7 @@ export function buildHardwareEvidence(opts: {
     arrayEvidence,
     arrayCaseConfig,
     arrayRtlEvidence,
+    bufferEvidence,
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -612,6 +631,18 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     arrayRtlRan: e.arrayRtlEvidence.ran,
     arrayRtlPassed: e.arrayRtlEvidence.passed,
     arrayRtlCasesAttempted: e.arrayRtlEvidence.casesAttempted,
+    // CP-041: bind full buffer evidence content.
+    bufferEvidenceContent: {
+      modelVersion: e.bufferEvidence.modelVersion,
+      mode: e.bufferEvidence.mode,
+      allMatch: e.bufferEvidence.allMatch,
+      cases: e.bufferEvidence.cases.map(c => ({
+        name: c.name, rows: c.rows, cols: c.cols,
+        model: c.model, reference: c.reference,
+        allRowsMatch: c.allRowsMatch, firstMismatchRow: c.firstMismatchRow,
+        steps: c.steps,
+      })),
+    },
   })
 }
 
@@ -643,7 +674,9 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     } else if (freshArray.allMatch !== e.arrayEvidence.allMatch) {
       reasons.push('array evidence allMatch verdict does not reproduce — array evidence was altered after recording')
     } else {
-      // Compare per-case per-row model results directly.
+      // Compare per-case per-row model results AND rowSteps directly.
+      // This catches tampering of rowSteps or model results even when the stored nested
+      // fingerprint was not updated (attacker only recomputed the parent fingerprint).
       for (let ci = 0; ci < freshArray.cases.length; ci++) {
         const fc = freshArray.cases[ci]
         const ec = e.arrayEvidence.cases[ci]
@@ -656,10 +689,56 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
           }
         }
         if (reasons.length > 0) break
+        // Compare rowSteps directly.
+        for (let ri = 0; ri < fc.rowSteps.length; ri++) {
+          const frs = fc.rowSteps[ri], ers = ec.rowSteps[ri]
+          if (!ers || frs.length !== ers.length) {
+            reasons.push(`array evidence case "${ec.name}" row ${ri} rowSteps length mismatch — array evidence was altered after recording`)
+            break
+          }
+          for (let si = 0; si < frs.length; si++) {
+            if (frs[si].modelAcc !== ers[si].modelAcc ||
+                frs[si].overflow !== ers[si].overflow ||
+                frs[si].refAcc !== ers[si].refAcc) {
+              reasons.push(`array evidence case "${ec.name}" row ${ri} step ${si} rowStep does not reproduce — array evidence was altered after recording`)
+              break
+            }
+          }
+          if (reasons.length > 0) break
+        }
+        if (reasons.length > 0) break
       }
     }
   } catch (err) {
     reasons.push(`array evidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-041: independently re-run buffer verification and compare fingerprints.
+  try {
+    const freshBufCases = standardBufferCases({
+      rows: e.arrayCaseConfig.rows, cols: e.arrayCaseConfig.cols,
+      randomCount: e.arrayCaseConfig.randomCount, seed: e.arrayCaseConfig.seed,
+    })
+    const freshBuf = verifyBuffer(freshBufCases, e.bufferEvidence.mode, { at: e.at })
+    if (freshBuf.fingerprint !== e.bufferEvidence.fingerprint) {
+      reasons.push('buffer evidence fingerprint does not reproduce — buffer evidence was altered after recording')
+    } else {
+      for (let ci = 0; ci < freshBuf.cases.length; ci++) {
+        const fc = freshBuf.cases[ci]
+        const ec = e.bufferEvidence.cases[ci]
+        if (!ec) { reasons.push(`buffer evidence case ${ci} missing`); break }
+        for (let ri = 0; ri < fc.model.length; ri++) {
+          const fm = fc.model[ri], em = ec.model[ri]
+          if (!em || fm.acc !== em.acc || fm.overflow !== em.overflow || fm.saturated !== em.saturated) {
+            reasons.push(`buffer evidence case "${ec.name}" row ${ri} model result does not reproduce`)
+            break
+          }
+        }
+        if (reasons.length > 0) break
+      }
+    }
+  } catch (err) {
+    reasons.push(`buffer evidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
   // Hardware fingerprint self-consistency (catches tampered fields not covered above).
