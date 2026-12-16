@@ -20,7 +20,7 @@ import {
   type ControllerState,
 } from './maccontroller'
 import {
-  createOutputSignal, updateOutputSignal, resetOutputSignal,
+  createOutputSignal, updateOutputSignal, resetOutputSignal, acknowledgeOutput,
   type OutputSignal,
 } from './macoutput'
 
@@ -92,6 +92,46 @@ export function acceleratorReset(acc: AcceleratorState): AcceleratorState {
     controller: controllerReset(acc.controller),
     outputSignal: resetOutputSignal(acc.outputSignal),
   }
+}
+
+/**
+ * Acknowledge all rows: marks every output_valid row as consumed.
+ * Requires DONE state with all rows valid.
+ * Models the consumer driving ack[i]=1 for all i.
+ * After ack, the accelerator is ready to accept new weights/activations.
+ */
+export function acceleratorAck(acc: AcceleratorState): AcceleratorState {
+  if (acc.controller.status !== 'DONE')
+    throw new Error(`acceleratorAck: controller must be in DONE state (got ${acc.controller.status})`)
+  let sig = acc.outputSignal
+  for (let i = 0; i < acc.rows; i++) {
+    if (!sig.outputValid[i])
+      throw new Error(`acceleratorAck: row ${i} outputValid is false — result not yet available`)
+    sig = acknowledgeOutput(sig, i)
+  }
+  return { ...acc, outputSignal: sig }
+}
+
+/**
+ * Reload weights and activations for a second MVM, then run it.
+ * Requires that all rows have been acknowledged (acceleratorAck called first).
+ * Resets the controller to IDLE, loads new W and x, and runs.
+ * Models back-to-back MVM without a full hardware reset.
+ */
+export function acceleratorReloadAndRun(
+  acc: AcceleratorState,
+  W: number[][],
+  x: number[],
+): AcceleratorState {
+  if (!acc.outputSignal.acknowledged.every(v => v))
+    throw new Error('acceleratorReloadAndRun: all rows must be acknowledged before reloading')
+  // Reset controller (clears accumulators and buffers) and output signal
+  let next = acceleratorReset(acc)
+  // Load new weights and activations
+  next = acceleratorLoad(next, W)
+  next = acceleratorLoadActivations(next, x)
+  // Run
+  return acceleratorRun(next)
 }
 
 // ── verification report ───────────────────────────────────────────────────────────────────────────
