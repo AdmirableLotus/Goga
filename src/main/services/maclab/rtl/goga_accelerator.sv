@@ -1,10 +1,11 @@
-// goga_accelerator.sv — W-07 CP-045
+// goga_accelerator.sv — W-07 CP-050
 // Top-level integrated Goga-MAC accelerator.
 //
 // CP-045 P2 fixes:
 //   - Buffer writes gated when busy (prevents writes during active computation).
 //   - MAC array clr driven from IDLE state to clear accumulators before each new run.
 //   - $clog2 address widths correct for dimensions of 1.
+// CP-050: hold-until-ack — ack_all wired to controller so DONE→IDLE waits for consumer.
 //
 // Connects:
 //   goga_weight_buffer    — ROWS × COLS INT8 weight storage
@@ -79,6 +80,7 @@ module goga_accelerator #(
   logic                          done_pulse;
   logic                          busy_int;
   logic                          idle_out;
+  logic                          ack_all;
   // clr: assert only in IDLE state to clear accumulators before each new run
   logic                          array_clr;
 
@@ -122,11 +124,16 @@ module goga_accelerator #(
     .ovf   (ovf)
   );
 
+  // CP-050: ack_all = all rows are either not-valid or have been acknowledged.
+  // Drives controller DONE→IDLE gate so results cannot be cleared before consumption.
+  assign ack_all = &(~output_valid | ack);
+
   // Controller
   goga_mac_controller #(.ROWS(ROWS), .COLS(COLS)) ctrl (
     .clk       (clk),
     .rst_n     (rst_n),
     .start     (start),
+    .ack_all   (ack_all),
     .wt_loaded (wt_loaded),
     .act_loaded(act_loaded),
     .ready     (ready),

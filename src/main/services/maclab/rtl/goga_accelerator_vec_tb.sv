@@ -1,4 +1,4 @@
-// goga_accelerator_vec_tb.sv — W-07 CP-045
+// goga_accelerator_vec_tb.sv — W-07 CP-050
 // Vector-driven testbench for goga_accelerator.
 //
 // Reads a vector file produced by the TypeScript SW reference (hardware.ts emitAcceleratorVectorFile).
@@ -9,6 +9,7 @@
 //   - Bounded watchdog (MAX_CYCLES) prevents infinite loops.
 //   - Guard prevents starting a new calculation while output_valid is still asserted.
 //   - Accumulator clear via rst_n between tests.
+// CP-050: strict completion-cycle assertion — $fatal if cycle_cnt !== exp_completion_cycle at DONE.
 //
 // Vector file format (produced by emitAcceleratorVectorFile):
 //   Header: rows cols n_tests
@@ -170,6 +171,11 @@ module goga_accelerator_vec_tb;
       // Wait for done
       while (!done) begin @(posedge clk); #1; cycle_cnt++; end
       cycle_cnt++;
+
+      // CP-050: strict completion-cycle assertion
+      if (cycle_cnt !== exp_completion)
+        $fatal(1, "Test %0d: cycle_cnt=%0d expected exp_completion_cycle=%0d",
+               test_idx, cycle_cnt, exp_completion);
 
       // Wait one cycle for output_valid to assert
       @(posedge clk); #1; cycle_cnt++;

@@ -95,35 +95,35 @@ describe('W-07 CP-047 P1-A — SW completionCycle = rows + cols', () => {
   })
 })
 
-// ── P1-B: RTL clock cycle count is rows + cols + 2 ───────────────────────────
+// ── P1-B: RTL clock cycle count is rows + cols + 3 ───────────────────────────
 
-describe('W-07 CP-047 P1-B — RTL clock cycle count = rows + cols + 2', () => {
-  it('expCompletionCycle in vector file = rows + cols + 2 for 4x4', () => {
+describe('W-07 CP-047 P1-B — RTL clock cycle count = rows + cols + 3', () => {
+  it('expCompletionCycle in vector file = rows + cols + 3 for 4x4', () => {
     const cases = standardAcceleratorCases({ rows: 4, cols: 4, randomCount: 0 })
     const text = emitAcceleratorVectorFile(cases, 'wrap')
     const parsed = parseAcceleratorVectorFile(text)
     for (const t of parsed.tests) {
-      expect(t.expCompletionCycle).toBe(parsed.rows + parsed.cols + 2)
+      expect(t.expCompletionCycle).toBe(parsed.rows + parsed.cols + 3)
     }
   })
 
-  it('expCompletionCycle = rows + cols + 2 for 2x3', () => {
+  it('expCompletionCycle = rows + cols + 3 for 2x3', () => {
     const cases = standardAcceleratorCases({ rows: 2, cols: 3, randomCount: 0 })
     const text = emitAcceleratorVectorFile(cases, 'wrap')
     const parsed = parseAcceleratorVectorFile(text)
     for (const t of parsed.tests) {
-      expect(t.expCompletionCycle).toBe(2 + 3 + 2)
+      expect(t.expCompletionCycle).toBe(2 + 3 + 3)
     }
   })
 
-  it('expCompletionCycle = rows + cols + 2 for 1x1', () => {
+  it('expCompletionCycle = rows + cols + 3 for 1x1', () => {
     const cases = [{ name: '1x1', W: [[3]], x: [5] }]
     const text = emitAcceleratorVectorFile(cases, 'wrap')
     const parsed = parseAcceleratorVectorFile(text)
-    expect(parsed.tests[0].expCompletionCycle).toBe(1 + 1 + 2)
+    expect(parsed.tests[0].expCompletionCycle).toBe(1 + 1 + 3)
   })
 
-  it('RTL formula (rows+cols+2) differs from SW formula (rows+cols) by exactly 2', () => {
+  it('RTL formula (rows+cols+3) differs from SW formula (rows+cols) by exactly 3', () => {
     const cases = standardAcceleratorCases({ rows: 4, cols: 4, randomCount: 0 })
     const text = emitAcceleratorVectorFile(cases, 'wrap')
     const parsed = parseAcceleratorVectorFile(text)
@@ -131,7 +131,7 @@ describe('W-07 CP-047 P1-B — RTL clock cycle count = rows + cols + 2', () => {
     for (let i = 0; i < r.cases.length; i++) {
       const rtlCycles = parsed.tests[i].expCompletionCycle
       const swCycles = r.cases[i].actualCycles
-      expect(rtlCycles - swCycles).toBe(2)
+      expect(rtlCycles - swCycles).toBe(3)
     }
   })
 

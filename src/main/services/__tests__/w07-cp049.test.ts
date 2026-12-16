@@ -349,11 +349,11 @@ describe('W-07 CP-049 P4 — actual Yosys synthesis', () => {
     } finally { fs.rmSync(tmp, { recursive: true, force: true }) }
   }, 120_000)
 
-  it('P4-G: goga_accelerator total cell count is 4080', () => {
+  it('P4-G: goga_accelerator total cell count is 4099', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-synth-'))
     try {
       const r = runYosys(accelScript(path.join(tmp, 'accel.json')))
-      expect(r.output).toMatch(/4080\s+cells/)
+      expect(r.output).toMatch(/4099\s+cells/)
     } finally { fs.rmSync(tmp, { recursive: true, force: true }) }
   }, 120_000)
 

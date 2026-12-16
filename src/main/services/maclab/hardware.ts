@@ -445,8 +445,8 @@ export function emitAcceleratorVectorFile(
     }
     lines.push(expAcc.join(' '))
     lines.push(expOvf.join(' '))
-    // Completion cycle: rows (loading) + 1 (activation) + cols (compute) + 1 (doneâ†’output_valid)
-    lines.push(String(c.W.length + 1 + c.x.length + 1))
+    // Completion cycle: rows (loading) + 1 (activation) + cols (compute) + 1 (DONE) + 1 (output_valid wait)
+    lines.push(String(c.W.length + 1 + c.x.length + 1 + 1))
   }
   return lines.join('\n') + '\n'
 }
@@ -587,7 +587,6 @@ export function runRtlAcceleratorComparison(
         output: sim.trim(), vectorHashes, exitStatus: 0,
         cyclesCompleted: reportedCycles, rowComparisons: 0 }
     }
-    // row comparisons = cases Ã— rows (each test checks all rows)
     const rows = cases[0]?.W.length ?? 0
     return {
       ran: true, passed: true, output: sim.trim(), blocker: null, failureKind: null,

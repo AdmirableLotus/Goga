@@ -1,4 +1,4 @@
-// goga_mac_controller.sv — W-07 CP-044
+// goga_mac_controller.sv — W-07 CP-050
 // Execution controller for the Goga-MAC accelerator.
 //
 // State machine: IDLE → LOADING → READY → RUNNING → DONE
@@ -9,13 +9,19 @@
 //   - READY: both buffers loaded; asserts ready output.
 //   - RUNNING: dispatches one column per cycle for COLS cycles.
 //     col_idx increments each cycle; en=1 drives the MAC array.
-//   - DONE: all COLS columns dispatched; done asserts for one cycle.
-//     busy deasserts. Controller returns to IDLE on next start or stays DONE until reset.
+//   - DONE: all COLS columns dispatched; done asserts.
+//     Controller holds DONE until ack_all=1 (all output_valid rows acknowledged).
+//     busy deasserts. Controller returns to IDLE after ack_all.
+//
+// CP-050: hold-until-ack — DONE→IDLE transition gated on ack_all.
+//   ack_all is driven by goga_accelerator: &(~output_valid | ack).
+//   This prevents array_clr (asserted in IDLE) from clearing results before consumption.
 //
 // Signals:
 //   start      — pulse to begin execution (requires READY state)
+//   ack_all    — asserts when all output_valid rows have been acknowledged
 //   busy       — asserts from RUNNING until DONE deasserts
-//   done       — single-cycle pulse when last column is dispatched
+//   done       — asserts in DONE state (held until ack_all)
 //   col_idx    — current column index driven to buffers and MAC array
 //   en         — enable to MAC array (asserts during RUNNING)
 //   ready      — asserts when both buffers are loaded
@@ -23,9 +29,6 @@
 //   act_loaded — activation buffer loaded input
 //
 // Reset: active-low async rst_n returns to IDLE.
-//
-// Not simulated on this host (no RTL toolchain). Logic verified via maccontroller.ts.
-// Toolchain blocker: iverilog/verilator/yosys not installed.
 
 `timescale 1ns/1ps
 module goga_mac_controller #(
@@ -36,6 +39,7 @@ module goga_mac_controller #(
   input  logic                        rst_n,
   // Control inputs
   input  logic                        start,
+  input  logic                        ack_all,
   input  logic                        wt_loaded,
   input  logic                        act_loaded,
   // Status outputs
@@ -82,7 +86,7 @@ module goga_mac_controller #(
       LOADING: if (wt_loaded && act_loaded) next_state = READY;
       READY:   if (start) next_state = RUNNING;
       RUNNING: if (col_cnt == COLS_MINUS_1) next_state = DONE;
-      DONE:    next_state = IDLE;
+      DONE:    if (ack_all) next_state = IDLE;
       default: next_state = IDLE;
     endcase
   end
