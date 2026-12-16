@@ -44,9 +44,7 @@ module goga_weight_buffer #(
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       row_loaded <= '0;
-      for (int i = 0; i < ROWS; i++)
-        for (int j = 0; j < COLS; j++)
-          mem[i][j] <= '0;
+      mem        <= '0;
     end else if (wr_en) begin
       mem[wr_row] <= wr_data;
       row_loaded[wr_row] <= 1'b1;

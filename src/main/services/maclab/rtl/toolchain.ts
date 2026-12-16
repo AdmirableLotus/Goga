@@ -1,4 +1,4 @@
-import { execFileSync } from 'child_process'
+import { execFileSync, spawnSync } from 'child_process'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
@@ -34,10 +34,44 @@ export interface RtlToolchainReport {
   installHint: string
 }
 
+/**
+ * Known OSS CAD Suite installation paths on Windows.
+ * The suite requires both bin/ and lib/ on PATH for DLL resolution.
+ */
+const OSS_CAD_ROOTS: string[] = [
+  'C:\\Users\\redre\\Downloads\\oss-cad-suite-windows-x64-20261214\\oss-cad-suite',
+  'C:\\oss-cad-suite',
+]
+
+function findOssCadSuite(): string | null {
+  for (const root of OSS_CAD_ROOTS) {
+    if (fs.existsSync(path.join(root, 'bin', 'iverilog.exe'))) return root
+  }
+  return null
+}
+
+/** Build an env with OSS CAD Suite bin+lib prepended, or return process.env unchanged. */
+export function buildRtlEnv(): NodeJS.ProcessEnv {
+  const root = findOssCadSuite()
+  if (!root) return process.env
+  const binDir = path.join(root, 'bin')
+  const libDir = path.join(root, 'lib')
+  const existing = process.env.PATH ?? ''
+  return {
+    ...process.env,
+    PATH: `${binDir};${libDir};${existing}`,
+    SSL_CERT_FILE: path.join(root, 'etc', 'cacert.pem'),
+  }
+}
+
 function probe(name: string, args: string[]): ToolProbe {
+  const env = buildRtlEnv()
   try {
-    const out = execFileSync(name, args, { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] })
+    // iverilog/vvp write version to stderr; capture both stdout and stderr
+    const result = spawnSync(name, args, { encoding: 'utf8', timeout: 5000, env })
+    const out = (result.stdout ?? '') + (result.stderr ?? '')
     const version = out.trim().split('\n')[0] ?? ''
+    if (!version && result.status !== 0 && result.error) return { name, version: null, command: `${name} ${args.join(' ')}` }
     return { name, version: version || '(present, no version output)', command: `${name} ${args.join(' ')}` }
   } catch {
     return { name, version: null, command: `${name} ${args.join(' ')}` }
@@ -46,7 +80,7 @@ function probe(name: string, args: string[]): ToolProbe {
 
 export function probeRtlToolchain(): RtlToolchainReport {
   const probes: ToolProbe[] = [
-    probe('iverilog',  ['--version']),
+    probe('iverilog',  ['-V']),
     probe('verilator', ['--version']),
     probe('yosys',     ['--version']),
     probe('vvp',       ['-V']),
@@ -100,17 +134,18 @@ export interface RtlSimResult {
 export function runRtlSimulation(rtlDir: string = __dirname): RtlSimResult {
   const tc = probeRtlToolchain()
   if (!tc.simulatorAvailable) return { ran: false, passed: false, output: '', blocker: tc.blockerMessage, failureKind: 'toolchain-missing' }
+  const env = buildRtlEnv()
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-mac-rtl-'))
   try {
     const outBin = path.join(tmp, 'goga_mac_tb.vvp')
     try {
-      execFileSync('iverilog', ['-g2012', '-o', outBin, path.join(rtlDir, 'goga_mac.sv'), path.join(rtlDir, 'goga_mac_tb.sv')], { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'] })
+      execFileSync('iverilog', ['-g2012', '-o', outBin, path.join(rtlDir, 'goga_mac.sv'), path.join(rtlDir, 'goga_mac_tb.sv')], { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'], env })
     } catch (err) {
       return { ran: false, passed: false, output: '', blocker: `RTL compile failed: ${err instanceof Error ? err.message : String(err)}`, failureKind: 'compile-error' }
     }
     let sim: string
     try {
-      sim = execFileSync('vvp', [outBin], { encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'] })
+      sim = execFileSync('vvp', [outBin], { encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'], env })
     } catch (err) {
       return { ran: false, passed: false, output: '', blocker: `RTL simulation runtime error: ${err instanceof Error ? err.message : String(err)}`, failureKind: 'runtime-error' }
     }

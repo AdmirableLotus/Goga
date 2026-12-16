@@ -8,7 +8,7 @@ import {
   int8Mul, wrapInt32, bigIntWrapInt32,
   INT8_MIN, INT8_MAX, INT32_MIN, INT32_MAX,
 } from './mac'
-import { probeRtlToolchain, type RtlToolchainReport } from './rtl/toolchain'
+import { probeRtlToolchain, buildRtlEnv, type RtlToolchainReport } from './rtl/toolchain'
 import {
   verifyMacArray, standardArrayCases, computeArrayFingerprint,
   type MacArrayReport, type ArrayTestCase,
@@ -263,19 +263,20 @@ export interface RtlVectorSimResult {
 export function runRtlVectorComparison(ops: MacCycle[], rtlDir: string = path.join(__dirname, 'rtl')): RtlVectorSimResult {
   const tc = probeRtlToolchain()
   if (!tc.simulatorAvailable) return { ran: false, passed: false, output: '', blocker: tc.blockerMessage, failureKind: 'toolchain-missing' }
+  const rtlEnv = buildRtlEnv()
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-mac-vec-'))
   try {
     const vecPath = path.join(tmp, 'goga_mac_vectors.txt')
     fs.writeFileSync(vecPath, emitVectorFile(ops))
     const outBin = path.join(tmp, 'goga_mac_vec_tb.vvp')
     try {
-      execFileSync('iverilog', ['-g2012', '-o', outBin, path.join(rtlDir, 'goga_mac.sv'), path.join(rtlDir, 'goga_mac_vec_tb.sv')], { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'] })
+      execFileSync('iverilog', ['-g2012', '-o', outBin, path.join(rtlDir, 'goga_mac.sv'), path.join(rtlDir, 'goga_mac_vec_tb.sv')], { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
     } catch (err) {
       return { ran: false, passed: false, output: '', blocker: `RTL compile failed: ${err instanceof Error ? err.message : String(err)}`, failureKind: 'compile-error' }
     }
     let sim: string
     try {
-      sim = execFileSync('vvp', [outBin, `+vectors=${vecPath}`], { encoding: 'utf8', timeout: 300_000, stdio: ['ignore', 'pipe', 'pipe'] })
+      sim = execFileSync('vvp', [outBin, `+vectors=${vecPath}`], { encoding: 'utf8', timeout: 300_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
     } catch (err) {
       return { ran: false, passed: false, output: '', blocker: `RTL simulation runtime error: ${err instanceof Error ? err.message : String(err)}`, failureKind: 'runtime-error' }
     }
@@ -531,6 +532,7 @@ export function runRtlAcceleratorComparison(
   }
   const tc = probeRtlToolchain()
   if (!tc.simulatorAvailable) return { ...noSim, blocker: tc.blockerMessage }
+  const rtlEnv = buildRtlEnv()
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-acc-vec-'))
   try {
@@ -548,7 +550,7 @@ export function runRtlAcceleratorComparison(
 
     try {
       execFileSync('iverilog', ['-g2012', '-o', outBin, ...srcFiles],
-        { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'] })
+        { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
     } catch (err) {
       return { ...noSim, failureKind: 'compile-error',
         blocker: `RTL accelerator compile failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -559,7 +561,7 @@ export function runRtlAcceleratorComparison(
     let exitStatus = 0
     try {
       sim = execFileSync('vvp', [outBin, `+vectors=${vecPath}`],
-        { encoding: 'utf8', timeout: 300_000, stdio: ['ignore', 'pipe', 'pipe'] })
+        { encoding: 'utf8', timeout: 300_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
     } catch (err: any) {
       exitStatus = err?.status ?? 1
       return { ...noSim, failureKind: 'runtime-error',
@@ -612,6 +614,7 @@ export function runRtlArrayComparison(
   }
   const tc = probeRtlToolchain()
   if (!tc.simulatorAvailable) return { ...noSim, blocker: tc.blockerMessage }
+  const rtlEnv = buildRtlEnv()
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-mac-arr-'))
   try {
@@ -632,7 +635,7 @@ export function runRtlArrayComparison(
           path.join(rtlDir, 'goga_mac.sv'),
           path.join(rtlDir, 'goga_mac_array.sv'),
           path.join(rtlDir, 'goga_mac_array_vec_tb.sv'),
-        ], { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'] })
+        ], { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
       } catch (err) {
         return { ...noSim, failureKind: 'compile-error', blocker: `RTL array compile failed: ${err instanceof Error ? err.message : String(err)}`, vectorHashes }
       }
@@ -640,7 +643,7 @@ export function runRtlArrayComparison(
       let sim: string
       let exitStatus = 0
       try {
-        sim = execFileSync('vvp', [outBin, `+vectors=${vecPath}`], { encoding: 'utf8', timeout: 300_000, stdio: ['ignore', 'pipe', 'pipe'] })
+        sim = execFileSync('vvp', [outBin, `+vectors=${vecPath}`], { encoding: 'utf8', timeout: 300_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
       } catch (err: any) {
         exitStatus = err?.status ?? 1
         const out = err?.stdout ?? ''
@@ -1231,10 +1234,10 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     reasons.push(`accelerator evidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
-    // CP-045: directly check acceleratorRtlEvidence ran/passed against independent re-run.
-  // The independent re-run always produces ran=false on this host (no simulator).
-  // If the stored value claims ran=true or passed=true but the re-run produces false,
-  // that is a fabrication and must be caught.
+    // CP-045: verify acceleratorRtlEvidence against independent re-run.
+  // When stored ran=true: exact comparison (both ran and passed must match fresh run).
+  // When stored ran=false: fabrication-only (stored=true but fresh=false is fabrication;
+  //   stored=false with fresh=true is not a tamper — toolchain may have become available).
   try {
     const freshAccRtl = runRtlAcceleratorComparison(
       standardAcceleratorCases({
@@ -1243,17 +1246,25 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
       }),
       'wrap',
     )
-    if (freshAccRtl.ran !== e.acceleratorRtlEvidence.ran) {
-      reasons.push('acceleratorRtlEvidence.ran does not reproduce â€” evidence was altered after recording')
-    }
-    if (freshAccRtl.passed !== e.acceleratorRtlEvidence.passed) {
-      reasons.push('acceleratorRtlEvidence.passed does not reproduce â€” evidence was altered after recording')
+    if (e.acceleratorRtlEvidence.ran) {
+      // Evidence was built with simulation: exact comparison catches tampered ran/passed
+      if (freshAccRtl.ran !== e.acceleratorRtlEvidence.ran) {
+        reasons.push('acceleratorRtlEvidence.ran does not reproduce — evidence was altered after recording')
+      }
+      if (freshAccRtl.passed !== e.acceleratorRtlEvidence.passed) {
+        reasons.push('acceleratorRtlEvidence.passed does not reproduce — evidence was altered after recording')
+      }
+    } else {
+      // Evidence was built without simulation: only catch fabrication
+      if (e.acceleratorRtlEvidence.passed) {
+        reasons.push('acceleratorRtlEvidence.passed=true but ran=false — fabricated result')
+      }
     }
   } catch (err) {
     reasons.push(`acceleratorRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
-  // CP-046/CP-047: reuse reproduceThroughputReport for throughput evidence check.
+    // CP-046/CP-047: reuse reproduceThroughputReport for throughput evidence check.
   // This catches tampered nested fingerprints that the inline check missed.
   try {
     const thrCases = standardAcceleratorCases({

@@ -66,6 +66,8 @@ module goga_accelerator_vec_tb;
 
   integer fd, n_tests, n_rows, n_cols, test_idx;
   integer total_cycles, cycle_cnt;
+  integer r, c;
+  integer tmp_val;
   string  vec_file;
   integer w_row_data [ROWS-1:0][COLS-1:0];
   integer x_data     [COLS-1:0];
@@ -110,21 +112,29 @@ module goga_accelerator_vec_tb;
 
     for (test_idx = 0; test_idx < n_tests; test_idx++) begin
       // Read weight rows
-      for (int r = 0; r < n_rows; r++)
-        for (int c = 0; c < n_cols; c++)
-          if ($fscanf(fd, "%d", w_row_data[r][c]) != 1)
+      for (r = 0; r < n_rows; r++)
+        for (c = 0; c < n_cols; c++) begin
+          if ($fscanf(fd, "%d", tmp_val) != 1)
             $fatal(1, "Bad weight data test %0d row %0d col %0d", test_idx, r, c);
+          w_row_data[r][c] = tmp_val;
+        end
       // Read activations
-      for (int c = 0; c < n_cols; c++)
-        if ($fscanf(fd, "%d", x_data[c]) != 1)
+      for (c = 0; c < n_cols; c++) begin
+        if ($fscanf(fd, "%d", tmp_val) != 1)
           $fatal(1, "Bad activation data test %0d col %0d", test_idx, c);
+        x_data[c] = tmp_val;
+      end
       // Read expected outputs
-      for (int r = 0; r < n_rows; r++)
-        if ($fscanf(fd, "%d", exp_acc[r]) != 1)
+      for (r = 0; r < n_rows; r++) begin
+        if ($fscanf(fd, "%d", tmp_val) != 1)
           $fatal(1, "Bad expAcc test %0d row %0d", test_idx, r);
-      for (int r = 0; r < n_rows; r++)
-        if ($fscanf(fd, "%d", exp_ovf[r]) != 1)
+        exp_acc[r] = tmp_val;
+      end
+      for (r = 0; r < n_rows; r++) begin
+        if ($fscanf(fd, "%d", tmp_val) != 1)
           $fatal(1, "Bad expOvf test %0d row %0d", test_idx, r);
+        exp_ovf[r] = tmp_val;
+      end
       if ($fscanf(fd, "%d\n", exp_completion) != 1)
         $fatal(1, "Bad expCompletionCycle test %0d", test_idx);
 
@@ -132,11 +142,11 @@ module goga_accelerator_vec_tb;
       cycle_cnt = 0;
 
       // Load weights (one row per cycle)
-      for (int r = 0; r < n_rows; r++) begin
+      for (r = 0; r < n_rows; r++) begin
         @(posedge clk); #1;
         wt_wr_en  = 1;
         wt_wr_row = r[$clog2(ROWS)-1:0];
-        for (int c = 0; c < n_cols; c++)
+        for (c = 0; c < n_cols; c++)
           wt_wr_data[c] = w_row_data[r][c][7:0];
         cycle_cnt++;
       end
@@ -145,7 +155,7 @@ module goga_accelerator_vec_tb;
       // Load activations
       @(posedge clk); #1;
       act_wr_en = 1;
-      for (int c = 0; c < n_cols; c++)
+      for (c = 0; c < n_cols; c++)
         act_wr_data[c] = x_data[c][7:0];
       cycle_cnt++;
       @(posedge clk); #1; act_wr_en = 0;
@@ -165,13 +175,13 @@ module goga_accelerator_vec_tb;
       @(posedge clk); #1; cycle_cnt++;
 
       // Check output_valid
-      for (int r = 0; r < n_rows; r++) begin
+      for (r = 0; r < n_rows; r++) begin
         if (!output_valid[r])
           $fatal(1, "Test %0d: output_valid[%0d] not asserted after done", test_idx, r);
       end
 
       // Check accumulator values
-      for (int r = 0; r < n_rows; r++) begin
+      for (r = 0; r < n_rows; r++) begin
         if (acc[r] !== exp_acc[r][ACC_W-1:0])
           $fatal(1, "Test %0d row %0d: acc=%0d expected=%0d", test_idx, r, acc[r], exp_acc[r]);
         if (ovf[r] !== exp_ovf[r][0:0])
@@ -186,14 +196,13 @@ module goga_accelerator_vec_tb;
 
       // Check output_valid cleared after ack
       @(posedge clk); #1;
-      for (int r = 0; r < n_rows; r++) begin
+      for (r = 0; r < n_rows; r++) begin
         if (output_valid[r])
           $fatal(1, "Test %0d: output_valid[%0d] not cleared after ack", test_idx, r);
       end
 
       // Guard: ensure output_valid is fully cleared before next test
-      // (prevents new calculation overwriting unacknowledged results)
-      for (int r = 0; r < n_rows; r++) begin
+      for (r = 0; r < n_rows; r++) begin
         if (output_valid[r])
           $fatal(1, "Test %0d: output_valid[%0d] still asserted before next test start", test_idx, r);
       end

@@ -58,6 +58,7 @@ module goga_mac_controller #(
 
   state_t state, next_state;
   logic [$clog2(COLS)-1:0] col_cnt;
+  localparam logic [$clog2(COLS)-1:0] COLS_MINUS_1 = COLS[$clog2(COLS)-1:0] - 1'b1;
 
   // State register
   always_ff @(posedge clk or negedge rst_n) begin
@@ -80,7 +81,7 @@ module goga_mac_controller #(
       IDLE:    if (wt_loaded || act_loaded) next_state = LOADING;
       LOADING: if (wt_loaded && act_loaded) next_state = READY;
       READY:   if (start) next_state = RUNNING;
-      RUNNING: if (col_cnt == COLS[$clog2(COLS)-1:0] - 1) next_state = DONE;
+      RUNNING: if (col_cnt == COLS_MINUS_1) next_state = DONE;
       DONE:    next_state = IDLE;
       default: next_state = IDLE;
     endcase

@@ -304,9 +304,10 @@ describe('W-07 CP-039 P3-A — array RTL runner: emitArrayVectorFile and runRtlA
   })
 
   it('[DEFECT REPRO] runRtlArrayComparison with non-existent rtlDir returns ran=false, passed=false', async () => {
-    const hw = await import('../maclab/hardware')
-    const runRtlArrayComparison = (hw as any).runRtlArrayComparison as Function
-    const result = runRtlArrayComparison([[1]], [1], 'wrap', '/nonexistent-path-cp039')
+    const { runRtlArrayComparison } = await import('../maclab/hardware')
+    const { standardArrayCases } = await import('../maclab/macarray')
+    const cases = standardArrayCases({ rows: 4, cols: 4, randomCount: 0 })
+    const result = runRtlArrayComparison(cases, 'wrap', '/nonexistent-path-cp039')
     expect(result.ran).toBe(false)
     expect(result.passed).toBe(false)
     expect(result.blocker).toBeTruthy()
