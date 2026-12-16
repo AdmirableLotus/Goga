@@ -86,14 +86,21 @@ export function updateOutputSignal(sig: OutputSignal, ctrl: ControllerState): Ou
   return { ...sig, outputValid, validAtCycle }
 }
 
-/** Acknowledge result for one row. Rejects if outputValid[row] is false. */
+/**
+ * Acknowledge result for one row.
+ * Clears outputValid[row] and sets acknowledged[row]=true.
+ * Rejects if outputValid[row] is false (no valid result to consume).
+ * Mirrors RTL: ack[i] clears output_valid[i] in the same cycle.
+ */
 export function acknowledgeOutput(sig: OutputSignal, row: number): OutputSignal {
   assertAddr('row', row, sig.rows)
   if (!sig.outputValid[row])
     throw new Error(`acknowledgeOutput: row ${row} outputValid is false — result not yet available`)
+  const outputValid = [...sig.outputValid]
   const acknowledged = [...sig.acknowledged]
+  outputValid[row] = false
   acknowledged[row] = true
-  return { ...sig, acknowledged }
+  return { ...sig, outputValid, acknowledged }
 }
 
 /** Reset the output signal: clear all valid flags, validAtCycle, and acknowledged. */

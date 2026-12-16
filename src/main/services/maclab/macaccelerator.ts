@@ -95,26 +95,39 @@ export function acceleratorReset(acc: AcceleratorState): AcceleratorState {
 }
 
 /**
- * Acknowledge all rows: marks every output_valid row as consumed.
- * Requires DONE state with all rows valid.
- * Models the consumer driving ack[i]=1 for all i.
- * After ack, the accelerator is ready to accept new weights/activations.
+ * Acknowledge one row's result. Clears outputValid[row] immediately.
+ * No-op if the accelerator is not in DONE state or the row is not valid
+ * (mirrors RTL: ack is ignored when output_valid[i]=0).
+ * Throws only if row is out of range.
+ */
+export function acceleratorAckRow(acc: AcceleratorState, row: number): AcceleratorState {
+  if (row < 0 || row >= acc.rows)
+    throw new Error(`acceleratorAckRow: row ${row} out of range [0, ${acc.rows - 1}]`)
+  // No-op if not in DONE or row not valid (RTL ignores ack when output_valid[i]=0)
+  if (acc.controller.status !== 'DONE') return acc
+  if (!acc.outputSignal.outputValid[row]) return acc
+  const sig = acknowledgeOutput(acc.outputSignal, row)
+  return { ...acc, outputSignal: sig }
+}
+
+/**
+ * Acknowledge all rows that currently have outputValid=true.
+ * No-op if not in DONE state (mirrors RTL: ack ignored outside DONE).
+ * Does not require all rows to be valid — acks only the valid ones.
+ * After all rows are acknowledged the accelerator is ready to reload.
  */
 export function acceleratorAck(acc: AcceleratorState): AcceleratorState {
-  if (acc.controller.status !== 'DONE')
-    throw new Error(`acceleratorAck: controller must be in DONE state (got ${acc.controller.status})`)
+  if (acc.controller.status !== 'DONE') return acc
   let sig = acc.outputSignal
   for (let i = 0; i < acc.rows; i++) {
-    if (!sig.outputValid[i])
-      throw new Error(`acceleratorAck: row ${i} outputValid is false — result not yet available`)
-    sig = acknowledgeOutput(sig, i)
+    if (sig.outputValid[i]) sig = acknowledgeOutput(sig, i)
   }
   return { ...acc, outputSignal: sig }
 }
 
 /**
  * Reload weights and activations for a second MVM, then run it.
- * Requires that all rows have been acknowledged (acceleratorAck called first).
+ * Requires that no output rows are still pending (all outputValid cleared).
  * Resets the controller to IDLE, loads new W and x, and runs.
  * Models back-to-back MVM without a full hardware reset.
  */
@@ -123,8 +136,8 @@ export function acceleratorReloadAndRun(
   W: number[][],
   x: number[],
 ): AcceleratorState {
-  if (!acc.outputSignal.acknowledged.every(v => v))
-    throw new Error('acceleratorReloadAndRun: all rows must be acknowledged before reloading')
+  if (acc.outputSignal.outputValid.some(v => v))
+    throw new Error('acceleratorReloadAndRun: pending output rows must be acknowledged before reloading')
   // Reset controller (clears accumulators and buffers) and output signal
   let next = acceleratorReset(acc)
   // Load new weights and activations
@@ -341,6 +354,150 @@ export function reproduceAccelerator(
     }
   }
   return { reproducible: reasons.length === 0, reasons }
+}
+
+// ── multi-run sequence evidence ──────────────────────────────────────────────────────────────────
+//
+// CP-052: sequence-level evidence binding inputs, outputs, ack transitions,
+// overflow flags and measured SW model cycles for back-to-back MVMs.
+
+export interface MultiRunStep {
+  runIndex: number
+  name: string
+  W: number[][]
+  x: number[]
+  finalAcc: number[]
+  referenceAcc: number[]
+  overflowFlags: boolean[]
+  /** outputValid state immediately after run (before ack). */
+  outputValidBeforeAck: boolean[]
+  /** outputValid state after all-rows ack. */
+  outputValidAfterAck: boolean[]
+  completionCycle: number | null
+  allRowsMatch: boolean
+}
+
+export interface MultiRunSequenceEvidence {
+  id: string
+  at: string
+  modelVersion: string
+  mode: OverflowMode
+  rows: number
+  cols: number
+  steps: MultiRunStep[]
+  allMatch: boolean
+  /** SHA-256 binding all inputs, outputs, overflow flags and ack transitions. */
+  sequenceChecksum: string
+  fingerprint: string
+}
+
+function newSeqId(): string {
+  try { return `macseq-${crypto.randomUUID()}` } catch { return `macseq-${Date.now()}` }
+}
+
+/**
+ * Run a sequence of back-to-back MVMs on a single accelerator instance.
+ * Each step: load W/x, run, record outputs, ack all rows, reload for next.
+ * Returns sequence-level evidence binding all inputs, outputs and transitions.
+ * No hardware latency, throughput, power or silicon area is claimed.
+ */
+export function runMultiRunSequence(
+  runs: Array<{ name: string; W: number[][]; x: number[] }>,
+  mode: OverflowMode = 'wrap',
+  opts: { id?: string; at?: string } = {},
+): MultiRunSequenceEvidence {
+  if (runs.length === 0) throw new Error('runMultiRunSequence: at least one run required')
+  if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at)))
+    throw new Error(`invalid timestamp "${opts.at}"`)
+  const rows = runs[0].W.length
+  const cols = runs[0].x.length
+  assertDim('rows', rows, MAX_ARRAY_ROWS)
+  assertDim('cols', cols, MAX_ARRAY_COLS)
+
+  let state = createAccelerator(rows, cols, mode)
+  const steps: MultiRunStep[] = []
+
+  for (let ri = 0; ri < runs.length; ri++) {
+    const run = runs[ri]
+    if (run.W.length !== rows || run.x.length !== cols)
+      throw new Error(`runMultiRunSequence: run ${ri} dimensions mismatch (expected ${rows}x${cols})`)
+    state = acceleratorLoad(state, run.W)
+    state = acceleratorLoadActivations(state, run.x)
+    state = acceleratorRun(state)
+
+    const finalAcc = state.controller.arrayState.map(r => r.acc)
+    const referenceAcc = bigIntRef(run.W, run.x, mode)
+    const overflowFlags = state.controller.arrayState.map(r => r.overflow)
+    const outputValidBeforeAck = [...state.outputSignal.outputValid]
+
+    // Ack all rows
+    state = acceleratorAck(state)
+    const outputValidAfterAck = [...state.outputSignal.outputValid]
+
+    let allRowsMatch = true
+    for (let i = 0; i < rows; i++) {
+      if (finalAcc[i] !== referenceAcc[i]) { allRowsMatch = false; break }
+    }
+
+    steps.push({
+      runIndex: ri,
+      name: run.name,
+      W: run.W,
+      x: run.x,
+      finalAcc,
+      referenceAcc,
+      overflowFlags,
+      outputValidBeforeAck,
+      outputValidAfterAck,
+      completionCycle: state.controller.completionCycle,
+      allRowsMatch,
+    })
+
+    // Reset for next run (if not last)
+    if (ri < runs.length - 1) {
+      state = acceleratorReset(state)
+    }
+  }
+
+  const allMatch = steps.every(s => s.allRowsMatch)
+  const sequenceChecksum = crypto.createHash('sha256').update(JSON.stringify({
+    mode, rows, cols,
+    steps: steps.map(s => ({
+      runIndex: s.runIndex, name: s.name,
+      W: s.W, x: s.x,
+      finalAcc: s.finalAcc, referenceAcc: s.referenceAcc,
+      overflowFlags: s.overflowFlags,
+      outputValidBeforeAck: s.outputValidBeforeAck,
+      outputValidAfterAck: s.outputValidAfterAck,
+      completionCycle: s.completionCycle,
+    })),
+  })).digest('hex')
+
+  const evidence: MultiRunSequenceEvidence = {
+    id: opts.id?.trim() || newSeqId(),
+    at: (opts.at !== undefined ? new Date(opts.at) : new Date()).toISOString(),
+    modelVersion: ACCELERATOR_MODEL_VERSION,
+    mode, rows, cols, steps, allMatch, sequenceChecksum,
+    fingerprint: '',
+  }
+  evidence.fingerprint = exactHash({
+    modelVersion: evidence.modelVersion,
+    mode: evidence.mode,
+    rows: evidence.rows,
+    cols: evidence.cols,
+    allMatch: evidence.allMatch,
+    sequenceChecksum: evidence.sequenceChecksum,
+    steps: steps.map(s => ({
+      runIndex: s.runIndex, name: s.name,
+      finalAcc: s.finalAcc, referenceAcc: s.referenceAcc,
+      overflowFlags: s.overflowFlags,
+      outputValidBeforeAck: s.outputValidBeforeAck,
+      outputValidAfterAck: s.outputValidAfterAck,
+      completionCycle: s.completionCycle,
+      allRowsMatch: s.allRowsMatch,
+    })),
+  })
+  return evidence
 }
 
 // ── standard accelerator test cases ──────────────────────────────────────────────────────────────
