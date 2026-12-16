@@ -68,9 +68,11 @@ describe('W-07 CP-050 P1 — RTL hold-until-ack source checks', () => {
     expect(src).toMatch(/logic\s+ack_all/)
   })
 
-  it('goga_accelerator.sv wires ack_all = &(~output_valid | ack)', () => {
+  it('goga_accelerator.sv wires ack_all gated on done_d1 and output_valid', () => {
     const src = fs.readFileSync(path.join(RTL_DIR, 'goga_accelerator.sv'), 'utf8')
-    expect(src).toMatch(/ack_all\s*=\s*&\(~output_valid\s*\|\s*ack\)/)
+    // CP-051: ack_all is gated on done_d1 to prevent premature DONE→IDLE
+    expect(src).toMatch(/done_d1/)
+    expect(src).toMatch(/ack_all.*done_d1|done_d1.*ack_all/)
   })
 
   it('goga_accelerator.sv passes ack_all to controller port', () => {

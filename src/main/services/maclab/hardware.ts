@@ -445,7 +445,9 @@ export function emitAcceleratorVectorFile(
     }
     lines.push(expAcc.join(' '))
     lines.push(expOvf.join(' '))
-    // Completion cycle: rows (loading) + 1 (activation) + cols (compute) + 1 (DONE) + 1 (output_valid wait)
+    // Completion cycle: rows (loading) + 1 (activation) + 1 (ready wait) + cols (RUNNING) + 1 (DONE entry)
+    // = rows + cols + 3. Measured at the first cycle done=1 in the testbench.
+    // The controller holds in DONE until ack_all (CP-050/CP-051 hold-until-ack).
     lines.push(String(c.W.length + 1 + c.x.length + 1 + 1))
   }
   return lines.join('\n') + '\n'
@@ -587,7 +589,19 @@ export function runRtlAcceleratorComparison(
         output: sim.trim(), vectorHashes, exitStatus: 0,
         cyclesCompleted: reportedCycles, rowComparisons: 0 }
     }
+    // CP-051: validate reported cycle count against expected sum.
+    // total_cycles = sum of Scenario A cycle_cnt per test.
+    // Scenario A cycle_cnt = rows (weight loads) + 1 (activation) + 1 (ready wait)
+    //   + cols (RUNNING) + 1 (done entry) + 1 (output_valid wait) = rows+cols+4.
     const rows = cases[0]?.W.length ?? 0
+    const cols = cases[0]?.x.length ?? 0
+    const expectedCycles = cases.reduce((s, c) => s + c.W.length + c.x.length + 4, 0)
+    if (reportedCycles !== expectedCycles) {
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: `RTL accelerator testbench reported ${reportedCycles} cycles but expected ${expectedCycles} (sum of rows+cols+4 per test)`,
+        output: sim.trim(), vectorHashes, exitStatus: 0,
+        cyclesCompleted: reportedCycles, rowComparisons: 0 }
+    }
     return {
       ran: true, passed: true, output: sim.trim(), blocker: null, failureKind: null,
       casesAttempted, cyclesCompleted: reportedCycles,

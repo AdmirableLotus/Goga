@@ -129,10 +129,16 @@ describe('W-07 CP-049 P2 — RTL functional defects closed', () => {
     expect(src).toMatch(/array_clr\s*=\s*idle_out\s*&\s*rst_n/)
   })
 
-  it('goga_mac_output.sv ack takes priority over simultaneous done+ack', () => {
+  it('goga_mac_output.sv CP-051: row_acked prevents re-assertion, ack beats done', () => {
     const src = fs.readFileSync(path.join(RTL_DIR, 'goga_mac_output.sv'), 'utf8')
-    expect(src).toMatch(/done && !ack\[i\]/)
-    expect(src).toMatch(/else if \(ack\[i\]\)/)
+    // CP-051: row_acked register prevents output_valid[i] re-asserting after partial ack
+    expect(src).toMatch(/row_acked/)
+    expect(src).toMatch(/done && !row_acked/)
+    // ack branch appears before done branch (ack wins)
+    const ackIdx = src.indexOf('ack[i]')
+    const doneIdx = src.indexOf('done &&')
+    expect(ackIdx).toBeGreaterThan(0)
+    expect(ackIdx).toBeLessThan(doneIdx)
   })
 })
 
@@ -349,11 +355,11 @@ describe('W-07 CP-049 P4 — actual Yosys synthesis', () => {
     } finally { fs.rmSync(tmp, { recursive: true, force: true }) }
   }, 120_000)
 
-  it('P4-G: goga_accelerator total cell count is 4099', () => {
+  it('P4-G: goga_accelerator total cell count is 4123', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-synth-'))
     try {
       const r = runYosys(accelScript(path.join(tmp, 'accel.json')))
-      expect(r.output).toMatch(/4099\s+cells/)
+      expect(r.output).toMatch(/4123\s+cells/)
     } finally { fs.rmSync(tmp, { recursive: true, force: true }) }
   }, 120_000)
 

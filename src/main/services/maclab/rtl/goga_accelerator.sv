@@ -1,4 +1,4 @@
-// goga_accelerator.sv — W-07 CP-050
+// goga_accelerator.sv — W-07 CP-051
 // Top-level integrated Goga-MAC accelerator.
 //
 // CP-045 P2 fixes:
@@ -6,6 +6,9 @@
 //   - MAC array clr driven from IDLE state to clear accumulators before each new run.
 //   - $clog2 address widths correct for dimensions of 1.
 // CP-050: hold-until-ack — ack_all wired to controller so DONE→IDLE waits for consumer.
+// CP-051: buffer-write gate extended to DONE state — writes are blocked while any
+//   output_valid row is still pending, preventing corruption of the next run's buffers
+//   before the current results are consumed.
 //
 // Connects:
 //   goga_weight_buffer    — ROWS × COLS INT8 weight storage
@@ -18,25 +21,23 @@
 //   Phase 1 — Loading (ROWS + 1 cycles minimum):
 //     Host drives wt_wr_en=1 for ROWS cycles (one row per cycle) and
 //     act_wr_en=1 for 1 cycle. Order is flexible; controller waits for both.
-//     Buffer writes are blocked (ignored) while busy=1.
+//     Buffer writes are blocked (ignored) while busy=1 OR any output is pending.
 //   Phase 2 — Execution (COLS cycles):
 //     Host drives start=1 for one cycle when ready=1.
 //     Controller drives en=1 and increments col_idx each cycle.
 //     MAC array accumulates one column per cycle.
 //   Phase 3 — Output (1 cycle after done):
-//     done pulses for one cycle. output_valid[i] asserts the next cycle.
+//     done asserts and is held until ack_all=1.
+//     output_valid[i] asserts the cycle after done first asserts.
 //     Host reads acc[i] and drives ack[i]=1 to clear output_valid[i].
-//   Total latency: ROWS+COLS SW model cycles; ROWS+COLS+2 RTL clock cycles.
-//   (SW: loadingCycles=ROWS + computeCycles=COLS; RTL adds 1 activation-load cycle
-//    and 1 DONE-state cycle that the SW model does not count separately.)
+//     Controller returns to IDLE only after all rows acknowledged (ack_all=1).
+//   Total latency: ROWS+COLS SW model cycles; ROWS+COLS+3 RTL clock cycles.
+//   (SW: loadingCycles=ROWS + computeCycles=COLS; RTL adds 1 activation-load cycle,
+//    1 DONE-state cycle, and 1 output_valid assertion cycle.)
 //   No hardware latency, throughput, power or silicon area is claimed.
 //
 // Reset: active-low async rst_n clears all state.
 // Multi-tile execution is not implemented.
-//
-// Not simulated on this host (no RTL toolchain).
-// Toolchain blocker: iverilog/verilator/yosys not installed.
-// Arithmetic verified via macaccelerator.ts against independent BigInt reference.
 
 `timescale 1ns/1ps
 module goga_accelerator #(
@@ -84,10 +85,18 @@ module goga_accelerator #(
   // clr: assert only in IDLE state to clear accumulators before each new run
   logic                          array_clr;
 
-  // Gate buffer writes when busy (CP-045 P2: prevent writes during active computation)
+  // CP-051: any_pending — true while at least one output_valid row is still asserted.
+  // Buffer writes are blocked when busy OR when outputs are pending, preventing
+  // corruption of the next run's buffers before the current results are consumed.
+  logic any_pending;
+  assign any_pending = |output_valid;
+
+  // Gate buffer writes when busy OR outputs pending
+  // (CP-045 P2: prevent writes during active computation;
+  //  CP-051: prevent writes while results are still being consumed)
   logic wt_wr_en_gated, act_wr_en_gated;
-  assign wt_wr_en_gated  = wt_wr_en  & ~busy_int;
-  assign act_wr_en_gated = act_wr_en & ~busy_int;
+  assign wt_wr_en_gated  = wt_wr_en  & ~busy_int & ~any_pending;
+  assign act_wr_en_gated = act_wr_en & ~busy_int & ~any_pending;
 
   // Weight buffer
   goga_weight_buffer #(.ROWS(ROWS), .COLS(COLS)) wbuf (
@@ -126,7 +135,21 @@ module goga_accelerator #(
 
   // CP-050: ack_all = all rows are either not-valid or have been acknowledged.
   // Drives controller DONE→IDLE gate so results cannot be cleared before consumption.
-  assign ack_all = &(~output_valid | ack);
+  //
+  // CP-051 fix: gate ack_all on done_d1 (done registered by one cycle).
+  // Without this gate, when done first asserts output_valid is still 0 (it is
+  // registered and asserts one cycle later). With output_valid=0 and ack=0,
+  // &(~output_valid | ack) = &(1) = 1, so ack_all would be true immediately
+  // and the controller would pass through DONE in a single cycle — clearing
+  // the accumulators before the consumer can read them.
+  // done_d1 ensures the controller holds in DONE for at least one cycle after
+  // output_valid has been registered before ack_all can assert.
+  logic done_d1;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) done_d1 <= 1'b0;
+    else        done_d1 <= done_pulse;
+  end
+  assign ack_all = done_d1 & &(~output_valid | ack);
 
   // Controller
   goga_mac_controller #(.ROWS(ROWS), .COLS(COLS)) ctrl (

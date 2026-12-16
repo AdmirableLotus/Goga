@@ -259,23 +259,28 @@ describe('W-07 CP-047 P2-A — output_valid retained until acknowledged', () => 
 describe('W-07 CP-047 P2-B — RTL goga_mac_output.sv ack priority', () => {
   const out = fs.readFileSync(path.join(RTL_DIR, 'goga_mac_output.sv'), 'utf8')
 
-  it('done && !ack[i] sets output_valid (done only when not acked)', () => {
-    expect(out).toMatch(/done && !ack\[i\]/)
+  it('CP-051: row_acked prevents re-assertion after partial ack', () => {
+    expect(out).toMatch(/row_acked/)
+    expect(out).toMatch(/done && !row_acked/)
   })
 
-  it('ack[i] clears output_valid (else if branch)', () => {
-    expect(out).toMatch(/else if \(ack\[i\]\)/)
+  it('ack[i] clears output_valid and sets row_acked', () => {
+    expect(out).toMatch(/ack\[i\]/)
+    expect(out).toMatch(/output_valid\[i\]\s*<=\s*1'b0/)
+    expect(out).toMatch(/row_acked\[i\]\s*<=\s*1'b1/)
   })
 
   it('output_valid resets to 0 on rst_n', () => {
     expect(out).toMatch(/output_valid <= '0/)
   })
 
-  it('simultaneous done+ack: ack wins (done && !ack[i] prevents set when ack is high)', () => {
-    // The condition "done && !ack[i]" means: if done is asserted AND ack is NOT asserted,
-    // set output_valid. If both done and ack are asserted, neither branch sets it — ack wins.
-    expect(out).toMatch(/done && !ack\[i\]/)
-    expect(out).not.toMatch(/if \(done\)[^&]/)
+  it('simultaneous done+ack: ack wins (ack branch checked before done branch)', () => {
+    // ack[i] branch is checked first — ack beats done
+    const ackIdx = out.indexOf('ack[i]')
+    const doneIdx = out.indexOf('done &&')
+    expect(ackIdx).toBeGreaterThan(0)
+    expect(doneIdx).toBeGreaterThan(0)
+    expect(ackIdx).toBeLessThan(doneIdx)
   })
 })
 

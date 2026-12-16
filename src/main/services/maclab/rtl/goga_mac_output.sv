@@ -1,4 +1,4 @@
-// goga_mac_output.sv — W-07 CP-044
+// goga_mac_output.sv — W-07 CP-051
 // Output-valid signaling for the Goga-MAC accelerator.
 //
 // output_valid[i] asserts the cycle after done asserts (registered).
@@ -8,13 +8,22 @@
 //   - output_valid[i] asserts at done+1 (one cycle after the controller DONE pulse).
 //   - Consumer drives ack[i]=1 for one cycle to clear output_valid[i].
 //   - output_valid[i] stays asserted until ack[i] or rst_n.
-//   - No reassertion after ack until the next done pulse.
+//   - No reassertion after ack until the next done pulse (next computation).
 //
-// This is a SOFTWARE MODEL companion. The cycle counts in the SW model
-// (macoutput.ts) correspond to this RTL contract.
+// CP-051 fix: a row_acked[i] register tracks whether row i has been acknowledged
+// in the current computation cycle. output_valid[i] can only be set by done when
+// row_acked[i]=0. Once ack[i] fires, row_acked[i] is set and prevents re-assertion
+// even while done remains held. row_acked is cleared on rst_n or when the controller
+// returns to IDLE (signalled by ~done after done was asserted, i.e. done falling edge).
+//
+// Priority (highest first):
+//   1. rst_n=0              → clear all (async)
+//   2. done falling edge    → clear row_acked (new computation starting)
+//   3. ack[i]=1             → clear output_valid[i], set row_acked[i]
+//   4. done && !row_acked[i] → set output_valid[i]
+//   5. hold
+//
 // No hardware latency, throughput, power or area is claimed.
-// Not simulated on this host (no RTL toolchain).
-// Toolchain blocker: iverilog/verilator/yosys not installed.
 
 `timescale 1ns/1ps
 module goga_mac_output #(
@@ -30,15 +39,34 @@ module goga_mac_output #(
   output logic [ROWS-1:0]   output_valid
 );
 
+  // row_acked[i]: set when ack[i] fires; cleared when done deasserts (new computation).
+  // Prevents output_valid[i] from re-asserting after a partial ack while done is held.
+  logic [ROWS-1:0] row_acked;
+  logic            done_prev;  // registered done, to detect falling edge
+
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       output_valid <= '0;
+      row_acked    <= '0;
+      done_prev    <= 1'b0;
     end else begin
+      done_prev <= done;
+
+      // Clear row_acked when done deasserts (controller left DONE state → new computation)
+      if (done_prev && !done) begin
+        row_acked <= '0;
+      end
+
       for (int i = 0; i < ROWS; i++) begin
-        if (done && !ack[i])
-          output_valid[i] <= 1'b1;
-        else if (ack[i])
+        if (ack[i]) begin
+          // ack: clear output_valid and mark row as acknowledged
           output_valid[i] <= 1'b0;
+          row_acked[i]    <= 1'b1;
+        end else if (done && !row_acked[i]) begin
+          // done asserted and row not yet acknowledged: set output_valid
+          output_valid[i] <= 1'b1;
+        end
+        // else: hold current value
       end
     end
   end
