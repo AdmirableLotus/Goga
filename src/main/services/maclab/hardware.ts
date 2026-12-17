@@ -31,10 +31,12 @@ import {
   reproduceAccelerator,
   runPipelineSequence, reproducePipelineEvidence,
   tiledMvm, reproduceTiledMvmEvidence,
+  columnTiledMvm, reproduceColumnTiledMvmEvidence,
   type AcceleratorReport, type AcceleratorTestCase, type PipelineEvidence, type TiledMvmEvidence,
+  type ColumnTiledMvmEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.5.0'
+export const HARDWARE_HARNESS_VERSION = '0.6.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -874,6 +876,8 @@ export interface HardwareEvidence {
   pipelineEvidence: PipelineEvidence
   /** CP-056: tiled MVM evidence (8×8 matrix split into 4×4 tiles). */
   tiledMvmEvidence: TiledMvmEvidence
+  /** CP-057: column-tiled MVM evidence (4×8 matrix split into 4×4 column tiles). */
+  columnTiledMvmEvidence: ColumnTiledMvmEvidence
   fingerprint: string
 }
 
@@ -963,6 +967,14 @@ export function buildHardwareEvidence(opts: {
   const tiledX = Array.from({ length: tiledCols }, ri8)
   const tiledMvmEvidence = tiledMvm(tiledW, tiledX, tiledTileRows, acceleratorMode, { at })
 
+  // CP-057: column-tiled MVM — 4×8 matrix split into 4×4 column tiles.
+  const colTiledRows = 4, colTiledFullCols = 8, colTiledTileCols = 4
+  const colTiledRng = (() => { let s = 0xC057_0001 >>> 0; return () => { s = (s + 0x6D2B79F5) | 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296 } })()
+  const ri8c = () => -128 + Math.floor(colTiledRng() * 256)
+  const colTiledW = Array.from({ length: colTiledRows }, () => Array.from({ length: colTiledFullCols }, ri8c))
+  const colTiledX = Array.from({ length: colTiledFullCols }, ri8c)
+  const columnTiledMvmEvidence = columnTiledMvm(colTiledW, colTiledX, colTiledTileCols, acceleratorMode, { at })
+
   const evidence: HardwareEvidence = {
     id: newId(opts.id),
     at,
@@ -1009,6 +1021,7 @@ export function buildHardwareEvidence(opts: {
     acceleratorMode,
     pipelineEvidence,
     tiledMvmEvidence,
+    columnTiledMvmEvidence,
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -1126,6 +1139,29 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
       })),
       fullAcc: e.tiledMvmEvidence.fullAcc,
       fullReferenceAcc: e.tiledMvmEvidence.fullReferenceAcc,
+    },
+    // CP-057: bind column-tiled MVM evidence.
+    columnTiledMvmEvidenceContent: {
+      modelVersion: e.columnTiledMvmEvidence.modelVersion,
+      mode: e.columnTiledMvmEvidence.mode,
+      rows: e.columnTiledMvmEvidence.rows,
+      fullCols: e.columnTiledMvmEvidence.fullCols,
+      tileCols: e.columnTiledMvmEvidence.tileCols,
+      numTiles: e.columnTiledMvmEvidence.numTiles,
+      W: e.columnTiledMvmEvidence.W,
+      x: e.columnTiledMvmEvidence.x,
+      allMatch: e.columnTiledMvmEvidence.allMatch,
+      sequenceChecksum: e.columnTiledMvmEvidence.sequenceChecksum,
+      tiles: e.columnTiledMvmEvidence.tiles.map(t => ({
+        tileIndex: t.tileIndex, colStart: t.colStart, colEnd: t.colEnd,
+        tileCols: t.tileCols,
+        W: t.W, x: t.x,
+        partialAcc: t.partialAcc, referencePartialAcc: t.referencePartialAcc,
+        overflowFlags: t.overflowFlags, allRowsMatch: t.allRowsMatch,
+        completionCycle: t.completionCycle,
+      })),
+      fullAcc: e.columnTiledMvmEvidence.fullAcc,
+      fullReferenceAcc: e.columnTiledMvmEvidence.fullReferenceAcc,
     },
     // CP-055: bind pipeline evidence.
     pipelineEvidenceContent: {
@@ -1348,6 +1384,20 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     }
   } catch (err) {
     reasons.push(`acceleratorRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-057: independently re-run column-tiled MVM evidence using the stored W and x.
+  try {
+    const colTileResult = reproduceColumnTiledMvmEvidence(
+      e.columnTiledMvmEvidence,
+      e.columnTiledMvmEvidence.W,
+      e.columnTiledMvmEvidence.x,
+    )
+    if (!colTileResult.reproducible) {
+      for (const r of colTileResult.reasons) reasons.push(`columnTiledMvmEvidence: ${r}`)
+    }
+  } catch (err) {
+    reasons.push(`columnTiledMvmEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
   // CP-056: independently re-run tiled MVM evidence using the stored W and x.
