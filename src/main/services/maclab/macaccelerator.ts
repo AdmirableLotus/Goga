@@ -707,38 +707,36 @@ export function runPipelineSequence(
   const steps: PipelineRunStep[] = []
   // globalCycle tracks the absolute SW-model cycle counter across all runs.
   // Run 0 starts at cycle 0.
-  let globalCycle = 0
   let prevDoneCycle = -1  // -1 = no previous run
+
+  // Persistent accelerator state — reused across runs (mirrors RTL back-to-back behaviour).
+  let state = createAccelerator(rows, cols, mode)
 
   for (let ri = 0; ri < frozenRuns.length; ri++) {
     const run = frozenRuns[ri]
 
-    // ── ack phase ──────────────────────────────────────────────────────────
+    // ── ack / gap phase ────────────────────────────────────────────────────
     // For run 0 there is no prior run; ackCycle = 0, idleCycles = 0.
     // For run N>0: ack is issued one cycle after the previous run's done.
-    //   ackCycle = prevDoneCycle + 1
+    //   ackCycle        = prevDoneCycle + 1
     //   firstWriteCycle = ackCycle + 1  (RTL gate: write blocked until ack clears output_valid)
-    //   idleCycles = firstWriteCycle - prevDoneCycle - 1 = 1 (minimum)
+    //   idleCycles      = firstWriteCycle - prevDoneCycle - 1 = 1 (minimum)
     const ackCycle = ri === 0 ? 0 : prevDoneCycle + 1
     const firstWriteCycle = ri === 0 ? 0 : ackCycle + 1
     const idleCycles = ri === 0 ? 0 : firstWriteCycle - prevDoneCycle - 1  // always 1
 
-    // Advance globalCycle to firstWriteCycle.
-    globalCycle = firstWriteCycle
-
     // ── load phase ─────────────────────────────────────────────────────────
     // rows weight-write cycles + 1 activation-write cycle
     const computeStartCycle = firstWriteCycle + rows + 1
-    globalCycle = computeStartCycle
 
     // ── compute phase ──────────────────────────────────────────────────────
     // cols compute cycles → done
     const completionCycle = computeStartCycle + cols
-    globalCycle = completionCycle
     prevDoneCycle = completionCycle
 
-    // ── SW model execution ─────────────────────────────────────────────────
-    let state = createAccelerator(rows, cols, mode)
+    // ── SW model execution (persistent state) ──────────────────────────────
+    // Reset controller and output signal between runs (mirrors RTL ack→reload path).
+    if (ri > 0) state = acceleratorReset(state)
     state = acceleratorLoad(state, run.W)
     state = acceleratorLoadActivations(state, run.x)
     state = acceleratorRun(state)

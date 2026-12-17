@@ -1,4 +1,4 @@
-// goga_accelerator_vec_tb.sv — W-07 CP-051 / CP-054 / CP-055
+// goga_accelerator_vec_tb.sv — W-07 CP-051 / CP-054 / CP-055c
 // Vector-driven testbench for goga_accelerator.
 //
 // CP-045 P2: watchdog, output_valid guard, rst_n clear between tests.
@@ -6,8 +6,14 @@
 // CP-051: extended handshake scenarios A–G.
 // CP-053: SATURATE parameter passed to DUT.
 // CP-054: fixed shared loop-counter defect in check_expected/check_snap.
-// CP-055: Scenario H — 3 distinct back-to-back MVMs, 1-cycle minimum gap,
-//         premature-write rejection, idle-gap assertion.
+// CP-055c: Scenario H — genuine clock-counter measurements.
+//   Free-running clk_cnt increments every posedge.
+//   Timestamps recorded: ack_edge, first_write_edge, done_edge, ov_edge.
+//   Measured gap = first_write_edge - ack_edge (must be exactly 1).
+//   Delayed-ack variant adds 3 extra cycles; measured gap becomes 4.
+//   Premature-write check: wt_wr_en asserted while output_valid=1;
+//     wt_loaded must NOT advance (write was gated).
+//   Three distinct MVMs: A(1×2=8), B(3×5=60), C(2×-3=-24).
 //   A — standard run, immediate all-rows ack (cycle_cnt asserted)
 //   B — delayed ack: 3 extra cycles; acc/ovf unchanged; output_valid held
 //   C — partial ack: one row at a time; others stay valid; no re-assertion
@@ -15,7 +21,7 @@
 //   E — back-to-back: second run without reset; correct results
 //   F — reset mid-RUNNING; clean restart; correct results
 //   G — buffer-write blocked during DONE; acc unchanged after blocked write
-//   H — pipeline: 3 distinct MVMs, ack→write gap=1, premature-write blocked
+//   H — pipeline: measured gap=1 (immediate), gap=4 (delayed), premature blocked
 //
 // Emits: "PASS: N tests, M cycles" on success (M = sum of Scenario A cycle_cnt).
 
@@ -65,6 +71,12 @@ module goga_accelerator_vec_tb;
   integer snap_acc   [ROWS-1:0];
   integer snap_ovf   [ROWS-1:0];
   integer watchdog_cnt;
+
+  // CP-055c: free-running clock counter — increments every posedge, never reset.
+  // Used to timestamp RTL events independently of cycle_cnt.
+  integer clk_cnt;
+  initial clk_cnt = 0;
+  always @(posedge clk) clk_cnt <= clk_cnt + 1;
 
   // ── reset_dut ─────────────────────────────────────────────────────────────
   task reset_dut;
@@ -409,10 +421,11 @@ module goga_accelerator_vec_tb;
 
       // ── Ack A, then immediately write Run B weights (1-cycle gap) ──────────
       @(posedge clk); #1; ack = '1;  // T_ack_A
+      h_done_cycle_a = clk_cnt;       // timestamp: ack edge
       @(posedge clk); #1; ack = '0;  // output_valid cleared on this edge
       // T_ack_A + 1: first weight write for Run B — must be accepted
-      h_first_write_cycle_b = h_done_cycle_a + 2;  // +1 ack cycle, +1 gap
-      h_idle_b = 1;  // minimum gap
+      h_first_write_cycle_b = clk_cnt;  // timestamp: first write edge
+      h_idle_b = h_first_write_cycle_b - h_done_cycle_a;  // measured gap
       wt_wr_en = 1; wt_wr_row = '0;
       for (h_c_idx = 0; h_c_idx < n_cols; h_c_idx++)
         wt_wr_data[h_c_idx] = h_w_b[0][h_c_idx][7:0];
@@ -444,9 +457,11 @@ module goga_accelerator_vec_tb;
 
       // ── Ack B, then immediately write Run C weights (1-cycle gap) ──────────
       @(posedge clk); #1; ack = '1;
+      h_done_cycle_b = clk_cnt;       // timestamp: ack edge
       @(posedge clk); #1; ack = '0;
       // T_ack_B + 1: first weight write for Run C
-      h_idle_c = 1;
+      h_first_write_cycle_c = clk_cnt;  // timestamp: first write edge
+      h_idle_c = h_first_write_cycle_c - h_done_cycle_b;  // measured gap
       wt_wr_en = 1; wt_wr_row = '0;
       for (h_c_idx = 0; h_c_idx < n_cols; h_c_idx++)
         wt_wr_data[h_c_idx] = h_w_c[0][h_c_idx][7:0];
