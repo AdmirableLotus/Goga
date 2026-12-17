@@ -34,11 +34,13 @@ import {
   columnTiledMvm, reproduceColumnTiledMvmEvidence,
   rowColTiledMvm, reproduceRowColTiledMvmEvidence,
   persistentColTiledMvm, reproducePersistentColTiledMvmEvidence,
+  rowColPersistentMvm, reproduceRowColPersistentMvmEvidence,
   type AcceleratorReport, type AcceleratorTestCase, type PipelineEvidence, type TiledMvmEvidence,
   type ColumnTiledMvmEvidence, type RowColTiledMvmEvidence, type PersistentColTiledMvmEvidence,
+  type RowColPersistentMvmEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.8.0'
+export const HARDWARE_HARNESS_VERSION = '0.9.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -884,6 +886,8 @@ export interface HardwareEvidence {
   rowColTiledMvmEvidence: RowColTiledMvmEvidence
   /** CP-059: persistent column-tiled MVM evidence (4×8 matrix, 4×4 tiles, persistent acc). */
   persistentColTiledMvmEvidence: PersistentColTiledMvmEvidence
+  /** CP-060: row×column persistent tiled MVM evidence (8×8 matrix, 4×4 tiles, persistent acc per band). */
+  rowColPersistentMvmEvidence: RowColPersistentMvmEvidence
   fingerprint: string
 }
 
@@ -995,6 +999,13 @@ export function buildHardwareEvidence(opts: {
   const pctX = Array.from({ length: 8 }, ri8pct)
   const persistentColTiledMvmEvidence = persistentColTiledMvm(pctW, pctX, 4, acceleratorMode, { at })
 
+  // CP-060: row×column persistent tiled MVM — 8×8 matrix, 4×4 tiles, persistent acc per band.
+  const rcpRng = (() => { let s = 0xC060_0001 >>> 0; return () => { s = (s + 0x6D2B79F5) | 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296 } })()
+  const ri8rcp = () => -128 + Math.floor(rcpRng() * 256)
+  const rcpW = Array.from({ length: 8 }, () => Array.from({ length: 8 }, ri8rcp))
+  const rcpX = Array.from({ length: 8 }, ri8rcp)
+  const rowColPersistentMvmEvidence = rowColPersistentMvm(rcpW, rcpX, 4, 4, acceleratorMode, { at })
+
   const evidence: HardwareEvidence = {
     id: newId(opts.id),
     at,
@@ -1044,6 +1055,7 @@ export function buildHardwareEvidence(opts: {
     columnTiledMvmEvidence,
     rowColTiledMvmEvidence,
     persistentColTiledMvmEvidence,
+    rowColPersistentMvmEvidence,
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -1184,6 +1196,34 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
       })),
       fullAcc: e.columnTiledMvmEvidence.fullAcc,
       fullReferenceAcc: e.columnTiledMvmEvidence.fullReferenceAcc,
+    },
+    // CP-060: bind row×column persistent tiled MVM evidence.
+    rowColPersistentMvmEvidenceContent: {
+      modelVersion: e.rowColPersistentMvmEvidence.modelVersion,
+      mode: e.rowColPersistentMvmEvidence.mode,
+      fullRows: e.rowColPersistentMvmEvidence.fullRows,
+      fullCols: e.rowColPersistentMvmEvidence.fullCols,
+      tileRows: e.rowColPersistentMvmEvidence.tileRows,
+      tileCols: e.rowColPersistentMvmEvidence.tileCols,
+      numRowBands: e.rowColPersistentMvmEvidence.numRowBands,
+      numColTiles: e.rowColPersistentMvmEvidence.numColTiles,
+      numTiles: e.rowColPersistentMvmEvidence.numTiles,
+      W: e.rowColPersistentMvmEvidence.W,
+      x: e.rowColPersistentMvmEvidence.x,
+      allMatch: e.rowColPersistentMvmEvidence.allMatch,
+      sequenceChecksum: e.rowColPersistentMvmEvidence.sequenceChecksum,
+      tiles: e.rowColPersistentMvmEvidence.tiles.map(t => ({
+        tileIndex: t.tileIndex, rowBandIndex: t.rowBandIndex, colTileIndex: t.colTileIndex,
+        rowStart: t.rowStart, rowEnd: t.rowEnd, colStart: t.colStart, colEnd: t.colEnd,
+        actualTileRows: t.actualTileRows, actualTileCols: t.actualTileCols,
+        W: t.W, x: t.x,
+        accAfterTile: t.accAfterTile, tileContrib: t.tileContrib,
+        referenceContrib: t.referenceContrib,
+        overflowFlags: t.overflowFlags, allRowsMatch: t.allRowsMatch,
+        completionCycle: t.completionCycle,
+      })),
+      fullAcc: e.rowColPersistentMvmEvidence.fullAcc,
+      fullReferenceAcc: e.rowColPersistentMvmEvidence.fullReferenceAcc,
     },
     // CP-059: bind persistent column-tiled MVM evidence.
     persistentColTiledMvmEvidenceContent: {
@@ -1480,6 +1520,20 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     }
   } catch (err) {
     reasons.push(`columnTiledMvmEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-060: independently regenerate the row×col persistent seed matrix and re-run evidence.
+  try {
+    const rcpRng = (() => { let s = 0xC060_0001 >>> 0; return () => { s = (s + 0x6D2B79F5) | 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296 } })()
+    const ri8rcp = () => -128 + Math.floor(rcpRng() * 256)
+    const freshRcpW = Array.from({ length: 8 }, () => Array.from({ length: 8 }, ri8rcp))
+    const freshRcpX = Array.from({ length: 8 }, ri8rcp)
+    const rcpResult = reproduceRowColPersistentMvmEvidence(e.rowColPersistentMvmEvidence, freshRcpW, freshRcpX)
+    if (!rcpResult.reproducible) {
+      for (const r of rcpResult.reasons) reasons.push(`rowColPersistentMvmEvidence: ${r}`)
+    }
+  } catch (err) {
+    reasons.push(`rowColPersistentMvmEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
   // CP-059: independently regenerate the persistent col-tiled seed matrix and re-run evidence.
