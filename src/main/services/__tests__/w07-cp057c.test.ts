@@ -415,8 +415,8 @@ describe('W-07 CP-057c P4 — numerical documentation and cross-tile sum semanti
     expect(ev.note).toMatch(/INT32/)
   })
 
-  it('P4-version-0.6.0: HARDWARE_HARNESS_VERSION is 0.6.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.6.0')
+  it('P4-version-0.7.0: HARDWARE_HARNESS_VERSION is 0.7.0', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.7.0')
   })
 
   it('P4-hw-evidence-reproduces: hardware evidence reproduces after all fixes', () => {

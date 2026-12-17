@@ -206,8 +206,8 @@ describe('W-07 CP-054 P1 — genuine RTL saturation (Icarus Verilog)', () => {
 // ── P2: Hardware evidence ─────────────────────────────────────────────────────
 
 describe('W-07 CP-054 P2 — hardware evidence mode binding', () => {
-  it('P2-version: HARDWARE_HARNESS_VERSION is 0.6.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.6.0')
+  it('P2-version: HARDWARE_HARNESS_VERSION is 0.7.0', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.7.0')
   })
 
   it('P2-wrap-mode: buildHardwareEvidence default mode=wrap, acceleratorMode=wrap', () => {

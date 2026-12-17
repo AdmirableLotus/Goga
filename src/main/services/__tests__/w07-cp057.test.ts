@@ -427,8 +427,8 @@ describe('W-07 CP-057 P3 — fixed-size accelerator, padding, completion cycle',
 // ── P4: Hardware evidence ─────────────────────────────────────────────────────
 
 describe('W-07 CP-057 P4 — hardware evidence v0.6.0', () => {
-  it('P4-version: HARDWARE_HARNESS_VERSION is 0.6.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.6.0')
+  it('P4-version: HARDWARE_HARNESS_VERSION is 0.7.0', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.7.0')
   })
 
   it('P4-col-tiled-in-hw-evidence: buildHardwareEvidence includes columnTiledMvmEvidence', () => {
@@ -505,8 +505,8 @@ describe('W-07 CP-057 P5 — regression', () => {
     expect(ev.W[0][0]).not.toBe(0)
   })
 
-  it('P5-version-0.6.0: HARDWARE_HARNESS_VERSION is 0.6.0 (regression from 0.5.0)', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.6.0')
+  it('P5-version-0.7.0: HARDWARE_HARNESS_VERSION is 0.7.0 (regression from 0.5.0)', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.7.0')
     expect(HARDWARE_HARNESS_VERSION).not.toBe('0.5.0')
   })
 
