@@ -660,6 +660,10 @@ export interface PipelineEvidence {
   mode: OverflowMode
   rows: number
   cols: number
+  /** delayedAckCycles used when building this evidence (0 = immediate ack). */
+  delayedAckCycles: number
+  /** delayedReloadCycles used when building this evidence (0 = immediate reload). */
+  delayedReloadCycles: number
   steps: PipelineRunStep[]
   allMatch: boolean
   /** Total SW-model cycles across all runs (sum of per-run completionCycle deltas). */
@@ -668,7 +672,7 @@ export interface PipelineEvidence {
   minIdleCycles: number
   /** Explicit disclaimer. */
   note: string
-  /** SHA-256 binding all inputs, outputs, overflow flags, cycle measurements. */
+  /** SHA-256 binding all inputs, outputs, overflow flags, cycle measurements and delay params. */
   sequenceChecksum: string
   fingerprint: string
 }
@@ -817,6 +821,8 @@ export function runPipelineSequence(
 
   const sequenceChecksum = crypto.createHash('sha256').update(JSON.stringify({
     mode, rows, cols,
+    delayedAckCycles,
+    delayedReloadCycles,
     steps: steps.map(s => ({
       runIndex: s.runIndex, name: s.name,
       W: s.W, x: s.x,
@@ -834,7 +840,10 @@ export function runPipelineSequence(
     id: opts.id?.trim() || newPipeId(),
     at: (opts.at !== undefined ? new Date(opts.at) : new Date()).toISOString(),
     modelVersion: ACCELERATOR_MODEL_VERSION,
-    mode, rows, cols, steps, allMatch,
+    mode, rows, cols,
+    delayedAckCycles,
+    delayedReloadCycles,
+    steps, allMatch,
     totalCycles, minIdleCycles,
     note: PIPELINE_NOTE,
     sequenceChecksum,
@@ -845,6 +854,8 @@ export function runPipelineSequence(
     mode: evidence.mode,
     rows: evidence.rows,
     cols: evidence.cols,
+    delayedAckCycles: evidence.delayedAckCycles,
+    delayedReloadCycles: evidence.delayedReloadCycles,
     allMatch: evidence.allMatch,
     totalCycles: evidence.totalCycles,
     minIdleCycles: evidence.minIdleCycles,
@@ -881,6 +892,8 @@ export function reproducePipelineEvidence(
     mode: evidence.mode,
     rows: evidence.rows,
     cols: evidence.cols,
+    delayedAckCycles: evidence.delayedAckCycles,
+    delayedReloadCycles: evidence.delayedReloadCycles,
     allMatch: evidence.allMatch,
     totalCycles: evidence.totalCycles,
     minIdleCycles: evidence.minIdleCycles,
@@ -902,7 +915,11 @@ export function reproducePipelineEvidence(
 
   let fresh: PipelineEvidence
   try {
-    fresh = runPipelineSequence(runs, evidence.mode, { at: evidence.at })
+    fresh = runPipelineSequence(runs, evidence.mode, {
+      at: evidence.at,
+      delayedAckCycles: evidence.delayedAckCycles,
+      delayedReloadCycles: evidence.delayedReloadCycles,
+    })
   } catch (err) {
     reasons.push(`reproducePipelineEvidence: re-run failed: ${err instanceof Error ? err.message : String(err)}`)
     return { reproducible: false, reasons }
@@ -918,6 +935,10 @@ export function reproducePipelineEvidence(
     reasons.push(`totalCycles does not reproduce — stored ${evidence.totalCycles}, fresh ${fresh.totalCycles}`)
   if (fresh.minIdleCycles !== evidence.minIdleCycles)
     reasons.push(`minIdleCycles does not reproduce — stored ${evidence.minIdleCycles}, fresh ${fresh.minIdleCycles}`)
+  if (fresh.delayedAckCycles !== evidence.delayedAckCycles)
+    reasons.push(`delayedAckCycles does not reproduce — stored ${evidence.delayedAckCycles}, fresh ${fresh.delayedAckCycles}`)
+  if (fresh.delayedReloadCycles !== evidence.delayedReloadCycles)
+    reasons.push(`delayedReloadCycles does not reproduce — stored ${evidence.delayedReloadCycles}, fresh ${fresh.delayedReloadCycles}`)
 
   for (let si = 0; si < fresh.steps.length; si++) {
     const fs = fresh.steps[si], es = evidence.steps[si]
@@ -1370,6 +1391,8 @@ export function columnTiledMvm(
   mode: OverflowMode = 'wrap',
   opts: { id?: string; at?: string } = {},
 ): ColumnTiledMvmEvidence {
+  if (typeof mode !== 'string' || !['wrap', 'saturate'].includes(mode))
+    throw new Error(`overflow mode must be 'wrap' or 'saturate' (got ${String(mode)})`)
   const rows = W.length
   const fullCols = x.length
   assertDim('rows', rows, MAX_ARRAY_ROWS)
@@ -1379,6 +1402,25 @@ export function columnTiledMvm(
     throw new Error(`columnTiledMvm: tileCols (${tileCols}) must not exceed fullCols (${fullCols})`)
   if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at)))
     throw new Error(`invalid timestamp "${opts.at}"`)
+
+  // Validate W: rectangular, correct column count, all INT8.
+  for (let i = 0; i < rows; i++) {
+    if (!Array.isArray(W[i]))
+      throw new Error(`columnTiledMvm: W[${i}] is not an array`)
+    if (W[i].length !== fullCols)
+      throw new Error(`columnTiledMvm: W[${i}] has ${W[i].length} columns but x has ${fullCols} elements`)
+    for (let j = 0; j < fullCols; j++) {
+      const v = W[i][j]
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < INT8_MIN || v > INT8_MAX)
+        throw new Error(`columnTiledMvm: W[${i}][${j}] must be a signed INT8 integer in [${INT8_MIN}, ${INT8_MAX}] (got ${String(v)})`)
+    }
+  }
+  // Validate x: all INT8.
+  for (let j = 0; j < fullCols; j++) {
+    const v = x[j]
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < INT8_MIN || v > INT8_MAX)
+      throw new Error(`columnTiledMvm: x[${j}] must be a signed INT8 integer in [${INT8_MIN}, ${INT8_MAX}] (got ${String(v)})`)
+  }
 
   // Deep-copy inputs — stored in evidence for independent reproduction.
   const frozenW = W.map(row => [...row])
@@ -1603,7 +1645,8 @@ export function reproduceColumnTiledMvmEvidence(
   for (let ti = 0; ti < fresh.tiles.length; ti++) {
     const ft = fresh.tiles[ti], et = evidence.tiles[ti]
     if (!et) { reasons.push(`tile ${ti} missing from stored evidence`); break }
-    for (let ri = 0; ri < ft.tileCols && ri < et.partialAcc.length; ri++) {
+    // Iterate over rows (not tileCols) — partialAcc has one entry per output row.
+    for (let ri = 0; ri < fresh.rows; ri++) {
       if (ft.partialAcc[ri] !== et.partialAcc[ri]) {
         reasons.push(`tile ${ti} row ${ri} partialAcc does not reproduce — altered after recording`); break
       }

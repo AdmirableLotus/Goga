@@ -1169,6 +1169,8 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
       mode: e.pipelineEvidence.mode,
       rows: e.pipelineEvidence.rows,
       cols: e.pipelineEvidence.cols,
+      delayedAckCycles: e.pipelineEvidence.delayedAckCycles,
+      delayedReloadCycles: e.pipelineEvidence.delayedReloadCycles,
       allMatch: e.pipelineEvidence.allMatch,
       totalCycles: e.pipelineEvidence.totalCycles,
       minIdleCycles: e.pipelineEvidence.minIdleCycles,
@@ -1386,12 +1388,19 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     reasons.push(`acceleratorRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
-  // CP-057: independently re-run column-tiled MVM evidence using the stored W and x.
+  // CP-057: independently regenerate the column-tiled seed matrix and re-run evidence.
+  // Uses the same deterministic seed (0xC057_0001) as buildHardwareEvidence.
+  // This rejects substituted evidence even when its fingerprints have been recomputed.
   try {
+    const colTiledRows = 4, colTiledFullCols = 8, colTiledTileCols = 4
+    const colTiledRng = (() => { let s = 0xC057_0001 >>> 0; return () => { s = (s + 0x6D2B79F5) | 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296 } })()
+    const ri8c = () => -128 + Math.floor(colTiledRng() * 256)
+    const freshColW = Array.from({ length: colTiledRows }, () => Array.from({ length: colTiledFullCols }, ri8c))
+    const freshColX = Array.from({ length: colTiledFullCols }, ri8c)
     const colTileResult = reproduceColumnTiledMvmEvidence(
       e.columnTiledMvmEvidence,
-      e.columnTiledMvmEvidence.W,
-      e.columnTiledMvmEvidence.x,
+      freshColW,
+      freshColX,
     )
     if (!colTileResult.reproducible) {
       for (const r of colTileResult.reasons) reasons.push(`columnTiledMvmEvidence: ${r}`)
