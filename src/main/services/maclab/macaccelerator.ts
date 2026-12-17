@@ -735,11 +735,18 @@ export function runPipelineSequence(
     prevDoneCycle = completionCycle
 
     // ── SW model execution (persistent state) ──────────────────────────────
-    // Reset controller and output signal between runs (mirrors RTL ack→reload path).
-    if (ri > 0) state = acceleratorReset(state)
-    state = acceleratorLoad(state, run.W)
-    state = acceleratorLoadActivations(state, run.x)
-    state = acceleratorRun(state)
+    // After ack all rows are cleared but the controller remains in DONE.
+    // acceleratorReloadAndRun enforces the correct guard (throws if any outputValid
+    // is still set) then resets the controller to IDLE before loading — mirroring
+    // the RTL ack→IDLE→LOADING path without bypassing the DONE→IDLE transition.
+    // Run 0 starts from a freshly created accelerator (already in IDLE).
+    if (ri === 0) {
+      state = acceleratorLoad(state, run.W)
+      state = acceleratorLoadActivations(state, run.x)
+      state = acceleratorRun(state)
+    } else {
+      state = acceleratorReloadAndRun(state, run.W, run.x)
+    }
 
     const finalAcc = state.controller.arrayState.map(r => r.acc)
     const referenceAcc = bigIntRef(run.W, run.x, mode)

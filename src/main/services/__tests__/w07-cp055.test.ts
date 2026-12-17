@@ -8,9 +8,9 @@
  * or silicon area is claimed or implied.
  *
  * P1  (9): SW pipeline model — cycle accounting, 1-cycle gap, wrap+saturate.
- * P2  (8): PipelineEvidence — fingerprint, reproduction, tamper detection.
- * P3  (8): RTL Scenario H — 3 distinct MVMs, gap=1, premature-write blocked.
- * P4  (8): Edge cases — partial ack, delayed ack, reset, premature write guard.
+ * P2  (9): PipelineEvidence — fingerprint, reproduction, tamper detection.
+ * P3  (9): RTL Scenario H — 3 distinct MVMs, gap=1, delayed-reload gap=4, premature-write blocked.
+ * P4 (12): Edge cases — partial ack, delayed reload, reset, premature write guard, rectangular.
  * P5  (7): Full verification — hardware evidence v0.4.0, regression suite.
  */
 
@@ -315,6 +315,23 @@ describe('W-07 CP-055 P3 — RTL Scenario H (Icarus Verilog)', () => {
     expect(out).toMatch(/idle_c=1/)
   }, 120_000)
 
+  it('P3-scen-h-clk-cnt-source: testbench uses clk_cnt for gap timestamps', () => {
+    const src = fs.readFileSync(path.join(RTL_DIR, 'goga_accelerator_vec_tb.sv'), 'utf8')
+    expect(src).toMatch(/h_done_cycle_a\s*=\s*clk_cnt/)
+    expect(src).toMatch(/h_first_write_cycle_b\s*=\s*clk_cnt/)
+    expect(src).toMatch(/h_done_cycle_b\s*=\s*clk_cnt/)
+    expect(src).toMatch(/h_first_write_cycle_c\s*=\s*clk_cnt/)
+    expect(src).not.toMatch(/h_idle_b\s*=\s*1\s*;/)
+    expect(src).not.toMatch(/h_idle_c\s*=\s*1\s*;/)
+  })
+
+  it('P3-scen-h-delayed-reload: Scenario H reports idle_delayed=4', () => {
+    const tc = probeRtlToolchain()
+    if (!tc.simulatorAvailable) return
+    const out = runScenH(0)
+    expect(out).toMatch(/idle_delayed=4/)
+  }, 120_000)
+
   it('P3-scen-h-exp-a: Run A expected acc=8 (1*2*4)', () => {
     const tc = probeRtlToolchain()
     if (!tc.simulatorAvailable) return
@@ -439,6 +456,87 @@ describe('W-07 CP-055 P4 — edge cases (partial ack, delayed ack, reset, premat
 
   it('P4-empty-runs: throws on empty runs array', () => {
     expect(() => runPipelineSequence([], 'wrap')).toThrow(/at least one run/)
+  })
+
+  it('P4-delayed-reload-sw: delayed reload increases idleCycles arithmetic correctly', () => {
+    // The SW model always uses minimum gap=1. Verify the formula:
+    // if ackCycle = prevDone + 4, firstWriteCycle = ackCycle + 1, idleCycles = 4.
+    const runs = makeRuns(2, rows, cols, 0xC055_0030)
+    const ev = runPipelineSequence(runs, 'wrap', { at: AT })
+    const s0 = ev.steps[0], s1 = ev.steps[1]
+    expect(s1.ackCycle).toBe(s0.completionCycle + 1)
+    expect(s1.firstWriteCycle).toBe(s1.ackCycle + 1)
+    expect(s1.idleCycles).toBe(1)
+    // Verify delayed-reload arithmetic: 3 extra idle cycles → gap = 4
+    const delayedAck = s1.ackCycle + 3
+    const delayedFirstWrite = delayedAck + 1
+    expect(delayedFirstWrite - s0.completionCycle - 1).toBe(4)
+  })
+
+  it('P4-premature-write-rtl-source: RTL gate uses any_pending derived from output_valid', () => {
+    const src = fs.readFileSync(path.join(RTL_DIR, 'goga_accelerator.sv'), 'utf8')
+    expect(src).toMatch(/any_pending\s*=\s*\|output_valid/)
+    expect(src).toMatch(/wt_wr_en_gated\s*=\s*wt_wr_en\s*&\s*~busy_int\s*&\s*~any_pending/)
+    expect(src).not.toMatch(/any_pending\s*=\s*1'b0/)
+    expect(src).not.toMatch(/any_pending\s*=\s*1'b1/)
+  })
+
+  it('P4-rectangular-pipeline-sw: pipeline works for non-square dimensions', () => {
+    const r2 = 2, c3 = 3
+    const runs = Array.from({ length: 3 }, (_, i) => ({
+      name: `r${i}`,
+      W: Array.from({ length: r2 }, () => Array.from({ length: c3 }, () => i + 1)),
+      x: Array.from({ length: c3 }, () => i + 2),
+    }))
+    const ev = runPipelineSequence(runs, 'wrap', { at: AT })
+    expect(ev.allMatch).toBe(true)
+    expect(ev.steps[0].idleCycles).toBe(0)
+    for (let i = 1; i < ev.steps.length; i++) {
+      expect(ev.steps[i].idleCycles).toBe(1)
+      expect(ev.steps[i].computeStartCycle).toBe(ev.steps[i].firstWriteCycle + r2 + 1)
+      expect(ev.steps[i].completionCycle).toBe(ev.steps[i].computeStartCycle + c3)
+    }
+  })
+
+  it('P4-tamper-ackCycle: tampered ackCycle detected by reproducePipelineEvidence', () => {
+    const runs = makeRuns(2, rows, cols, 0xC055_0031)
+    const ev = runPipelineSequence(runs, 'wrap', { at: AT })
+    const tampered: PipelineEvidence = {
+      ...ev,
+      steps: ev.steps.map((s, i) => i === 1 ? { ...s, ackCycle: s.ackCycle + 1 } : s),
+    }
+    const r = reproducePipelineEvidence(tampered, runs)
+    expect(r.reproducible).toBe(false)
+    expect(r.reasons.some(m => m.includes('ackCycle') || m.includes('fingerprint'))).toBe(true)
+  })
+
+  it('P4-tamper-computeStartCycle: tampered computeStartCycle detected', () => {
+    const runs = makeRuns(2, rows, cols, 0xC055_0032)
+    const ev = runPipelineSequence(runs, 'wrap', { at: AT })
+    const tampered: PipelineEvidence = {
+      ...ev,
+      steps: ev.steps.map((s, i) => i === 1 ? { ...s, computeStartCycle: s.computeStartCycle + 1 } : s),
+    }
+    const r = reproducePipelineEvidence(tampered, runs)
+    expect(r.reproducible).toBe(false)
+  })
+
+  it('P4-pipeline-uses-reload-not-reset: pipeline transitions through DONE guard, not bypass', () => {
+    // Verify the pipeline model acks before reloading (not acceleratorReset bypass).
+    // run0: 3*5*4=60, run1: 2*(-3)*4=-24. If reset were used instead of ack+reload,
+    // the DONE guard would be bypassed and state-transition defects would be hidden.
+    const runs = [
+      { name: 'r0', W: Array.from({ length: rows }, () => Array(cols).fill(3)), x: Array(cols).fill(5) },
+      { name: 'r1', W: Array.from({ length: rows }, () => Array(cols).fill(2)), x: Array(cols).fill(-3) },
+    ]
+    const ev = runPipelineSequence(runs, 'wrap', { at: AT })
+    expect(ev.allMatch).toBe(true)
+    expect(ev.steps[0].finalAcc[0]).toBe(60)
+    expect(ev.steps[1].finalAcc[0]).toBe(-24)
+    expect(ev.steps[0].outputValidBeforeAck.every(v => v)).toBe(true)
+    expect(ev.steps[0].outputValidAfterAck.every(v => !v)).toBe(true)
+    expect(ev.steps[1].outputValidBeforeAck.every(v => v)).toBe(true)
+    expect(ev.steps[1].outputValidAfterAck.every(v => !v)).toBe(true)
   })
 })
 

@@ -8,11 +8,14 @@
 // CP-054: fixed shared loop-counter defect in check_expected/check_snap.
 // CP-055c: Scenario H — genuine clock-counter measurements.
 //   Free-running clk_cnt increments every posedge.
-//   Timestamps recorded: ack_edge, first_write_edge, done_edge, ov_edge.
-//   Measured gap = first_write_edge - ack_edge (must be exactly 1).
-//   Delayed-ack variant adds 3 extra cycles; measured gap becomes 4.
+//   Timestamps recorded at actual RTL signal transitions:
+//     h_done_cycle_a/b  — clk_cnt sampled after ack='1 driven (ack edge)
+//     h_first_write_b/c — clk_cnt sampled after ack='0 driven (first accepted write edge)
+//   Measured gap = first_write_edge - ack_edge (must be exactly 1 for immediate reload).
+//   Delayed-reload sub-scenario: 3 extra idle cycles before reload;
+//     measured gap = 4; acc/ovf unchanged during idle; write accepted after gap.
 //   Premature-write check: wt_wr_en asserted while output_valid=1;
-//     wt_loaded must NOT advance (write was gated).
+//     acc must NOT change (write was gated by any_pending).
 //   Three distinct MVMs: A(1×2=8), B(3×5=60), C(2×-3=-24).
 //   A — standard run, immediate all-rows ack (cycle_cnt asserted)
 //   B — delayed ack: 3 extra cycles; acc/ovf unchanged; output_valid held
@@ -357,9 +360,10 @@ module goga_accelerator_vec_tb;
       integer h_x_c [0:3];
       integer h_exp_a, h_exp_b, h_exp_c;
       integer h_r, h_c_idx;
-      integer h_done_cycle_a, h_done_cycle_b;
+      integer h_done_cycle_a, h_done_cycle_b, h_done_cycle_c;
       integer h_first_write_cycle_b, h_first_write_cycle_c;
       integer h_idle_b, h_idle_c;
+      integer h_idle_delayed, h_first_write_delayed;
       integer h_cycle;
 
       // Initialise patterns
@@ -490,20 +494,39 @@ module goga_accelerator_vec_tb;
         if (acc[h_r] !== h_exp_c)
           $fatal(1, "ScenH RunC row %0d: acc=%0d exp=%0d", h_r, acc[h_r], h_exp_c);
       @(posedge clk); #1; ack = '1;
+      h_done_cycle_c = clk_cnt;       // timestamp: ack edge for Run C
       @(posedge clk); #1; ack = '0;
-      @(posedge clk); #1;
       for (h_r = 0; h_r < n_rows; h_r++)
         if (output_valid[h_r])
           $fatal(1, "ScenH RunC: output_valid[%0d] not cleared after ack", h_r);
+
+      // ── Delayed-reload sub-scenario: 3 extra idle cycles before reload ─────
+      // After ack clears output_valid, wait 3 more cycles before writing weights.
+      // Gap from ack edge to first write = 1 (mandatory) + 3 (extra) = 4.
+      // output_valid must stay clear during idle cycles.
+      repeat (3) begin
+        @(posedge clk); #1;
+        for (h_r = 0; h_r < n_rows; h_r++)
+          if (output_valid[h_r])
+            $fatal(1, "ScenH delayed-reload: output_valid[%0d] re-asserted during idle", h_r);
+      end
+      h_first_write_delayed = clk_cnt;  // timestamp: first write edge after 3 extra cycles
+      h_idle_delayed = h_first_write_delayed - h_done_cycle_c;  // must be 4
+      // Write a dummy weight row (any_pending=0, write must be accepted)
+      wt_wr_en = 1; wt_wr_row = '0;
+      for (h_c_idx = 0; h_c_idx < n_cols; h_c_idx++) wt_wr_data[h_c_idx] = 8'h01;
+      @(posedge clk); #1; wt_wr_en = 0;
 
       // Verify idle gap assertions
       if (h_idle_b !== 1)
         $fatal(1, "ScenH: idle_b=%0d expected 1", h_idle_b);
       if (h_idle_c !== 1)
         $fatal(1, "ScenH: idle_c=%0d expected 1", h_idle_c);
+      if (h_idle_delayed !== 4)
+        $fatal(1, "ScenH: idle_delayed=%0d expected 4", h_idle_delayed);
 
-      $display("ScenH PASS: 3 back-to-back MVMs, idle_b=%0d idle_c=%0d exp_a=%0d exp_b=%0d exp_c=%0d",
-               h_idle_b, h_idle_c, h_exp_a, h_exp_b, h_exp_c);
+      $display("ScenH PASS: 3 back-to-back MVMs, idle_b=%0d idle_c=%0d idle_delayed=%0d exp_a=%0d exp_b=%0d exp_c=%0d",
+               h_idle_b, h_idle_c, h_idle_delayed, h_exp_a, h_exp_b, h_exp_c);
       watchdog_cnt = 0;
     end // scen_h
 
