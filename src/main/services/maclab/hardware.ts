@@ -40,7 +40,7 @@ import {
   type RowColPersistentMvmEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.11.0'
+export const HARDWARE_HARNESS_VERSION = '0.12.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -903,8 +903,12 @@ export interface AccRetainScenIIResult {
   output: string
   blocker: string | null
   failureKind: RtlSimFailureKind
-  /** Scenarios verified: II-A (reset mid-run), II-B (retain across reset), II-C (normal after reset). */
+  /** Scenarios verified: II-A through II-D. */
   scenariosPassed: string[]
+  /** Number of unique PASS tokens found — must equal scenariosPassed.length. */
+  scenariosCount: number
+  /** SHA-256 of the testbench source file used for this run. */
+  tbSourceHash: string
 }
 
 /**
@@ -918,9 +922,12 @@ export interface AccRetainScenIIResult {
 export function runRtlAccRetainScenIIComparison(
   rtlDir: string = path.join(__dirname, 'rtl'),
 ): AccRetainScenIIResult {
+  const tbPath = path.join(rtlDir, 'scen_ii_reset_tb.sv')
+  let tbSourceHash = '(not found)'
+  try { tbSourceHash = crypto.createHash('sha256').update(fs.readFileSync(tbPath, 'utf8')).digest('hex') } catch { /* best effort */ }
   const noSim: AccRetainScenIIResult = {
     ran: false, passed: false, output: '', blocker: '', failureKind: 'toolchain-missing',
-    scenariosPassed: [],
+    scenariosPassed: [], scenariosCount: 0, tbSourceHash,
   }
   const tc = probeRtlToolchain()
   if (!tc.simulatorAvailable) return { ...noSim, blocker: tc.blockerMessage }
@@ -955,14 +962,19 @@ export function runRtlAccRetainScenIIComparison(
     if (/PASS II-A/i.test(sim)) scenariosPassed.push('II-A')
     if (/PASS II-B/i.test(sim)) scenariosPassed.push('II-B')
     if (/PASS II-C/i.test(sim)) scenariosPassed.push('II-C')
+    if (/PASS II-D/i.test(sim)) scenariosPassed.push('II-D')
+    // Count unique PASS tokens (reject duplicates)
+    const passTokens = (sim.match(/PASS II-[A-Z]/gi) ?? []).map(t => t.toUpperCase())
+    const uniqueTokens = new Set(passTokens)
+    const scenariosCount = uniqueTokens.size
     const allPass = /PASS: SCEN_II_RESET all scenarios passed/i.test(sim)
-    if (!hasComplete || hasFail || !allPass) {
+    if (!hasComplete || hasFail || !allPass || scenariosCount !== 4) {
       return { ran: true, passed: false, output: sim.trim(),
-        blocker: 'RTL acc_retain scen-II testbench did not report all scenarios passed',
-        failureKind: 'runtime-error', scenariosPassed }
+        blocker: `RTL acc_retain scen-II testbench did not report all scenarios passed (unique tokens: ${scenariosCount})`,
+        failureKind: 'runtime-error', scenariosPassed, scenariosCount, tbSourceHash }
     }
     return { ran: true, passed: true, output: sim.trim(), blocker: null,
-      failureKind: null, scenariosPassed }
+      failureKind: null, scenariosPassed, scenariosCount, tbSourceHash }
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
   }
@@ -978,6 +990,10 @@ export interface AccRetainRtlResult {
   failureKind: RtlSimFailureKind
   /** Scenarios verified: I-A (two-tile), I-B (standalone), I-C (three-tile). */
   scenariosPassed: string[]
+  /** Number of unique PASS tokens found — must equal scenariosPassed.length. */
+  scenariosCount: number
+  /** SHA-256 of the testbench source file used for this run. */
+  tbSourceHash: string
 }
 
 /**
@@ -990,9 +1006,12 @@ export interface AccRetainRtlResult {
 export function runRtlAccRetainComparison(
   rtlDir: string = path.join(__dirname, 'rtl'),
 ): AccRetainRtlResult {
+  const tbPath = path.join(rtlDir, 'scen_i_retain_tb.sv')
+  let tbSourceHash = '(not found)'
+  try { tbSourceHash = crypto.createHash('sha256').update(fs.readFileSync(tbPath, 'utf8')).digest('hex') } catch { /* best effort */ }
   const noSim: AccRetainRtlResult = {
     ran: false, passed: false, output: '', blocker: '', failureKind: 'toolchain-missing',
-    scenariosPassed: [],
+    scenariosPassed: [], scenariosCount: 0, tbSourceHash,
   }
   const tc = probeRtlToolchain()
   if (!tc.simulatorAvailable) return { ...noSim, blocker: tc.blockerMessage }
@@ -1027,14 +1046,18 @@ export function runRtlAccRetainComparison(
     if (/PASS I-A/i.test(sim)) scenariosPassed.push('I-A')
     if (/PASS I-B/i.test(sim)) scenariosPassed.push('I-B')
     if (/PASS I-C/i.test(sim)) scenariosPassed.push('I-C')
+    // Count unique PASS tokens (reject duplicates)
+    const passTokens = (sim.match(/PASS I-[A-Z]/gi) ?? []).map(t => t.toUpperCase())
+    const uniqueTokens = new Set(passTokens)
+    const scenariosCount = uniqueTokens.size
     const allPass = /PASS: SCEN_I_RETAIN all scenarios passed/i.test(sim)
-    if (!hasComplete || hasFail || !allPass) {
+    if (!hasComplete || hasFail || !allPass || scenariosCount !== 3) {
       return { ran: true, passed: false, output: sim.trim(),
-        blocker: 'RTL acc_retain testbench did not report all scenarios passed',
-        failureKind: 'runtime-error', scenariosPassed }
+        blocker: `RTL acc_retain testbench did not report all scenarios passed (unique tokens: ${scenariosCount})`,
+        failureKind: 'runtime-error', scenariosPassed, scenariosCount, tbSourceHash }
     }
     return { ran: true, passed: true, output: sim.trim(), blocker: null,
-      failureKind: null, scenariosPassed }
+      failureKind: null, scenariosPassed, scenariosCount, tbSourceHash }
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
   }
@@ -1207,20 +1230,30 @@ export function buildHardwareEvidence(opts: {
     rowColPersistentMvmEvidence,
     accRetainRtlEvidence: opts.runSimulation
       ? runRtlAccRetainComparison(rtlDir)
-      : {
-          ran: false, passed: false, output: '',
-          blocker: toolchain.simulatorAvailable ? 'runSimulation not requested' : toolchain.blockerMessage,
-          failureKind: toolchain.simulatorAvailable ? null : 'toolchain-missing',
-          scenariosPassed: [],
-        },
+      : (() => {
+          const tbPath = path.join(rtlDir, 'scen_i_retain_tb.sv')
+          let tbSourceHash = '(not found)'
+          try { tbSourceHash = crypto.createHash('sha256').update(fs.readFileSync(tbPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+          return {
+            ran: false, passed: false, output: '',
+            blocker: toolchain.simulatorAvailable ? 'runSimulation not requested' : toolchain.blockerMessage,
+            failureKind: toolchain.simulatorAvailable ? null : 'toolchain-missing',
+            scenariosPassed: [], scenariosCount: 0, tbSourceHash,
+          }
+        })(),
     accRetainScenIIEvidence: opts.runSimulation
       ? runRtlAccRetainScenIIComparison(rtlDir)
-      : {
-          ran: false, passed: false, output: '',
-          blocker: toolchain.simulatorAvailable ? 'runSimulation not requested' : toolchain.blockerMessage,
-          failureKind: toolchain.simulatorAvailable ? null : 'toolchain-missing',
-          scenariosPassed: [],
-        },
+      : (() => {
+          const tbPath = path.join(rtlDir, 'scen_ii_reset_tb.sv')
+          let tbSourceHash = '(not found)'
+          try { tbSourceHash = crypto.createHash('sha256').update(fs.readFileSync(tbPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+          return {
+            ran: false, passed: false, output: '',
+            blocker: toolchain.simulatorAvailable ? 'runSimulation not requested' : toolchain.blockerMessage,
+            failureKind: toolchain.simulatorAvailable ? null : 'toolchain-missing',
+            scenariosPassed: [], scenariosCount: 0, tbSourceHash,
+          }
+        })(),
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -1390,14 +1423,18 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
       fullAcc: e.rowColPersistentMvmEvidence.fullAcc,
       fullReferenceAcc: e.rowColPersistentMvmEvidence.fullReferenceAcc,
     },
-    // CP-061: bind acc_retain RTL evidence.
+    // CP-061/CP-063: bind acc_retain RTL evidence.
     accRetainRtlRan: e.accRetainRtlEvidence.ran,
     accRetainRtlPassed: e.accRetainRtlEvidence.passed,
     accRetainRtlScenariosPassed: e.accRetainRtlEvidence.scenariosPassed,
-    // CP-062: bind acc_retain Scenario II RTL evidence.
+    accRetainRtlScenariosCount: e.accRetainRtlEvidence.scenariosCount,
+    accRetainRtlTbSourceHash: e.accRetainRtlEvidence.tbSourceHash,
+    // CP-062/CP-063: bind acc_retain Scenario II RTL evidence.
     accRetainScenIIRan: e.accRetainScenIIEvidence.ran,
     accRetainScenIIPassed: e.accRetainScenIIEvidence.passed,
     accRetainScenIIScenariosPassed: e.accRetainScenIIEvidence.scenariosPassed,
+    accRetainScenIIScenariosCount: e.accRetainScenIIEvidence.scenariosCount,
+    accRetainScenIITbSourceHash: e.accRetainScenIIEvidence.tbSourceHash,
     // CP-059: bind persistent column-tiled MVM evidence.
     persistentColTiledMvmEvidenceContent: {
       modelVersion: e.persistentColTiledMvmEvidence.modelVersion,
@@ -1695,7 +1732,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     reasons.push(`columnTiledMvmEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
-  // CP-061: verify accRetainRtlEvidence — fabrication guard only.
+  // CP-061/CP-063: verify accRetainRtlEvidence — fabrication guard only.
   try {
     if (e.accRetainRtlEvidence.ran) {
       const freshRetain = runRtlAccRetainComparison()
@@ -1703,6 +1740,8 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
         reasons.push('accRetainRtlEvidence.ran does not reproduce — evidence was altered after recording')
       if (freshRetain.passed !== e.accRetainRtlEvidence.passed)
         reasons.push('accRetainRtlEvidence.passed does not reproduce — evidence was altered after recording')
+      if (freshRetain.scenariosCount !== e.accRetainRtlEvidence.scenariosCount)
+        reasons.push('accRetainRtlEvidence.scenariosCount does not reproduce — evidence was altered after recording')
     } else {
       if (e.accRetainRtlEvidence.passed)
         reasons.push('accRetainRtlEvidence.passed=true but ran=false — fabricated result')
@@ -1711,7 +1750,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     reasons.push(`accRetainRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
-  // CP-062: verify accRetainScenIIEvidence — fabrication guard only.
+  // CP-062/CP-063: verify accRetainScenIIEvidence — fabrication guard only.
   try {
     if (e.accRetainScenIIEvidence.ran) {
       const freshII = runRtlAccRetainScenIIComparison()
@@ -1719,6 +1758,8 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
         reasons.push('accRetainScenIIEvidence.ran does not reproduce — evidence was altered after recording')
       if (freshII.passed !== e.accRetainScenIIEvidence.passed)
         reasons.push('accRetainScenIIEvidence.passed does not reproduce — evidence was altered after recording')
+      if (freshII.scenariosCount !== e.accRetainScenIIEvidence.scenariosCount)
+        reasons.push('accRetainScenIIEvidence.scenariosCount does not reproduce — evidence was altered after recording')
     } else {
       if (e.accRetainScenIIEvidence.passed)
         reasons.push('accRetainScenIIEvidence.passed=true but ran=false — fabricated result')

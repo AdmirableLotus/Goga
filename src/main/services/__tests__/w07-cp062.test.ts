@@ -58,18 +58,19 @@ describe('W-07 CP-062 P1 — RTL acc_retain scen-II harness structure', () => {
     }
   })
 
-  it('P1-scenarios-passed-subset: scenariosPassed only contains II-A, II-B, II-C', () => {
+  it('P1-scenarios-passed-subset: scenariosPassed only contains II-A, II-B, II-C, II-D', () => {
     const r = runRtlAccRetainScenIIComparison()
-    const valid = new Set(['II-A', 'II-B', 'II-C'])
+    const valid = new Set(['II-A', 'II-B', 'II-C', 'II-D'])
     for (const s of r.scenariosPassed) expect(valid.has(s)).toBe(true)
   })
 
-  it('P1-passed-implies-all-three-scenarios: if passed then all three scenarios present', () => {
+  it('P1-passed-implies-all-three-scenarios: if passed then all four scenarios present', () => {
     const r = runRtlAccRetainScenIIComparison()
     if (r.passed) {
       expect(r.scenariosPassed).toContain('II-A')
       expect(r.scenariosPassed).toContain('II-B')
       expect(r.scenariosPassed).toContain('II-C')
+      expect(r.scenariosPassed).toContain('II-D')
     }
   })
 
@@ -280,7 +281,7 @@ describe('W-07 CP-062 P3 — evidence integrity and fingerprint binding', () => 
 
 describe('W-07 CP-062 P4 — hardware evidence v0.11.0', () => {
   it('P4-version: HARDWARE_HARNESS_VERSION is 0.11.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.11.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.12.0')
   })
 
   it('P4-scen-ii-in-hw-evidence: accRetainScenIIEvidence present with correct shape', () => {
@@ -329,7 +330,7 @@ describe('W-07 CP-062 P4 — hardware evidence v0.11.0', () => {
 
 describe('W-07 CP-062 P5 — regression', () => {
   it('P5-version-is-0.11.0: HARDWARE_HARNESS_VERSION is exactly 0.11.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.11.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.12.0')
   })
 
   it('P5-persistent-tileCols-gt-fullCols-throws: tileCols > fullCols throws', () => {
