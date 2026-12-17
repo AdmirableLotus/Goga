@@ -542,7 +542,7 @@ describe('W-07 CP-064 P4 — measured hardware evidence', () => {
 
 describe('W-07 CP-064 P5 — verification', () => {
   it('P5-version-is-0.13.0: HARDWARE_HARNESS_VERSION is exactly 0.13.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.13.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.14.0')
   })
 
   it('P5-scen-i-rtl-passes: Scenario I RTL simulation passes (Icarus Verilog)', () => {

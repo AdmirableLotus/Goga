@@ -41,7 +41,7 @@ import {
   type RowColPersistentMvmEvidence, type Combined2dTiledMvmEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.13.0'
+export const HARDWARE_HARNESS_VERSION = '0.14.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -895,6 +895,8 @@ export interface HardwareEvidence {
   accRetainScenIIEvidence: AccRetainScenIIResult
   /** CP-064: combined 2D tiled RTL accelerator evidence with tile-dispatch execution trace. */
   combined2dTiledMvmEvidence: Combined2dTiledMvmEvidence
+  /** CP-065: RTL tile-dispatch controller simulation result. */
+  tileDispatchRtlEvidence: TileDispatchRtlResult
   fingerprint: string
 }
 
@@ -966,14 +968,16 @@ export function runRtlAccRetainScenIIComparison(
     if (/PASS II-B/i.test(sim)) scenariosPassed.push('II-B')
     if (/PASS II-C/i.test(sim)) scenariosPassed.push('II-C')
     if (/PASS II-D/i.test(sim)) scenariosPassed.push('II-D')
-    // Count unique PASS tokens (reject duplicates)
+    // Count unique PASS tokens (reject duplicates and unexpected labels)
     const passTokens = (sim.match(/PASS II-[A-Z]/gi) ?? []).map(t => t.toUpperCase())
+    const allowedScenII = new Set(['PASS II-A', 'PASS II-B', 'PASS II-C', 'PASS II-D'])
+    const hasUnexpectedII = passTokens.some(t => !allowedScenII.has(t))
     const uniqueTokens = new Set(passTokens)
     const scenariosCount = uniqueTokens.size
     const allPass = /PASS: SCEN_II_RESET all scenarios passed/i.test(sim)
-    if (!hasComplete || hasFail || !allPass || scenariosCount !== 4) {
+    if (!hasComplete || hasFail || !allPass || scenariosCount !== 4 || hasUnexpectedII) {
       return { ran: true, passed: false, output: sim.trim(),
-        blocker: `RTL acc_retain scen-II testbench did not report all scenarios passed (unique tokens: ${scenariosCount})`,
+        blocker: `RTL acc_retain scen-II testbench did not report all scenarios passed (unique tokens: ${scenariosCount}, unexpected: ${hasUnexpectedII})`,
         failureKind: 'runtime-error', scenariosPassed, scenariosCount, tbSourceHash }
     }
     return { ran: true, passed: true, output: sim.trim(), blocker: null,
@@ -1049,18 +1053,107 @@ export function runRtlAccRetainComparison(
     if (/PASS I-A/i.test(sim)) scenariosPassed.push('I-A')
     if (/PASS I-B/i.test(sim)) scenariosPassed.push('I-B')
     if (/PASS I-C/i.test(sim)) scenariosPassed.push('I-C')
-    // Count unique PASS tokens (reject duplicates)
+    // Count unique PASS tokens (reject duplicates and unexpected labels)
     const passTokens = (sim.match(/PASS I-[A-Z]/gi) ?? []).map(t => t.toUpperCase())
+    const allowedScenI = new Set(['PASS I-A', 'PASS I-B', 'PASS I-C'])
+    const hasUnexpectedI = passTokens.some(t => !allowedScenI.has(t))
     const uniqueTokens = new Set(passTokens)
     const scenariosCount = uniqueTokens.size
     const allPass = /PASS: SCEN_I_RETAIN all scenarios passed/i.test(sim)
-    if (!hasComplete || hasFail || !allPass || scenariosCount !== 3) {
+    if (!hasComplete || hasFail || !allPass || scenariosCount !== 3 || hasUnexpectedI) {
       return { ran: true, passed: false, output: sim.trim(),
-        blocker: `RTL acc_retain testbench did not report all scenarios passed (unique tokens: ${scenariosCount})`,
+        blocker: `RTL acc_retain testbench did not report all scenarios passed (unique tokens: ${scenariosCount}, unexpected: ${hasUnexpectedI})`,
         failureKind: 'runtime-error', scenariosPassed, scenariosCount, tbSourceHash }
     }
     return { ran: true, passed: true, output: sim.trim(), blocker: null,
       failureKind: null, scenariosPassed, scenariosCount, tbSourceHash }
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+}
+
+// ── CP-065: RTL tile-dispatch simulation ─────────────────────────────────────
+
+export interface TileDispatchRtlResult {
+  ran: boolean
+  passed: boolean
+  output: string
+  blocker: string | null
+  failureKind: RtlSimFailureKind
+  /** Number of test cases passed (TC-A through TC-F). */
+  testsPassed: number
+  /** Total tiles run across all test cases. */
+  tilesRun: number
+  /** SHA-256 of the testbench source file used for this run. */
+  tbSourceHash: string
+}
+
+/**
+ * CP-065: run the RTL tile-dispatch testbench (tile_dispatch_tb.sv).
+ * Verifies 2D tiled MVM on goga_tile_dispatch for 6 matrix sizes.
+ * NEVER fabricates a pass.
+ */
+export function runRtlTileDispatchComparison(
+  rtlDir: string = path.join(__dirname, 'rtl'),
+): TileDispatchRtlResult {
+  const tbPath = path.join(rtlDir, 'tile_dispatch_tb.sv')
+  let tbSourceHash = '(not found)'
+  try { tbSourceHash = crypto.createHash('sha256').update(fs.readFileSync(tbPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+  const noSim: TileDispatchRtlResult = {
+    ran: false, passed: false, output: '', blocker: '', failureKind: 'toolchain-missing',
+    testsPassed: 0, tilesRun: 0, tbSourceHash,
+  }
+  const tc = probeRtlToolchain()
+  if (!tc.simulatorAvailable) return { ...noSim, blocker: tc.blockerMessage }
+  const rtlEnv = buildRtlEnv()
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-tdisp-'))
+  try {
+    const outBin = path.join(tmp, 'tile_dispatch_tb.vvp')
+    const srcFiles = [
+      'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+      'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+      'goga_mac_output.sv', 'goga_accelerator.sv', 'goga_tile_dispatch.sv',
+      'tile_dispatch_tb.sv',
+    ].map(f => path.join(rtlDir, f))
+    try {
+      execFileSync('iverilog', ['-g2012', '-o', outBin, ...srcFiles],
+        { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
+    } catch (err) {
+      return { ...noSim, failureKind: 'compile-error',
+        blocker: `RTL tile-dispatch compile failed: ${err instanceof Error ? err.message : String(err)}` }
+    }
+    let sim: string
+    try {
+      sim = execFileSync('vvp', [outBin],
+        { encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
+    } catch (err: any) {
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: `RTL tile-dispatch simulation error: ${err instanceof Error ? err.message : String(err)}`,
+        output: err?.stdout ?? '' }
+    }
+    const hasFail = /\bFAIL\b/i.test(sim)
+    const hasComplete = /TILE_DISPATCH: complete/i.test(sim)
+    // Parse: "PASS: TILE_DISPATCH N tests, M tiles"
+    const passMatch = sim.match(/PASS:\s*TILE_DISPATCH\s+(\d+)\s+tests,\s*(\d+)\s+tiles/i)
+    if (!passMatch || hasFail || !hasComplete) {
+      return { ran: true, passed: false, output: sim.trim(),
+        blocker: 'RTL tile-dispatch testbench did not report a valid PASS summary',
+        failureKind: 'runtime-error', testsPassed: 0, tilesRun: 0, tbSourceHash }
+    }
+    const testsPassed = Number(passMatch[1])
+    const tilesRun = Number(passMatch[2])
+    // Count individual PASS TC-* tokens and verify no unexpected ones
+    const tcTokens = (sim.match(/PASS TC-[A-Z]/gi) ?? []).map(t => t.toUpperCase())
+    const allowedTc = new Set(['PASS TC-A', 'PASS TC-B', 'PASS TC-C', 'PASS TC-D', 'PASS TC-E', 'PASS TC-F'])
+    const hasUnexpected = tcTokens.some(t => !allowedTc.has(t))
+    const uniqueTc = new Set(tcTokens)
+    if (testsPassed !== 6 || hasUnexpected || uniqueTc.size !== 6) {
+      return { ran: true, passed: false, output: sim.trim(),
+        blocker: `RTL tile-dispatch testbench reported ${testsPassed} tests (expected 6), unexpected: ${hasUnexpected}`,
+        failureKind: 'runtime-error', testsPassed, tilesRun, tbSourceHash }
+    }
+    return { ran: true, passed: true, output: sim.trim(), blocker: null,
+      failureKind: null, testsPassed, tilesRun, tbSourceHash }
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
   }
@@ -1265,6 +1358,19 @@ export function buildHardwareEvidence(opts: {
           }
         })(),
     combined2dTiledMvmEvidence,
+    tileDispatchRtlEvidence: opts.runSimulation
+      ? runRtlTileDispatchComparison(rtlDir)
+      : (() => {
+          const tbPath = path.join(rtlDir, 'tile_dispatch_tb.sv')
+          let tbSourceHash = '(not found)'
+          try { tbSourceHash = crypto.createHash('sha256').update(fs.readFileSync(tbPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+          return {
+            ran: false, passed: false, output: '',
+            blocker: toolchain.simulatorAvailable ? 'runSimulation not requested' : toolchain.blockerMessage,
+            failureKind: toolchain.simulatorAvailable ? null : 'toolchain-missing',
+            testsPassed: 0, tilesRun: 0, tbSourceHash,
+          } as TileDispatchRtlResult
+        })(),
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -1478,6 +1584,12 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
       fullAcc: e.combined2dTiledMvmEvidence.fullAcc,
       fullReferenceAcc: e.combined2dTiledMvmEvidence.fullReferenceAcc,
     },
+    // CP-065: bind tile-dispatch RTL evidence.
+    tileDispatchRtlRan: e.tileDispatchRtlEvidence.ran,
+    tileDispatchRtlPassed: e.tileDispatchRtlEvidence.passed,
+    tileDispatchRtlTestsPassed: e.tileDispatchRtlEvidence.testsPassed,
+    tileDispatchRtlTilesRun: e.tileDispatchRtlEvidence.tilesRun,
+    tileDispatchRtlTbSourceHash: e.tileDispatchRtlEvidence.tbSourceHash,
     // CP-059: bind persistent column-tiled MVM evidence.
     persistentColTiledMvmEvidenceContent: {
       modelVersion: e.persistentColTiledMvmEvidence.modelVersion,
@@ -1809,6 +1921,24 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     }
   } catch (err) {
     reasons.push(`accRetainScenIIEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-065: verify tileDispatchRtlEvidence — fabrication guard.
+  try {
+    if (e.tileDispatchRtlEvidence.ran) {
+      const freshTd = runRtlTileDispatchComparison()
+      if (freshTd.ran !== e.tileDispatchRtlEvidence.ran)
+        reasons.push('tileDispatchRtlEvidence.ran does not reproduce — evidence was altered after recording')
+      if (freshTd.passed !== e.tileDispatchRtlEvidence.passed)
+        reasons.push('tileDispatchRtlEvidence.passed does not reproduce — evidence was altered after recording')
+      if (freshTd.testsPassed !== e.tileDispatchRtlEvidence.testsPassed)
+        reasons.push('tileDispatchRtlEvidence.testsPassed does not reproduce — evidence was altered after recording')
+    } else {
+      if (e.tileDispatchRtlEvidence.passed)
+        reasons.push('tileDispatchRtlEvidence.passed=true but ran=false — fabricated result')
+    }
+  } catch (err) {
+    reasons.push(`tileDispatchRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
   // CP-064: independently regenerate the combined 2D tiled seed matrix and re-run evidence.
