@@ -597,6 +597,324 @@ export function reproduceMultiRunSequence(
   return { reproducible: reasons.length === 0, reasons }
 }
 
+// ── pipeline sequence evidence ──────────────────────────────────────────────────────────────────
+//
+// CP-055: cycle-accurate back-to-back MVM throughput model.
+//
+// RTL buffer-write gate: wt_wr_en_gated = wt_wr_en & ~busy_int & ~any_pending
+// where any_pending = |output_valid.  The ack clears output_valid on the NEXT
+// clock edge, so the earliest a weight write can land is one cycle after ack.
+// This gives a minimum gap of 1 SW-model cycle between done and first accepted
+// weight write.  Zero-gap execution is NOT claimed.
+//
+// Cycle accounting per run (SW model):
+//   ackCycle          — cycle at which all-rows ack is issued (= completionCycle of prev run + 1)
+//   firstWriteCycle   — cycle at which first weight write is accepted (= ackCycle + 1)
+//   computeStartCycle — cycle at which RUNNING begins (= firstWriteCycle + rows)
+//   completionCycle   — cycle at which DONE is reached (= computeStartCycle + cols)
+//   idleCycles        — gap between done of run N and first accepted write of run N+1
+//                       (always >= 1 for runs after the first; 0 for run 0)
+//
+// No hardware latency, throughput, power or silicon area is claimed.
+
+export interface PipelineRunStep {
+  runIndex: number
+  name: string
+  W: number[][]
+  x: number[]
+  finalAcc: number[]
+  referenceAcc: number[]
+  overflowFlags: boolean[]
+  outputValidBeforeAck: boolean[]
+  outputValidAfterAck: boolean[]
+  /** SW-model cycle at which all-rows ack was issued. 0 for run 0 (no prior run). */
+  ackCycle: number
+  /** SW-model cycle at which the first weight write was accepted (ackCycle + 1 for runs > 0). */
+  firstWriteCycle: number
+  /** SW-model cycle at which RUNNING began. */
+  computeStartCycle: number
+  /** SW-model cycle at which DONE was reached. */
+  completionCycle: number
+  /** Idle cycles between done of previous run and first accepted write of this run.
+   *  Always 0 for run 0. Always >= 1 for subsequent runs (RTL 1-cycle minimum gap). */
+  idleCycles: number
+  allRowsMatch: boolean
+}
+
+export interface PipelineEvidence {
+  id: string
+  at: string
+  modelVersion: string
+  mode: OverflowMode
+  rows: number
+  cols: number
+  steps: PipelineRunStep[]
+  allMatch: boolean
+  /** Total SW-model cycles across all runs (sum of per-run completionCycle deltas). */
+  totalCycles: number
+  /** Minimum observed idleCycles across all inter-run gaps (always >= 1). */
+  minIdleCycles: number
+  /** Explicit disclaimer. */
+  note: string
+  /** SHA-256 binding all inputs, outputs, overflow flags, cycle measurements. */
+  sequenceChecksum: string
+  fingerprint: string
+}
+
+const PIPELINE_NOTE =
+  'Software model cycle counts only. ' +
+  'RTL buffer-write gate enforces a minimum 1-cycle gap between ack and first accepted write. ' +
+  'Zero-gap execution is not claimed. ' +
+  'No hardware latency, throughput, power or silicon area is claimed or implied.'
+
+function newPipeId(): string {
+  try { return `macpipe-${crypto.randomUUID()}` } catch { return `macpipe-${Date.now()}` }
+}
+
+/**
+ * Run a sequence of back-to-back MVMs measuring cycle-accurate throughput.
+ * Models the RTL 1-cycle minimum gap between ack and first accepted weight write.
+ * Each run: load W/x, run, record outputs, ack all rows, measure gap, reload.
+ *
+ * No hardware latency, throughput, power or silicon area is claimed.
+ */
+export function runPipelineSequence(
+  runs: Array<{ name: string; W: number[][]; x: number[] }>,
+  mode: OverflowMode = 'wrap',
+  opts: { id?: string; at?: string } = {},
+): PipelineEvidence {
+  if (runs.length === 0) throw new Error('runPipelineSequence: at least one run required')
+  if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at)))
+    throw new Error(`invalid timestamp "${opts.at}"`)
+  const rows = runs[0].W.length
+  const cols = runs[0].x.length
+  assertDim('rows', rows, MAX_ARRAY_ROWS)
+  assertDim('cols', cols, MAX_ARRAY_COLS)
+
+  const MAX_TOTAL_STEPS = 1_000_000
+  let totalSteps = 0
+  for (const r of runs) {
+    if (r.W.length !== rows || r.x.length !== cols)
+      throw new Error(`runPipelineSequence: all runs must have the same dimensions (${rows}×${cols})`)
+    totalSteps += r.W.length * r.x.length
+    if (totalSteps > MAX_TOTAL_STEPS)
+      throw new Error(`runPipelineSequence: aggregate workload ${totalSteps} steps exceeds bound (${MAX_TOTAL_STEPS})`)
+  }
+
+  // Deep-copy inputs.
+  const frozenRuns = runs.map(r => ({ name: r.name, W: r.W.map(row => [...row]), x: [...r.x] }))
+
+  const steps: PipelineRunStep[] = []
+  // globalCycle tracks the absolute SW-model cycle counter across all runs.
+  // Run 0 starts at cycle 0.
+  let globalCycle = 0
+  let prevDoneCycle = -1  // -1 = no previous run
+
+  for (let ri = 0; ri < frozenRuns.length; ri++) {
+    const run = frozenRuns[ri]
+
+    // ── ack phase ──────────────────────────────────────────────────────────
+    // For run 0 there is no prior run; ackCycle = 0, idleCycles = 0.
+    // For run N>0: ack is issued one cycle after the previous run's done.
+    //   ackCycle = prevDoneCycle + 1
+    //   firstWriteCycle = ackCycle + 1  (RTL gate: write blocked until ack clears output_valid)
+    //   idleCycles = firstWriteCycle - prevDoneCycle - 1 = 1 (minimum)
+    const ackCycle = ri === 0 ? 0 : prevDoneCycle + 1
+    const firstWriteCycle = ri === 0 ? 0 : ackCycle + 1
+    const idleCycles = ri === 0 ? 0 : firstWriteCycle - prevDoneCycle - 1  // always 1
+
+    // Advance globalCycle to firstWriteCycle.
+    globalCycle = firstWriteCycle
+
+    // ── load phase ─────────────────────────────────────────────────────────
+    // rows weight-write cycles + 1 activation-write cycle
+    const computeStartCycle = firstWriteCycle + rows + 1
+    globalCycle = computeStartCycle
+
+    // ── compute phase ──────────────────────────────────────────────────────
+    // cols compute cycles → done
+    const completionCycle = computeStartCycle + cols
+    globalCycle = completionCycle
+    prevDoneCycle = completionCycle
+
+    // ── SW model execution ─────────────────────────────────────────────────
+    let state = createAccelerator(rows, cols, mode)
+    state = acceleratorLoad(state, run.W)
+    state = acceleratorLoadActivations(state, run.x)
+    state = acceleratorRun(state)
+
+    const finalAcc = state.controller.arrayState.map(r => r.acc)
+    const referenceAcc = bigIntRef(run.W, run.x, mode)
+    const overflowFlags = state.controller.arrayState.map(r => r.overflow)
+    const outputValidBeforeAck = [...state.outputSignal.outputValid]
+    state = acceleratorAck(state)
+    const outputValidAfterAck = [...state.outputSignal.outputValid]
+
+    let allRowsMatch = true
+    for (let i = 0; i < rows; i++) {
+      if (finalAcc[i] !== referenceAcc[i]) { allRowsMatch = false; break }
+    }
+
+    steps.push({
+      runIndex: ri,
+      name: run.name,
+      W: run.W,
+      x: run.x,
+      finalAcc,
+      referenceAcc,
+      overflowFlags,
+      outputValidBeforeAck,
+      outputValidAfterAck,
+      ackCycle,
+      firstWriteCycle,
+      computeStartCycle,
+      completionCycle,
+      idleCycles,
+      allRowsMatch,
+    })
+  }
+
+  const allMatch = steps.every(s => s.allRowsMatch)
+  const totalCycles = steps.length > 0 ? steps[steps.length - 1].completionCycle : 0
+  const interRunSteps = steps.slice(1)
+  const minIdleCycles = interRunSteps.length > 0
+    ? Math.min(...interRunSteps.map(s => s.idleCycles))
+    : 0
+
+  const sequenceChecksum = crypto.createHash('sha256').update(JSON.stringify({
+    mode, rows, cols,
+    steps: steps.map(s => ({
+      runIndex: s.runIndex, name: s.name,
+      W: s.W, x: s.x,
+      finalAcc: s.finalAcc, referenceAcc: s.referenceAcc,
+      overflowFlags: s.overflowFlags,
+      outputValidBeforeAck: s.outputValidBeforeAck,
+      outputValidAfterAck: s.outputValidAfterAck,
+      ackCycle: s.ackCycle, firstWriteCycle: s.firstWriteCycle,
+      computeStartCycle: s.computeStartCycle, completionCycle: s.completionCycle,
+      idleCycles: s.idleCycles,
+    })),
+  })).digest('hex')
+
+  const evidence: PipelineEvidence = {
+    id: opts.id?.trim() || newPipeId(),
+    at: (opts.at !== undefined ? new Date(opts.at) : new Date()).toISOString(),
+    modelVersion: ACCELERATOR_MODEL_VERSION,
+    mode, rows, cols, steps, allMatch,
+    totalCycles, minIdleCycles,
+    note: PIPELINE_NOTE,
+    sequenceChecksum,
+    fingerprint: '',
+  }
+  evidence.fingerprint = exactHash({
+    modelVersion: evidence.modelVersion,
+    mode: evidence.mode,
+    rows: evidence.rows,
+    cols: evidence.cols,
+    allMatch: evidence.allMatch,
+    totalCycles: evidence.totalCycles,
+    minIdleCycles: evidence.minIdleCycles,
+    sequenceChecksum: evidence.sequenceChecksum,
+    steps: steps.map(s => ({
+      runIndex: s.runIndex, name: s.name,
+      finalAcc: s.finalAcc, referenceAcc: s.referenceAcc,
+      overflowFlags: s.overflowFlags,
+      outputValidBeforeAck: s.outputValidBeforeAck,
+      outputValidAfterAck: s.outputValidAfterAck,
+      ackCycle: s.ackCycle, firstWriteCycle: s.firstWriteCycle,
+      computeStartCycle: s.computeStartCycle, completionCycle: s.completionCycle,
+      idleCycles: s.idleCycles,
+      allRowsMatch: s.allRowsMatch,
+    })),
+  })
+  return evidence
+}
+
+/**
+ * CP-055: independently reproduce a PipelineEvidence record.
+ * Re-runs the sequence from stored inputs and compares all cycle measurements,
+ * numerical outputs, overflow flags and fingerprint.
+ */
+export function reproducePipelineEvidence(
+  evidence: PipelineEvidence,
+  runs: Array<{ name: string; W: number[][]; x: number[] }>,
+): { reproducible: boolean; reasons: string[] } {
+  const reasons: string[] = []
+
+  // Self-consistency.
+  const recomputedFp = exactHash({
+    modelVersion: evidence.modelVersion,
+    mode: evidence.mode,
+    rows: evidence.rows,
+    cols: evidence.cols,
+    allMatch: evidence.allMatch,
+    totalCycles: evidence.totalCycles,
+    minIdleCycles: evidence.minIdleCycles,
+    sequenceChecksum: evidence.sequenceChecksum,
+    steps: evidence.steps.map(s => ({
+      runIndex: s.runIndex, name: s.name,
+      finalAcc: s.finalAcc, referenceAcc: s.referenceAcc,
+      overflowFlags: s.overflowFlags,
+      outputValidBeforeAck: s.outputValidBeforeAck,
+      outputValidAfterAck: s.outputValidAfterAck,
+      ackCycle: s.ackCycle, firstWriteCycle: s.firstWriteCycle,
+      computeStartCycle: s.computeStartCycle, completionCycle: s.completionCycle,
+      idleCycles: s.idleCycles,
+      allRowsMatch: s.allRowsMatch,
+    })),
+  })
+  if (recomputedFp !== evidence.fingerprint)
+    reasons.push('pipeline evidence does not match its own fingerprint — it was altered after recording')
+
+  let fresh: PipelineEvidence
+  try {
+    fresh = runPipelineSequence(runs, evidence.mode, { at: evidence.at })
+  } catch (err) {
+    reasons.push(`reproducePipelineEvidence: re-run failed: ${err instanceof Error ? err.message : String(err)}`)
+    return { reproducible: false, reasons }
+  }
+
+  if (fresh.fingerprint !== evidence.fingerprint)
+    reasons.push('re-running the pipeline produced a different fingerprint — it does not reproduce')
+  if (fresh.sequenceChecksum !== evidence.sequenceChecksum)
+    reasons.push('sequenceChecksum does not reproduce — output values or cycle measurements were altered after recording')
+  if (fresh.allMatch !== evidence.allMatch)
+    reasons.push('allMatch does not reproduce — altered after recording')
+  if (fresh.totalCycles !== evidence.totalCycles)
+    reasons.push(`totalCycles does not reproduce — stored ${evidence.totalCycles}, fresh ${fresh.totalCycles}`)
+  if (fresh.minIdleCycles !== evidence.minIdleCycles)
+    reasons.push(`minIdleCycles does not reproduce — stored ${evidence.minIdleCycles}, fresh ${fresh.minIdleCycles}`)
+
+  for (let si = 0; si < fresh.steps.length; si++) {
+    const fs = fresh.steps[si], es = evidence.steps[si]
+    if (!es) { reasons.push(`step ${si} missing from stored evidence`); break }
+    for (let ri = 0; ri < fresh.rows; ri++) {
+      if (fs.finalAcc[ri] !== es.finalAcc[ri]) {
+        reasons.push(`step ${si} row ${ri} finalAcc does not reproduce — altered after recording`); break
+      }
+      if (fs.referenceAcc[ri] !== es.referenceAcc[ri]) {
+        reasons.push(`step ${si} row ${ri} referenceAcc does not reproduce — altered after recording`); break
+      }
+      if (fs.overflowFlags[ri] !== es.overflowFlags[ri]) {
+        reasons.push(`step ${si} row ${ri} overflowFlags does not reproduce — altered after recording`); break
+      }
+    }
+    if (fs.ackCycle !== es.ackCycle)
+      reasons.push(`step ${si} ackCycle does not reproduce — altered after recording`)
+    if (fs.firstWriteCycle !== es.firstWriteCycle)
+      reasons.push(`step ${si} firstWriteCycle does not reproduce — altered after recording`)
+    if (fs.computeStartCycle !== es.computeStartCycle)
+      reasons.push(`step ${si} computeStartCycle does not reproduce — altered after recording`)
+    if (fs.completionCycle !== es.completionCycle)
+      reasons.push(`step ${si} completionCycle does not reproduce — altered after recording`)
+    if (fs.idleCycles !== es.idleCycles)
+      reasons.push(`step ${si} idleCycles does not reproduce — altered after recording`)
+    if (reasons.length > 0) break
+  }
+
+  return { reproducible: reasons.length === 0, reasons }
+}
+
 // ── standard accelerator test cases ──────────────────────────────────────────────────────────────
 
 function mulberry32(seed: number): () => number {

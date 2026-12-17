@@ -29,10 +29,11 @@ import {
 import {
   verifyAccelerator, standardAcceleratorCases, computeAcceleratorFingerprint,
   reproduceAccelerator,
-  type AcceleratorReport, type AcceleratorTestCase,
+  runPipelineSequence, reproducePipelineEvidence,
+  type AcceleratorReport, type AcceleratorTestCase, type PipelineEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.3.0'
+export const HARDWARE_HARNESS_VERSION = '0.4.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -868,6 +869,8 @@ export interface HardwareEvidence {
   acceleratorMode: 'wrap' | 'saturate'
   /** CP-046: throughput cycle-formula evidence. */
   throughputEvidence: ThroughputReport
+  /** CP-055: back-to-back MVM pipeline throughput evidence. */
+  pipelineEvidence: PipelineEvidence
   fingerprint: string
 }
 
@@ -946,6 +949,9 @@ export function buildHardwareEvidence(opts: {
     }
   }
 
+  const pipelineRuns = acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x }))
+  const pipelineEvidence = runPipelineSequence(pipelineRuns, acceleratorMode, { at })
+
   const evidence: HardwareEvidence = {
     id: newId(opts.id),
     at,
@@ -990,6 +996,7 @@ export function buildHardwareEvidence(opts: {
         },
     throughputEvidence: buildThroughputReport(acceleratorCases, { at }),
     acceleratorMode,
+    pipelineEvidence,
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -1085,6 +1092,25 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     },
     // CP-054: bind accelerator overflow mode.
     acceleratorMode: e.acceleratorMode,
+    // CP-055: bind pipeline evidence.
+    pipelineEvidenceContent: {
+      modelVersion: e.pipelineEvidence.modelVersion,
+      mode: e.pipelineEvidence.mode,
+      rows: e.pipelineEvidence.rows,
+      cols: e.pipelineEvidence.cols,
+      allMatch: e.pipelineEvidence.allMatch,
+      totalCycles: e.pipelineEvidence.totalCycles,
+      minIdleCycles: e.pipelineEvidence.minIdleCycles,
+      sequenceChecksum: e.pipelineEvidence.sequenceChecksum,
+      steps: e.pipelineEvidence.steps.map(s => ({
+        runIndex: s.runIndex, name: s.name,
+        finalAcc: s.finalAcc, referenceAcc: s.referenceAcc,
+        overflowFlags: s.overflowFlags,
+        ackCycle: s.ackCycle, firstWriteCycle: s.firstWriteCycle,
+        computeStartCycle: s.computeStartCycle, completionCycle: s.completionCycle,
+        idleCycles: s.idleCycles, allRowsMatch: s.allRowsMatch,
+      })),
+    },
     // CP-046: bind throughput evidence.
     throughputEvidenceContent: {
       modelVersion: e.throughputEvidence.modelVersion,
@@ -1287,6 +1313,20 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     }
   } catch (err) {
     reasons.push(`acceleratorRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-055: independently re-run pipeline evidence and compare fingerprints.
+  try {
+    const pipeRuns = standardAcceleratorCases({
+      rows: e.arrayCaseConfig.rows, cols: e.arrayCaseConfig.cols,
+      randomCount: e.arrayCaseConfig.randomCount, seed: e.arrayCaseConfig.seed,
+    }).map(c => ({ name: c.name, W: c.W, x: c.x }))
+    const pipeResult = reproducePipelineEvidence(e.pipelineEvidence, pipeRuns)
+    if (!pipeResult.reproducible) {
+      for (const r of pipeResult.reasons) reasons.push(`pipelineEvidence: ${r}`)
+    }
+  } catch (err) {
+    reasons.push(`pipelineEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
     // CP-046/CP-047: reuse reproduceThroughputReport for throughput evidence check.
