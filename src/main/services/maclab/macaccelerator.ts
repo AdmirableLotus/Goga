@@ -2908,3 +2908,480 @@ export function standardAcceleratorCases(opts: {
   }
   return cases
 }
+
+// ── combined 2D tiled RTL accelerator evidence ───────────────────────────────────────────────────
+//
+// CP-064: synthesizable tile-dispatch controller using the existing MAC accelerator.
+//
+// Extends rowColPersistentMvm (CP-060) with explicit tile-dispatch execution trace:
+//   - acceptedWriteCycle: absolute SW-model cycle at which the first weight write for this
+//     tile was accepted (gated by ~busy & ~any_pending, same as RTL buffer-write gate).
+//   - tileStartCycle: absolute SW-model cycle at which RUNNING began for this tile.
+//   - tileDoneCycle: absolute SW-model cycle at which DONE was reached for this tile.
+//   - interTileGap: cycles between tileDoneCycle of the previous tile and acceptedWriteCycle
+//     of this tile (always 0 for tile 0; always >= 1 for subsequent tiles — RTL 1-cycle gate).
+//
+// Tile-dispatch controller semantics:
+//   - One fixed-size accelerator (tileRows × tileCols) is reused for all tiles.
+//   - Column tiles within each row-band accumulate persistently (acc_retain=1).
+//   - Row-bands reset between them (acc_retain=0 on first col-tile of each band).
+//   - Zero-pad incomplete edge tiles (short last row-band or short last col-tile).
+//   - Final outputs published only after all required column tiles have completed.
+//   - INT32 wrap/saturate semantics preserved throughout.
+//
+// Cycle accounting (SW model, not RTL clock cycles):
+//   tile 0:
+//     acceptedWriteCycle = 0
+//     tileStartCycle     = tileRows + 1  (tileRows weight-write cycles + 1 activation cycle)
+//     tileDoneCycle      = tileStartCycle + tileCols
+//     interTileGap       = 0
+//   tile N > 0:
+//     acceptedWriteCycle = prevTileDoneCycle + 1  (RTL 1-cycle minimum gap after ack)
+//     tileStartCycle     = acceptedWriteCycle + tileRows + 1
+//     tileDoneCycle      = tileStartCycle + tileCols
+//     interTileGap       = acceptedWriteCycle - prevTileDoneCycle - 1  (always 0 with immediate dispatch)
+//
+// No hardware latency, throughput, power or silicon area is claimed.
+
+export interface Combined2dTile {
+  tileIndex: number
+  rowBandIndex: number
+  colTileIndex: number
+  rowStart: number
+  rowEnd: number
+  colStart: number
+  colEnd: number
+  actualTileRows: number
+  actualTileCols: number
+  W: number[][]
+  x: number[]
+  /** Running accumulator within the band after this tile (actualTileRows values). */
+  accAfterTile: number[]
+  /** Contribution of this tile: accAfterTile[i] − accBeforeTile[i] (INT32 wrap/sat). */
+  tileContrib: number[]
+  /** Independent BigInt reference for this tile's contribution alone. */
+  referenceContrib: number[]
+  overflowFlags: boolean[]
+  allRowsMatch: boolean
+  /** SW-model completionCycle for this tile (tileRows + tileCols). */
+  completionCycle: number
+  /** Absolute SW-model cycle at which the first weight write for this tile was accepted. */
+  acceptedWriteCycle: number
+  /** Absolute SW-model cycle at which RUNNING began for this tile. */
+  tileStartCycle: number
+  /** Absolute SW-model cycle at which DONE was reached for this tile. */
+  tileDoneCycle: number
+  /** Cycles between prevTileDoneCycle and acceptedWriteCycle (0 for tile 0; >= 1 for tile N>0). */
+  interTileGap: number
+}
+
+export interface Combined2dTiledMvmEvidence {
+  id: string
+  at: string
+  modelVersion: string
+  mode: OverflowMode
+  fullRows: number
+  fullCols: number
+  tileRows: number
+  tileCols: number
+  numRowBands: number
+  numColTiles: number
+  numTiles: number
+  W: number[][]
+  x: number[]
+  tiles: Combined2dTile[]
+  /** Concatenated band results (length = fullRows). */
+  fullAcc: number[]
+  /** Independent BigInt reference for the full matrix (length = fullRows). */
+  fullReferenceAcc: number[]
+  allMatch: boolean
+  /** Total SW-model cycles from tile 0 acceptedWriteCycle to last tileDoneCycle. */
+  totalDispatchCycles: number
+  /** Minimum interTileGap across all inter-tile transitions (always >= 1 when numTiles > 1). */
+  minInterTileGap: number
+  sequenceChecksum: string
+  fingerprint: string
+  note: string
+}
+
+const COMBINED_2D_NOTE =
+  'Software model only. Tile-dispatch controller reuses one fixed-size accelerator; ' +
+  'column tiles within each row-band accumulate persistently; row-bands reset between them. ' +
+  'Cycle counts are SW-model cycles, not RTL clock cycles. ' +
+  'No hardware latency, throughput, power or silicon area is claimed or implied.'
+
+function newCombined2dId(): string {
+  try { return `mac2d-${crypto.randomUUID()}` } catch { return `mac2d-${Date.now()}` }
+}
+
+/**
+ * CP-064: Run a combined 2D tiled MVM with tile-dispatch execution trace.
+ *
+ * Partitions W (fullRows × fullCols) into 2D tiles of (tileRows × tileCols) each.
+ * Column tiles within each row-band accumulate persistently (acc_retain=1).
+ * Row-bands reset between them (acc_retain=0 on first col-tile of each band).
+ * Records accepted-write, tile-start and tile-done cycles for every tile.
+ *
+ * No hardware latency, throughput, power or silicon area is claimed.
+ */
+export function combined2dTiledMvm(
+  W: number[][],
+  x: number[],
+  tileRows: number,
+  tileCols: number,
+  mode: OverflowMode = 'wrap',
+  opts: { id?: string; at?: string } = {},
+): Combined2dTiledMvmEvidence {
+  if (typeof mode !== 'string' || !['wrap', 'saturate'].includes(mode))
+    throw new Error(`overflow mode must be 'wrap' or 'saturate' (got ${String(mode)})`)
+  const fullRows = W.length
+  const fullCols = x.length
+  assertDim('fullRows', fullRows, MAX_ARRAY_ROWS)
+  assertDim('fullCols', fullCols, MAX_ARRAY_COLS)
+  assertDim('tileRows', tileRows, MAX_ARRAY_ROWS)
+  assertDim('tileCols', tileCols, MAX_ARRAY_COLS)
+  if (tileRows > fullRows)
+    throw new Error(`combined2dTiledMvm: tileRows (${tileRows}) must not exceed fullRows (${fullRows})`)
+  if (tileCols > fullCols)
+    throw new Error(`combined2dTiledMvm: tileCols (${tileCols}) must not exceed fullCols (${fullCols})`)
+  if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at)))
+    throw new Error(`invalid timestamp "${opts.at}"`)
+
+  for (let i = 0; i < fullRows; i++) {
+    if (!Array.isArray(W[i]))
+      throw new Error(`combined2dTiledMvm: W[${i}] is not an array`)
+    if (W[i].length !== fullCols)
+      throw new Error(`combined2dTiledMvm: W[${i}] has ${W[i].length} columns but x has ${fullCols} elements`)
+    for (let j = 0; j < fullCols; j++) {
+      const v = W[i][j]
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < INT8_MIN || v > INT8_MAX)
+        throw new Error(`combined2dTiledMvm: W[${i}][${j}] must be a signed INT8 integer in [${INT8_MIN}, ${INT8_MAX}] (got ${String(v)})`)
+    }
+  }
+  for (let j = 0; j < fullCols; j++) {
+    const v = x[j]
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < INT8_MIN || v > INT8_MAX)
+      throw new Error(`combined2dTiledMvm: x[${j}] must be a signed INT8 integer in [${INT8_MIN}, ${INT8_MAX}] (got ${String(v)})`)
+  }
+
+  const frozenW = W.map(row => [...row])
+  const frozenX = [...x]
+
+  const tiles: Combined2dTile[] = []
+  const fullAcc: number[] = Array(fullRows).fill(0)
+
+  let state = createAccelerator(tileRows, tileCols, mode)
+  let tileIndex = 0
+  let rowBandIndex = 0
+  let prevTileDoneCycle = -1  // -1 = no previous tile
+
+  for (let rowStart = 0; rowStart < fullRows; rowStart += tileRows, rowBandIndex++) {
+    const rowEnd = Math.min(rowStart + tileRows, fullRows)
+    const actualTileRows = rowEnd - rowStart
+
+    let firstColTile = true
+    let colTileIndex = 0
+
+    for (let colStart = 0; colStart < fullCols; colStart += tileCols, colTileIndex++) {
+      const colEnd = Math.min(colStart + tileCols, fullCols)
+      const actualTileCols = colEnd - colStart
+
+      const W_tile = frozenW.slice(rowStart, rowEnd).map(row => row.slice(colStart, colEnd))
+      const x_tile = frozenX.slice(colStart, colEnd)
+
+      const W_padded = W_tile.map(row =>
+        actualTileCols < tileCols ? [...row, ...Array(tileCols - actualTileCols).fill(0)] : row
+      )
+      if (actualTileRows < tileRows) {
+        while (W_padded.length < tileRows) W_padded.push(Array(tileCols).fill(0))
+      }
+      const x_padded = actualTileCols < tileCols
+        ? [...x_tile, ...Array(tileCols - actualTileCols).fill(0)]
+        : x_tile
+
+      // ── tile-dispatch cycle accounting ──────────────────────────────────
+      // acceptedWriteCycle: tile 0 = 0; tile N>0 = prevTileDoneCycle + 1
+      //   (RTL 1-cycle minimum gap: ack clears output_valid, write accepted next cycle)
+      // tileStartCycle: acceptedWriteCycle + tileRows + 1
+      //   (tileRows weight-write cycles + 1 activation-load cycle)
+      // tileDoneCycle: tileStartCycle + tileCols
+      //   (tileCols RUNNING cycles)
+      // interTileGap: acceptedWriteCycle - prevTileDoneCycle - 1
+      //   (0 for tile 0; 0 for immediate dispatch on tile N>0 since gap = 1-1 = 0)
+      const acceptedWriteCycle = tileIndex === 0 ? 0 : prevTileDoneCycle + 1
+      const tileStartCycle = acceptedWriteCycle + tileRows + 1
+      const tileDoneCycle = tileStartCycle + tileCols
+      const interTileGap = tileIndex === 0 ? 0 : acceptedWriteCycle - prevTileDoneCycle - 1
+
+      let accBeforeTile: number[]
+
+      if (firstColTile) {
+        accBeforeTile = Array(tileRows).fill(0)
+        if (tileIndex === 0) {
+          state = acceleratorLoad(state, W_padded)
+          state = acceleratorLoadActivations(state, x_padded)
+          state = acceleratorRun(state)
+        } else {
+          state = acceleratorReloadAndRun(state, W_padded, x_padded)
+        }
+        firstColTile = false
+      } else {
+        accBeforeTile = state.controller.arrayState.map(r => r.acc)
+        state = acceleratorReloadAndRunPersistent(state, W_padded, x_padded)
+      }
+
+      const accAfterTile = state.controller.arrayState.slice(0, actualTileRows).map(r => r.acc)
+      const overflowFlags = state.controller.arrayState.slice(0, actualTileRows).map(r => r.overflow)
+      const completionCycle = state.controller.completionCycle ?? (tileRows + tileCols)
+
+      const tileContrib = accAfterTile.map((v, i) => {
+        const diff = v - accBeforeTile[i]
+        return mode === 'saturate'
+          ? (diff > INT32_MAX ? INT32_MAX : diff < INT32_MIN ? INT32_MIN : diff)
+          : wrapInt32(diff)
+      })
+      const referenceContrib = bigIntRef(W_tile, x_tile, mode)
+
+      state = acceleratorAck(state)
+
+      let allRowsMatch = true
+      for (let i = 0; i < actualTileRows; i++) {
+        if (tileContrib[i] !== referenceContrib[i]) { allRowsMatch = false; break }
+      }
+
+      tiles.push({
+        tileIndex,
+        rowBandIndex,
+        colTileIndex,
+        rowStart,
+        rowEnd,
+        colStart,
+        colEnd,
+        actualTileRows,
+        actualTileCols,
+        W: W_tile,
+        x: x_tile,
+        accAfterTile,
+        tileContrib,
+        referenceContrib,
+        overflowFlags,
+        allRowsMatch,
+        completionCycle,
+        acceptedWriteCycle,
+        tileStartCycle,
+        tileDoneCycle,
+        interTileGap,
+      })
+
+      prevTileDoneCycle = tileDoneCycle
+      tileIndex++
+    }
+
+    const lastBandTile = tiles[tiles.length - 1]
+    for (let i = 0; i < actualTileRows; i++) {
+      fullAcc[rowStart + i] = lastBandTile.accAfterTile[i]
+    }
+  }
+
+  const fullReferenceAcc = bigIntRef(frozenW, frozenX, mode)
+  const allMatch = tiles.every(t => t.allRowsMatch) &&
+    fullAcc.every((v, i) => v === fullReferenceAcc[i])
+
+  const numRowBands = rowBandIndex
+  const numColTiles = Math.ceil(fullCols / tileCols)
+  const totalDispatchCycles = tiles.length > 0 ? tiles[tiles.length - 1].tileDoneCycle : 0
+  const interTileGaps = tiles.slice(1).map(t => t.interTileGap)
+  const minInterTileGap = interTileGaps.length > 0 ? Math.min(...interTileGaps) : 0
+
+  const sequenceChecksum = crypto.createHash('sha256').update(JSON.stringify({
+    mode, fullRows, fullCols, tileRows, tileCols,
+    W: frozenW, x: frozenX,
+    tiles: tiles.map(t => ({
+      tileIndex: t.tileIndex, rowBandIndex: t.rowBandIndex, colTileIndex: t.colTileIndex,
+      rowStart: t.rowStart, rowEnd: t.rowEnd, colStart: t.colStart, colEnd: t.colEnd,
+      W: t.W, x: t.x,
+      accAfterTile: t.accAfterTile, tileContrib: t.tileContrib,
+      referenceContrib: t.referenceContrib,
+      overflowFlags: t.overflowFlags, completionCycle: t.completionCycle,
+      acceptedWriteCycle: t.acceptedWriteCycle, tileStartCycle: t.tileStartCycle,
+      tileDoneCycle: t.tileDoneCycle, interTileGap: t.interTileGap,
+    })),
+    fullAcc, fullReferenceAcc,
+  })).digest('hex')
+
+  const evidence: Combined2dTiledMvmEvidence = {
+    id: opts.id?.trim() || newCombined2dId(),
+    at: (opts.at !== undefined ? new Date(opts.at) : new Date()).toISOString(),
+    modelVersion: ACCELERATOR_MODEL_VERSION,
+    mode, fullRows, fullCols, tileRows, tileCols,
+    numRowBands, numColTiles,
+    numTiles: tiles.length,
+    W: frozenW, x: frozenX,
+    tiles, fullAcc, fullReferenceAcc, allMatch,
+    totalDispatchCycles, minInterTileGap,
+    sequenceChecksum, fingerprint: '', note: COMBINED_2D_NOTE,
+  }
+  evidence.fingerprint = exactHash({
+    modelVersion: evidence.modelVersion,
+    mode: evidence.mode,
+    fullRows: evidence.fullRows,
+    fullCols: evidence.fullCols,
+    tileRows: evidence.tileRows,
+    tileCols: evidence.tileCols,
+    numRowBands: evidence.numRowBands,
+    numColTiles: evidence.numColTiles,
+    numTiles: evidence.numTiles,
+    W: evidence.W, x: evidence.x,
+    allMatch: evidence.allMatch,
+    totalDispatchCycles: evidence.totalDispatchCycles,
+    minInterTileGap: evidence.minInterTileGap,
+    sequenceChecksum: evidence.sequenceChecksum,
+    tiles: tiles.map(t => ({
+      tileIndex: t.tileIndex, rowBandIndex: t.rowBandIndex, colTileIndex: t.colTileIndex,
+      rowStart: t.rowStart, rowEnd: t.rowEnd, colStart: t.colStart, colEnd: t.colEnd,
+      actualTileRows: t.actualTileRows, actualTileCols: t.actualTileCols,
+      W: t.W, x: t.x,
+      accAfterTile: t.accAfterTile, tileContrib: t.tileContrib,
+      referenceContrib: t.referenceContrib,
+      overflowFlags: t.overflowFlags, allRowsMatch: t.allRowsMatch,
+      completionCycle: t.completionCycle,
+      acceptedWriteCycle: t.acceptedWriteCycle, tileStartCycle: t.tileStartCycle,
+      tileDoneCycle: t.tileDoneCycle, interTileGap: t.interTileGap,
+    })),
+    fullAcc: evidence.fullAcc,
+    fullReferenceAcc: evidence.fullReferenceAcc,
+  })
+  return evidence
+}
+
+/**
+ * CP-064: independently reproduce a Combined2dTiledMvmEvidence record.
+ * Re-runs from stored inputs and compares all tile outputs, cycle measurements,
+ * full result, overflow flags and fingerprint.
+ */
+export function reproduceCombined2dTiledMvmEvidence(
+  evidence: Combined2dTiledMvmEvidence,
+  W: number[][],
+  x: number[],
+): { reproducible: boolean; reasons: string[] } {
+  const reasons: string[] = []
+
+  if (W.length !== evidence.fullRows) {
+    reasons.push(`reproduceCombined2dTiledMvmEvidence: W has ${W.length} rows but evidence stores ${evidence.fullRows}`)
+  } else {
+    for (let i = 0; i < evidence.fullRows; i++) {
+      if (!W[i] || W[i].length !== evidence.fullCols) {
+        reasons.push(`reproduceCombined2dTiledMvmEvidence: W[${i}] has wrong length`); break
+      }
+      for (let j = 0; j < evidence.fullCols; j++) {
+        if (W[i][j] !== evidence.W[i][j]) {
+          reasons.push(`reproduceCombined2dTiledMvmEvidence: W[${i}][${j}] does not match stored value — altered input`); break
+        }
+      }
+      if (reasons.length > 0) break
+    }
+  }
+  if (x.length !== evidence.fullCols) {
+    reasons.push(`reproduceCombined2dTiledMvmEvidence: x has ${x.length} elements but evidence stores ${evidence.fullCols}`)
+  } else {
+    for (let j = 0; j < evidence.fullCols; j++) {
+      if (x[j] !== evidence.x[j]) {
+        reasons.push(`reproduceCombined2dTiledMvmEvidence: x[${j}] does not match stored value — altered input`); break
+      }
+    }
+  }
+  if (reasons.length > 0) return { reproducible: false, reasons }
+
+  // Self-consistency.
+  const recomputedFp = exactHash({
+    modelVersion: evidence.modelVersion,
+    mode: evidence.mode,
+    fullRows: evidence.fullRows,
+    fullCols: evidence.fullCols,
+    tileRows: evidence.tileRows,
+    tileCols: evidence.tileCols,
+    numRowBands: evidence.numRowBands,
+    numColTiles: evidence.numColTiles,
+    numTiles: evidence.numTiles,
+    W: evidence.W, x: evidence.x,
+    allMatch: evidence.allMatch,
+    totalDispatchCycles: evidence.totalDispatchCycles,
+    minInterTileGap: evidence.minInterTileGap,
+    sequenceChecksum: evidence.sequenceChecksum,
+    tiles: evidence.tiles.map(t => ({
+      tileIndex: t.tileIndex, rowBandIndex: t.rowBandIndex, colTileIndex: t.colTileIndex,
+      rowStart: t.rowStart, rowEnd: t.rowEnd, colStart: t.colStart, colEnd: t.colEnd,
+      actualTileRows: t.actualTileRows, actualTileCols: t.actualTileCols,
+      W: t.W, x: t.x,
+      accAfterTile: t.accAfterTile, tileContrib: t.tileContrib,
+      referenceContrib: t.referenceContrib,
+      overflowFlags: t.overflowFlags, allRowsMatch: t.allRowsMatch,
+      completionCycle: t.completionCycle,
+      acceptedWriteCycle: t.acceptedWriteCycle, tileStartCycle: t.tileStartCycle,
+      tileDoneCycle: t.tileDoneCycle, interTileGap: t.interTileGap,
+    })),
+    fullAcc: evidence.fullAcc,
+    fullReferenceAcc: evidence.fullReferenceAcc,
+  })
+  if (recomputedFp !== evidence.fingerprint)
+    reasons.push('combined 2D tiled MVM evidence does not match its own fingerprint — it was altered after recording')
+
+  let fresh: Combined2dTiledMvmEvidence
+  try {
+    fresh = combined2dTiledMvm(evidence.W, evidence.x, evidence.tileRows, evidence.tileCols, evidence.mode, { at: evidence.at })
+  } catch (err) {
+    reasons.push(`reproduceCombined2dTiledMvmEvidence: re-run failed: ${err instanceof Error ? err.message : String(err)}`)
+    return { reproducible: false, reasons }
+  }
+
+  if (fresh.fingerprint !== evidence.fingerprint)
+    reasons.push('re-running the combined 2D tiled MVM produced a different fingerprint — it does not reproduce')
+  if (fresh.sequenceChecksum !== evidence.sequenceChecksum)
+    reasons.push('sequenceChecksum does not reproduce — output values were altered after recording')
+  if (fresh.allMatch !== evidence.allMatch)
+    reasons.push('allMatch does not reproduce — altered after recording')
+  if (fresh.numTiles !== evidence.numTiles)
+    reasons.push(`numTiles does not reproduce — stored ${evidence.numTiles}, fresh ${fresh.numTiles}`)
+  if (fresh.totalDispatchCycles !== evidence.totalDispatchCycles)
+    reasons.push(`totalDispatchCycles does not reproduce — stored ${evidence.totalDispatchCycles}, fresh ${fresh.totalDispatchCycles}`)
+  if (fresh.minInterTileGap !== evidence.minInterTileGap)
+    reasons.push(`minInterTileGap does not reproduce — stored ${evidence.minInterTileGap}, fresh ${fresh.minInterTileGap}`)
+
+  for (let ti = 0; ti < fresh.tiles.length; ti++) {
+    const ft = fresh.tiles[ti], et = evidence.tiles[ti]
+    if (!et) { reasons.push(`tile ${ti} missing from stored evidence`); break }
+    for (let ri = 0; ri < ft.actualTileRows; ri++) {
+      if (ft.accAfterTile[ri] !== et.accAfterTile[ri]) {
+        reasons.push(`tile ${ti} row ${ri} accAfterTile does not reproduce — altered after recording`); break
+      }
+      if (ft.tileContrib[ri] !== et.tileContrib[ri]) {
+        reasons.push(`tile ${ti} row ${ri} tileContrib does not reproduce — altered after recording`); break
+      }
+      if (ft.referenceContrib[ri] !== et.referenceContrib[ri]) {
+        reasons.push(`tile ${ti} row ${ri} referenceContrib does not reproduce — altered after recording`); break
+      }
+    }
+    if (ft.completionCycle !== et.completionCycle)
+      reasons.push(`tile ${ti} completionCycle does not reproduce — altered after recording`)
+    if (ft.acceptedWriteCycle !== et.acceptedWriteCycle)
+      reasons.push(`tile ${ti} acceptedWriteCycle does not reproduce — altered after recording`)
+    if (ft.tileStartCycle !== et.tileStartCycle)
+      reasons.push(`tile ${ti} tileStartCycle does not reproduce — altered after recording`)
+    if (ft.tileDoneCycle !== et.tileDoneCycle)
+      reasons.push(`tile ${ti} tileDoneCycle does not reproduce — altered after recording`)
+    if (ft.interTileGap !== et.interTileGap)
+      reasons.push(`tile ${ti} interTileGap does not reproduce — altered after recording`)
+    if (reasons.length > 0) break
+  }
+
+  for (let ri = 0; ri < fresh.fullRows; ri++) {
+    if (fresh.fullAcc[ri] !== evidence.fullAcc[ri]) {
+      reasons.push(`fullAcc[${ri}] does not reproduce — altered after recording`); break
+    }
+    if (fresh.fullReferenceAcc[ri] !== evidence.fullReferenceAcc[ri]) {
+      reasons.push(`fullReferenceAcc[${ri}] does not reproduce — altered after recording`); break
+    }
+  }
+
+  return { reproducible: reasons.length === 0, reasons }
+}

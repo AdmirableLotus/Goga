@@ -1,1 +1,0 @@
-CP-063: reset isolation hardening, $fatal testbenches, tb source hashes, scenariosCount, HARDWARE_HARNESS_VERSION 0.12.0, 46 new tests
