@@ -30,10 +30,11 @@ import {
   verifyAccelerator, standardAcceleratorCases, computeAcceleratorFingerprint,
   reproduceAccelerator,
   runPipelineSequence, reproducePipelineEvidence,
-  type AcceleratorReport, type AcceleratorTestCase, type PipelineEvidence,
+  tiledMvm, reproduceTiledMvmEvidence,
+  type AcceleratorReport, type AcceleratorTestCase, type PipelineEvidence, type TiledMvmEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.4.0'
+export const HARDWARE_HARNESS_VERSION = '0.5.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -871,6 +872,8 @@ export interface HardwareEvidence {
   throughputEvidence: ThroughputReport
   /** CP-055: back-to-back MVM pipeline throughput evidence. */
   pipelineEvidence: PipelineEvidence
+  /** CP-056: tiled MVM evidence (8×8 matrix split into 4×4 tiles). */
+  tiledMvmEvidence: TiledMvmEvidence
   fingerprint: string
 }
 
@@ -952,6 +955,14 @@ export function buildHardwareEvidence(opts: {
   const pipelineRuns = acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x }))
   const pipelineEvidence = runPipelineSequence(pipelineRuns, acceleratorMode, { at })
 
+  // CP-056: tiled MVM — 8×8 matrix split into 4×4 tiles.
+  const tiledRows = 8, tiledCols = 8, tiledTileRows = 4
+  const tiledRng = (() => { let s = 0xC056_0001 >>> 0; return () => { s = (s + 0x6D2B79F5) | 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296 } })()
+  const ri8 = () => -128 + Math.floor(tiledRng() * 256)
+  const tiledW = Array.from({ length: tiledRows }, () => Array.from({ length: tiledCols }, ri8))
+  const tiledX = Array.from({ length: tiledCols }, ri8)
+  const tiledMvmEvidence = tiledMvm(tiledW, tiledX, tiledTileRows, acceleratorMode, { at })
+
   const evidence: HardwareEvidence = {
     id: newId(opts.id),
     at,
@@ -997,6 +1008,7 @@ export function buildHardwareEvidence(opts: {
     throughputEvidence: buildThroughputReport(acceleratorCases, { at }),
     acceleratorMode,
     pipelineEvidence,
+    tiledMvmEvidence,
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -1092,6 +1104,26 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     },
     // CP-054: bind accelerator overflow mode.
     acceleratorMode: e.acceleratorMode,
+    // CP-056: bind tiled MVM evidence.
+    tiledMvmEvidenceContent: {
+      modelVersion: e.tiledMvmEvidence.modelVersion,
+      mode: e.tiledMvmEvidence.mode,
+      fullRows: e.tiledMvmEvidence.fullRows,
+      cols: e.tiledMvmEvidence.cols,
+      tileRows: e.tiledMvmEvidence.tileRows,
+      numTiles: e.tiledMvmEvidence.numTiles,
+      allMatch: e.tiledMvmEvidence.allMatch,
+      sequenceChecksum: e.tiledMvmEvidence.sequenceChecksum,
+      tiles: e.tiledMvmEvidence.tiles.map(t => ({
+        tileIndex: t.tileIndex, rowStart: t.rowStart, rowEnd: t.rowEnd,
+        tileRows: t.tileRows,
+        finalAcc: t.finalAcc, referenceAcc: t.referenceAcc,
+        overflowFlags: t.overflowFlags, allRowsMatch: t.allRowsMatch,
+        completionCycle: t.completionCycle,
+      })),
+      fullAcc: e.tiledMvmEvidence.fullAcc,
+      fullReferenceAcc: e.tiledMvmEvidence.fullReferenceAcc,
+    },
     // CP-055: bind pipeline evidence.
     pipelineEvidenceContent: {
       modelVersion: e.pipelineEvidence.modelVersion,
@@ -1313,6 +1345,20 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     }
   } catch (err) {
     reasons.push(`acceleratorRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-056: independently re-run tiled MVM evidence.
+  try {
+    const tiledRng2 = (() => { let s = 0xC056_0001 >>> 0; return () => { s = (s + 0x6D2B79F5) | 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296 } })()
+    const ri8b = () => -128 + Math.floor(tiledRng2() * 256)
+    const tW = Array.from({ length: 8 }, () => Array.from({ length: 8 }, ri8b))
+    const tX = Array.from({ length: 8 }, ri8b)
+    const tileResult = reproduceTiledMvmEvidence(e.tiledMvmEvidence, tW, tX)
+    if (!tileResult.reproducible) {
+      for (const r of tileResult.reasons) reasons.push(`tiledMvmEvidence: ${r}`)
+    }
+  } catch (err) {
+    reasons.push(`tiledMvmEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
   // CP-055: independently re-run pipeline evidence and compare fingerprints.

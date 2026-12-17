@@ -920,6 +920,271 @@ export function reproducePipelineEvidence(
   return { reproducible: reasons.length === 0, reasons }
 }
 
+// ── tiled MVM evidence ───────────────────────────────────────────────────────────────────────────
+//
+// CP-056: partition a large matrix into row-tiles, run each tile on the single accelerator,
+// and accumulate partial INT32 results.  The full result is the concatenation of per-tile
+// outputs (each tile covers a disjoint set of output rows).
+//
+// Tile layout:
+//   fullRows × cols matrix split into T tiles of tileRows rows each.
+//   If fullRows is not divisible by tileRows the last tile is smaller.
+//   Each tile runs one MVM: W_tile (tileRows × cols) · x → partial acc (tileRows values).
+//   Final result: concat of all tile outputs = fullRows values.
+//
+// No hardware latency, throughput, power or silicon area is claimed.
+
+export interface TiledMvmTile {
+  tileIndex: number
+  rowStart: number
+  rowEnd: number          // exclusive
+  tileRows: number
+  W: number[][]           // tileRows × cols
+  finalAcc: number[]      // tileRows values
+  referenceAcc: number[]  // independent BigInt reference
+  overflowFlags: boolean[]
+  allRowsMatch: boolean
+  /** SW-model completionCycle for this tile (relative to tile start). */
+  completionCycle: number
+}
+
+export interface TiledMvmEvidence {
+  id: string
+  at: string
+  modelVersion: string
+  mode: OverflowMode
+  fullRows: number
+  cols: number
+  tileRows: number
+  numTiles: number
+  x: number[]
+  tiles: TiledMvmTile[]
+  /** Concatenated final accumulators across all tiles (length = fullRows). */
+  fullAcc: number[]
+  /** Independent BigInt reference for the full matrix (length = fullRows). */
+  fullReferenceAcc: number[]
+  allMatch: boolean
+  /** SHA-256 binding all inputs, tile outputs and full result. */
+  sequenceChecksum: string
+  fingerprint: string
+  note: string
+}
+
+const TILED_NOTE =
+  'Software model only. Each tile runs one MVM on the single accelerator. ' +
+  'No hardware latency, throughput, power or silicon area is claimed or implied.'
+
+function newTileId(): string {
+  try { return `mactile-${crypto.randomUUID()}` } catch { return `mactile-${Date.now()}` }
+}
+
+/**
+ * Run a tiled MVM: partition W (fullRows × cols) into row-tiles of tileRows rows each,
+ * run each tile on the accelerator, and return evidence binding all tile outputs.
+ *
+ * No hardware latency, throughput, power or silicon area is claimed.
+ */
+export function tiledMvm(
+  W: number[][],
+  x: number[],
+  tileRows: number,
+  mode: OverflowMode = 'wrap',
+  opts: { id?: string; at?: string } = {},
+): TiledMvmEvidence {
+  const fullRows = W.length
+  const cols = x.length
+  assertDim('fullRows', fullRows, MAX_ARRAY_ROWS)
+  assertDim('cols', cols, MAX_ARRAY_COLS)
+  assertDim('tileRows', tileRows, MAX_ARRAY_ROWS)
+  if (tileRows > fullRows)
+    throw new Error(`tiledMvm: tileRows (${tileRows}) must not exceed fullRows (${fullRows})`)
+  if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at)))
+    throw new Error(`invalid timestamp "${opts.at}"`)
+
+  // Deep-copy inputs.
+  const frozenW = W.map(row => [...row])
+  const frozenX = [...x]
+
+  const tiles: TiledMvmTile[] = []
+  const fullAcc: number[] = []
+
+  let rowStart = 0
+  let tileIndex = 0
+  while (rowStart < fullRows) {
+    const rowEnd = Math.min(rowStart + tileRows, fullRows)
+    const actualTileRows = rowEnd - rowStart
+    const W_tile = frozenW.slice(rowStart, rowEnd)
+
+    let state = createAccelerator(actualTileRows, cols, mode)
+    state = acceleratorLoad(state, W_tile)
+    state = acceleratorLoadActivations(state, frozenX)
+    state = acceleratorRun(state)
+
+    const finalAcc = state.controller.arrayState.map(r => r.acc)
+    const referenceAcc = bigIntRef(W_tile, frozenX, mode)
+    const overflowFlags = state.controller.arrayState.map(r => r.overflow)
+    const completionCycle = state.controller.completionCycle ?? (actualTileRows + cols)
+
+    let allRowsMatch = true
+    for (let i = 0; i < actualTileRows; i++) {
+      if (finalAcc[i] !== referenceAcc[i]) { allRowsMatch = false; break }
+    }
+
+    tiles.push({
+      tileIndex,
+      rowStart,
+      rowEnd,
+      tileRows: actualTileRows,
+      W: W_tile,
+      finalAcc,
+      referenceAcc,
+      overflowFlags,
+      allRowsMatch,
+      completionCycle,
+    })
+    fullAcc.push(...finalAcc)
+    rowStart = rowEnd
+    tileIndex++
+  }
+
+  // Independent BigInt reference for the full matrix.
+  const fullReferenceAcc = bigIntRef(frozenW, frozenX, mode)
+  const allMatch = tiles.every(t => t.allRowsMatch)
+
+  const sequenceChecksum = crypto.createHash('sha256').update(JSON.stringify({
+    mode, fullRows, cols, tileRows,
+    x: frozenX,
+    tiles: tiles.map(t => ({
+      tileIndex: t.tileIndex, rowStart: t.rowStart, rowEnd: t.rowEnd,
+      W: t.W, finalAcc: t.finalAcc, referenceAcc: t.referenceAcc,
+      overflowFlags: t.overflowFlags, completionCycle: t.completionCycle,
+    })),
+    fullAcc,
+    fullReferenceAcc,
+  })).digest('hex')
+
+  const evidence: TiledMvmEvidence = {
+    id: opts.id?.trim() || newTileId(),
+    at: (opts.at !== undefined ? new Date(opts.at) : new Date()).toISOString(),
+    modelVersion: ACCELERATOR_MODEL_VERSION,
+    mode, fullRows, cols, tileRows,
+    numTiles: tiles.length,
+    x: frozenX,
+    tiles,
+    fullAcc,
+    fullReferenceAcc,
+    allMatch,
+    sequenceChecksum,
+    fingerprint: '',
+    note: TILED_NOTE,
+  }
+  evidence.fingerprint = exactHash({
+    modelVersion: evidence.modelVersion,
+    mode: evidence.mode,
+    fullRows: evidence.fullRows,
+    cols: evidence.cols,
+    tileRows: evidence.tileRows,
+    numTiles: evidence.numTiles,
+    x: evidence.x,
+    allMatch: evidence.allMatch,
+    sequenceChecksum: evidence.sequenceChecksum,
+    tiles: tiles.map(t => ({
+      tileIndex: t.tileIndex, rowStart: t.rowStart, rowEnd: t.rowEnd,
+      tileRows: t.tileRows,
+      finalAcc: t.finalAcc, referenceAcc: t.referenceAcc,
+      overflowFlags: t.overflowFlags, allRowsMatch: t.allRowsMatch,
+      completionCycle: t.completionCycle,
+    })),
+    fullAcc: evidence.fullAcc,
+    fullReferenceAcc: evidence.fullReferenceAcc,
+  })
+  return evidence
+}
+
+/**
+ * CP-056: independently reproduce a TiledMvmEvidence record.
+ * Re-runs the tiled MVM from stored inputs and compares all tile outputs,
+ * full result, overflow flags and fingerprint.
+ */
+export function reproduceTiledMvmEvidence(
+  evidence: TiledMvmEvidence,
+  W: number[][],
+  x: number[],
+): { reproducible: boolean; reasons: string[] } {
+  const reasons: string[] = []
+
+  // Self-consistency.
+  const recomputedFp = exactHash({
+    modelVersion: evidence.modelVersion,
+    mode: evidence.mode,
+    fullRows: evidence.fullRows,
+    cols: evidence.cols,
+    tileRows: evidence.tileRows,
+    numTiles: evidence.numTiles,
+    x: evidence.x,
+    allMatch: evidence.allMatch,
+    sequenceChecksum: evidence.sequenceChecksum,
+    tiles: evidence.tiles.map(t => ({
+      tileIndex: t.tileIndex, rowStart: t.rowStart, rowEnd: t.rowEnd,
+      tileRows: t.tileRows,
+      finalAcc: t.finalAcc, referenceAcc: t.referenceAcc,
+      overflowFlags: t.overflowFlags, allRowsMatch: t.allRowsMatch,
+      completionCycle: t.completionCycle,
+    })),
+    fullAcc: evidence.fullAcc,
+    fullReferenceAcc: evidence.fullReferenceAcc,
+  })
+  if (recomputedFp !== evidence.fingerprint)
+    reasons.push('tiled MVM evidence does not match its own fingerprint — it was altered after recording')
+
+  let fresh: TiledMvmEvidence
+  try {
+    fresh = tiledMvm(W, x, evidence.tileRows, evidence.mode, { at: evidence.at })
+  } catch (err) {
+    reasons.push(`reproduceTiledMvmEvidence: re-run failed: ${err instanceof Error ? err.message : String(err)}`)
+    return { reproducible: false, reasons }
+  }
+
+  if (fresh.fingerprint !== evidence.fingerprint)
+    reasons.push('re-running the tiled MVM produced a different fingerprint — it does not reproduce')
+  if (fresh.sequenceChecksum !== evidence.sequenceChecksum)
+    reasons.push('sequenceChecksum does not reproduce — output values were altered after recording')
+  if (fresh.allMatch !== evidence.allMatch)
+    reasons.push('allMatch does not reproduce — altered after recording')
+  if (fresh.numTiles !== evidence.numTiles)
+    reasons.push(`numTiles does not reproduce — stored ${evidence.numTiles}, fresh ${fresh.numTiles}`)
+
+  for (let ti = 0; ti < fresh.tiles.length; ti++) {
+    const ft = fresh.tiles[ti], et = evidence.tiles[ti]
+    if (!et) { reasons.push(`tile ${ti} missing from stored evidence`); break }
+    for (let ri = 0; ri < ft.tileRows; ri++) {
+      if (ft.finalAcc[ri] !== et.finalAcc[ri]) {
+        reasons.push(`tile ${ti} row ${ri} finalAcc does not reproduce — altered after recording`); break
+      }
+      if (ft.referenceAcc[ri] !== et.referenceAcc[ri]) {
+        reasons.push(`tile ${ti} row ${ri} referenceAcc does not reproduce — altered after recording`); break
+      }
+      if (ft.overflowFlags[ri] !== et.overflowFlags[ri]) {
+        reasons.push(`tile ${ti} row ${ri} overflowFlags does not reproduce — altered after recording`); break
+      }
+    }
+    if (ft.completionCycle !== et.completionCycle)
+      reasons.push(`tile ${ti} completionCycle does not reproduce — altered after recording`)
+    if (reasons.length > 0) break
+  }
+
+  for (let ri = 0; ri < fresh.fullRows; ri++) {
+    if (fresh.fullAcc[ri] !== evidence.fullAcc[ri]) {
+      reasons.push(`fullAcc[${ri}] does not reproduce — altered after recording`); break
+    }
+    if (fresh.fullReferenceAcc[ri] !== evidence.fullReferenceAcc[ri]) {
+      reasons.push(`fullReferenceAcc[${ri}] does not reproduce — altered after recording`); break
+    }
+  }
+
+  return { reproducible: reasons.length === 0, reasons }
+}
+
 // ── standard accelerator test cases ──────────────────────────────────────────────────────────────
 
 function mulberry32(seed: number): () => number {
