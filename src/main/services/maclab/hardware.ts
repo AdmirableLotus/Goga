@@ -40,7 +40,7 @@ import {
   type RowColPersistentMvmEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.9.0'
+export const HARDWARE_HARNESS_VERSION = '0.10.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -888,7 +888,81 @@ export interface HardwareEvidence {
   persistentColTiledMvmEvidence: PersistentColTiledMvmEvidence
   /** CP-060: row×column persistent tiled MVM evidence (8×8 matrix, 4×4 tiles, persistent acc per band). */
   rowColPersistentMvmEvidence: RowColPersistentMvmEvidence
+  /** CP-061: RTL acc_retain testbench result (Scenario I). */
+  accRetainRtlEvidence: AccRetainRtlResult
   fingerprint: string
+}
+
+// ── CP-061: RTL acc_retain simulation ────────────────────────────────────────────────────────────
+
+export interface AccRetainRtlResult {
+  ran: boolean
+  passed: boolean
+  output: string
+  blocker: string | null
+  failureKind: RtlSimFailureKind
+  /** Scenarios verified: I-A (two-tile), I-B (standalone), I-C (three-tile). */
+  scenariosPassed: string[]
+}
+
+/**
+ * CP-061: run the RTL acc_retain testbench (scen_i_retain_tb.sv).
+ * Verifies that acc_retain=1 suppresses array_clr so accumulators persist
+ * across back-to-back column tiles.  Three scenarios: two-tile (I-A),
+ * standalone (I-B), three-tile (I-C).
+ * NEVER fabricates a pass.
+ */
+export function runRtlAccRetainComparison(
+  rtlDir: string = path.join(__dirname, 'rtl'),
+): AccRetainRtlResult {
+  const noSim: AccRetainRtlResult = {
+    ran: false, passed: false, output: '', blocker: '', failureKind: 'toolchain-missing',
+    scenariosPassed: [],
+  }
+  const tc = probeRtlToolchain()
+  if (!tc.simulatorAvailable) return { ...noSim, blocker: tc.blockerMessage }
+  const rtlEnv = buildRtlEnv()
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-retain-'))
+  try {
+    const outBin = path.join(tmp, 'scen_i_retain_tb.vvp')
+    const srcFiles = [
+      'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+      'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+      'goga_mac_output.sv', 'goga_accelerator.sv', 'scen_i_retain_tb.sv',
+    ].map(f => path.join(rtlDir, f))
+    try {
+      execFileSync('iverilog', ['-g2012', '-o', outBin, ...srcFiles],
+        { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
+    } catch (err) {
+      return { ...noSim, failureKind: 'compile-error',
+        blocker: `RTL acc_retain compile failed: ${err instanceof Error ? err.message : String(err)}` }
+    }
+    let sim: string
+    try {
+      sim = execFileSync('vvp', [outBin],
+        { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
+    } catch (err: any) {
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: `RTL acc_retain simulation error: ${err instanceof Error ? err.message : String(err)}`,
+        output: err?.stdout ?? '' }
+    }
+    const hasFail = /\bFAIL\b/i.test(sim)
+    const hasComplete = /SCEN_I_RETAIN: complete/i.test(sim)
+    const scenariosPassed: string[] = []
+    if (/PASS I-A/i.test(sim)) scenariosPassed.push('I-A')
+    if (/PASS I-B/i.test(sim)) scenariosPassed.push('I-B')
+    if (/PASS I-C/i.test(sim)) scenariosPassed.push('I-C')
+    const allPass = /PASS: SCEN_I_RETAIN all scenarios passed/i.test(sim)
+    if (!hasComplete || hasFail || !allPass) {
+      return { ran: true, passed: false, output: sim.trim(),
+        blocker: 'RTL acc_retain testbench did not report all scenarios passed',
+        failureKind: 'runtime-error', scenariosPassed }
+    }
+    return { ran: true, passed: true, output: sim.trim(), blocker: null,
+      failureKind: null, scenariosPassed }
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
 }
 
 function newId(given?: string): string {
@@ -1056,6 +1130,14 @@ export function buildHardwareEvidence(opts: {
     rowColTiledMvmEvidence,
     persistentColTiledMvmEvidence,
     rowColPersistentMvmEvidence,
+    accRetainRtlEvidence: opts.runSimulation
+      ? runRtlAccRetainComparison(rtlDir)
+      : {
+          ran: false, passed: false, output: '',
+          blocker: toolchain.simulatorAvailable ? 'runSimulation not requested' : toolchain.blockerMessage,
+          failureKind: toolchain.simulatorAvailable ? null : 'toolchain-missing',
+          scenariosPassed: [],
+        },
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -1225,6 +1307,10 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
       fullAcc: e.rowColPersistentMvmEvidence.fullAcc,
       fullReferenceAcc: e.rowColPersistentMvmEvidence.fullReferenceAcc,
     },
+    // CP-061: bind acc_retain RTL evidence.
+    accRetainRtlRan: e.accRetainRtlEvidence.ran,
+    accRetainRtlPassed: e.accRetainRtlEvidence.passed,
+    accRetainRtlScenariosPassed: e.accRetainRtlEvidence.scenariosPassed,
     // CP-059: bind persistent column-tiled MVM evidence.
     persistentColTiledMvmEvidenceContent: {
       modelVersion: e.persistentColTiledMvmEvidence.modelVersion,
@@ -1520,6 +1606,22 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     }
   } catch (err) {
     reasons.push(`columnTiledMvmEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-061: verify accRetainRtlEvidence — fabrication guard only (same as acceleratorRtlEvidence).
+  try {
+    if (e.accRetainRtlEvidence.ran) {
+      const freshRetain = runRtlAccRetainComparison()
+      if (freshRetain.ran !== e.accRetainRtlEvidence.ran)
+        reasons.push('accRetainRtlEvidence.ran does not reproduce — evidence was altered after recording')
+      if (freshRetain.passed !== e.accRetainRtlEvidence.passed)
+        reasons.push('accRetainRtlEvidence.passed does not reproduce — evidence was altered after recording')
+    } else {
+      if (e.accRetainRtlEvidence.passed)
+        reasons.push('accRetainRtlEvidence.passed=true but ran=false — fabricated result')
+    }
+  } catch (err) {
+    reasons.push(`accRetainRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
   // CP-060: independently regenerate the row×col persistent seed matrix and re-run evidence.
