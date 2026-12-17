@@ -414,11 +414,27 @@ export function runMultiRunSequence(
   assertDim('rows', rows, MAX_ARRAY_ROWS)
   assertDim('cols', cols, MAX_ARRAY_COLS)
 
+  // CP-054: enforce workload bound before allocating.
+  const MAX_TOTAL_STEPS = 1_000_000
+  let totalSteps = 0
+  for (const r of runs) {
+    totalSteps += r.W.length * r.x.length
+    if (totalSteps > MAX_TOTAL_STEPS)
+      throw new Error(`runMultiRunSequence: aggregate workload ${totalSteps} steps exceeds bound (${MAX_TOTAL_STEPS})`)
+  }
+
+  // CP-054: freeze inputs — deep-copy W and x so callers cannot mutate them after the call.
+  const frozenRuns = runs.map(r => ({
+    name: r.name,
+    W: r.W.map(row => [...row]),
+    x: [...r.x],
+  }))
+
   let state = createAccelerator(rows, cols, mode)
   const steps: MultiRunStep[] = []
 
-  for (let ri = 0; ri < runs.length; ri++) {
-    const run = runs[ri]
+  for (let ri = 0; ri < frozenRuns.length; ri++) {
+    const run = frozenRuns[ri]
     if (run.W.length !== rows || run.x.length !== cols)
       throw new Error(`runMultiRunSequence: run ${ri} dimensions mismatch (expected ${rows}x${cols})`)
     state = acceleratorLoad(state, run.W)
@@ -454,7 +470,7 @@ export function runMultiRunSequence(
     })
 
     // Reset for next run (if not last)
-    if (ri < runs.length - 1) {
+    if (ri < frozenRuns.length - 1) {
       state = acceleratorReset(state)
     }
   }
@@ -498,6 +514,87 @@ export function runMultiRunSequence(
     })),
   })
   return evidence
+}
+
+/**
+ * CP-054: independently reproduce a MultiRunSequenceEvidence record.
+ * Re-runs the sequence from the stored inputs and compares all outputs,
+ * overflow flags, ack transitions, cycle counts and fingerprint.
+ * Rejects tampered evidence even when the parent fingerprint was recomputed.
+ */
+export function reproduceMultiRunSequence(
+  evidence: MultiRunSequenceEvidence,
+  runs: Array<{ name: string; W: number[][]; x: number[] }>,
+): { reproducible: boolean; reasons: string[] } {
+  const reasons: string[] = []
+
+  // Self-consistency: fingerprint must match stored value.
+  const recomputedFp = exactHash({
+    modelVersion: evidence.modelVersion,
+    mode: evidence.mode,
+    rows: evidence.rows,
+    cols: evidence.cols,
+    allMatch: evidence.allMatch,
+    sequenceChecksum: evidence.sequenceChecksum,
+    steps: evidence.steps.map(s => ({
+      runIndex: s.runIndex, name: s.name,
+      finalAcc: s.finalAcc, referenceAcc: s.referenceAcc,
+      overflowFlags: s.overflowFlags,
+      outputValidBeforeAck: s.outputValidBeforeAck,
+      outputValidAfterAck: s.outputValidAfterAck,
+      completionCycle: s.completionCycle,
+      allRowsMatch: s.allRowsMatch,
+    })),
+  })
+  if (recomputedFp !== evidence.fingerprint)
+    reasons.push('sequence evidence does not match its own fingerprint — it was altered after recording')
+
+  // Independent re-run.
+  let fresh: MultiRunSequenceEvidence
+  try {
+    fresh = runMultiRunSequence(runs, evidence.mode, { at: evidence.at })
+  } catch (err) {
+    reasons.push(`reproduceMultiRunSequence: re-run failed: ${err instanceof Error ? err.message : String(err)}`)
+    return { reproducible: false, reasons }
+  }
+
+  if (fresh.fingerprint !== evidence.fingerprint) {
+    reasons.push('re-running the sequence produced a different fingerprint — it does not reproduce')
+    // Still check per-step values to give specific failure reasons.
+  }
+  if (fresh.sequenceChecksum !== evidence.sequenceChecksum)
+    reasons.push('sequenceChecksum does not reproduce — output values or overflow flags were altered after recording')
+  if (fresh.allMatch !== evidence.allMatch)
+    reasons.push('allMatch does not reproduce — altered after recording')
+
+  for (let si = 0; si < fresh.steps.length; si++) {
+    const fs = fresh.steps[si], es = evidence.steps[si]
+    if (!es) { reasons.push(`step ${si} missing from stored evidence`); break }
+    for (let ri = 0; ri < fresh.rows; ri++) {
+      if (fs.finalAcc[ri] !== es.finalAcc[ri]) {
+        reasons.push(`step ${si} row ${ri} finalAcc does not reproduce — altered after recording`); break
+      }
+      if (fs.referenceAcc[ri] !== es.referenceAcc[ri]) {
+        reasons.push(`step ${si} row ${ri} referenceAcc does not reproduce — altered after recording`); break
+      }
+      if (fs.overflowFlags[ri] !== es.overflowFlags[ri]) {
+        reasons.push(`step ${si} row ${ri} overflowFlags does not reproduce — altered after recording`); break
+      }
+      if (fs.outputValidBeforeAck[ri] !== es.outputValidBeforeAck[ri]) {
+        reasons.push(`step ${si} row ${ri} outputValidBeforeAck does not reproduce — altered after recording`); break
+      }
+      if (fs.outputValidAfterAck[ri] !== es.outputValidAfterAck[ri]) {
+        reasons.push(`step ${si} row ${ri} outputValidAfterAck does not reproduce — altered after recording`); break
+      }
+    }
+    if (fs.completionCycle !== es.completionCycle)
+      reasons.push(`step ${si} completionCycle does not reproduce — altered after recording`)
+    if (fs.allRowsMatch !== es.allRowsMatch)
+      reasons.push(`step ${si} allRowsMatch does not reproduce — altered after recording`)
+    if (reasons.length > 0) break
+  }
+
+  return { reproducible: reasons.length === 0, reasons }
 }
 
 // ── standard accelerator test cases ──────────────────────────────────────────────────────────────

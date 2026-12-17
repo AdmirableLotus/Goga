@@ -1,9 +1,12 @@
-// goga_accelerator_vec_tb.sv — W-07 CP-051
+// goga_accelerator_vec_tb.sv — W-07 CP-051 / CP-054
 // Vector-driven testbench for goga_accelerator.
 //
 // CP-045 P2: watchdog, output_valid guard, rst_n clear between tests.
 // CP-050: strict completion-cycle assertion in Scenario A.
-// CP-051: extended handshake scenarios:
+// CP-051: extended handshake scenarios A–G.
+// CP-053: SATURATE parameter passed to DUT.
+// CP-054: fixed shared loop-counter defect in check_expected/check_snap
+//         (tasks now use local cr/sr variables instead of module-level r).
 //   A — standard run, immediate all-rows ack (cycle_cnt asserted)
 //   B — delayed ack: 3 extra cycles; acc/ovf unchanged; output_valid held
 //   C — partial ack: one row at a time; others stay valid; no re-assertion

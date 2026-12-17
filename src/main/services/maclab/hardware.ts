@@ -32,7 +32,7 @@ import {
   type AcceleratorReport, type AcceleratorTestCase,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.2.0'
+export const HARDWARE_HARNESS_VERSION = '0.3.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -550,8 +550,13 @@ export function runRtlAcceleratorComparison(
       'goga_mac_output.sv', 'goga_accelerator.sv', 'goga_accelerator_vec_tb.sv',
     ].map(f => path.join(rtlDir, f))
 
+    // CP-054: pass SATURATE=1 compile flag when mode is saturate.
+    const iverilogArgs = ['-g2012']
+    if (mode === 'saturate') iverilogArgs.push('-P', 'goga_accelerator_vec_tb.SATURATE=1')
+    iverilogArgs.push('-o', outBin, ...srcFiles)
+
     try {
-      execFileSync('iverilog', ['-g2012', '-o', outBin, ...srcFiles],
+      execFileSync('iverilog', iverilogArgs,
         { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
     } catch (err) {
       return { ...noSim, failureKind: 'compile-error',
@@ -859,6 +864,8 @@ export interface HardwareEvidence {
   acceleratorEvidence: AcceleratorReport
   /** CP-044: accelerator RTL simulation result. */
   acceleratorRtlEvidence: ArrayRtlSimResult
+  /** CP-054: overflow mode used for accelerator evidence and RTL simulation. */
+  acceleratorMode: 'wrap' | 'saturate'
   /** CP-046: throughput cycle-formula evidence. */
   throughputEvidence: ThroughputReport
   fingerprint: string
@@ -871,6 +878,7 @@ function newId(given?: string): string {
 
 export function buildHardwareEvidence(opts: {
   id?: string; at?: string; vectors?: ComparisonVectorOptions; runSimulation?: boolean; rtlDir?: string
+  acceleratorMode?: 'wrap' | 'saturate'
 } = {}): HardwareEvidence {
   if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at))) throw new Error(`invalid timestamp "${opts.at}"`)
   const vectorOptions: Required<ComparisonVectorOptions> = {
@@ -922,7 +930,8 @@ export function buildHardwareEvidence(opts: {
   const outputCases = standardOutputCases({ rows: arrayCaseConfig.rows, cols: arrayCaseConfig.cols, randomCount: arrayCaseConfig.randomCount, seed: arrayCaseConfig.seed })
   const outputEvidence = verifyOutput(outputCases, 'wrap', { at })
   const acceleratorCases = standardAcceleratorCases({ rows: arrayCaseConfig.rows, cols: arrayCaseConfig.cols, randomCount: arrayCaseConfig.randomCount, seed: arrayCaseConfig.seed })
-  const acceleratorEvidence = verifyAccelerator(acceleratorCases, 'wrap', { at })
+  const acceleratorMode = opts.acceleratorMode ?? 'wrap'
+  const acceleratorEvidence = verifyAccelerator(acceleratorCases, acceleratorMode, { at })
 
   let arrayRtlEvidence: ArrayRtlSimResult
   if (opts.runSimulation) {
@@ -960,7 +969,7 @@ export function buildHardwareEvidence(opts: {
     outputEvidence,
     acceleratorEvidence,
     acceleratorRtlEvidence: opts.runSimulation
-      ? runRtlAcceleratorComparison(acceleratorCases, 'wrap', rtlDir)
+      ? runRtlAcceleratorComparison(acceleratorCases, acceleratorMode, rtlDir)
       : {
           ran: false, passed: false, output: '',
           blocker: toolchain.blockerMessage ?? 'runSimulation not requested',
@@ -971,7 +980,7 @@ export function buildHardwareEvidence(opts: {
             const vh: Record<string, string> = {}
             for (const c of acceleratorCases) {
               try {
-                const t = emitAcceleratorVectorFile([c], 'wrap')
+                const t = emitAcceleratorVectorFile([c], acceleratorMode)
                 vh[c.name] = crypto.createHash('sha256').update(t).digest('hex')
               } catch { vh[c.name] = '(error)' }
             }
@@ -980,6 +989,7 @@ export function buildHardwareEvidence(opts: {
           exitStatus: null,
         },
     throughputEvidence: buildThroughputReport(acceleratorCases, { at }),
+    acceleratorMode,
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -1073,6 +1083,8 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
         completionCycle: c.completionCycle, allRowsMatch: c.allRowsMatch,
       })),
     },
+    // CP-054: bind accelerator overflow mode.
+    acceleratorMode: e.acceleratorMode,
     // CP-046: bind throughput evidence.
     throughputEvidenceContent: {
       modelVersion: e.throughputEvidence.modelVersion,
@@ -1257,7 +1269,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
         rows: e.arrayCaseConfig.rows, cols: e.arrayCaseConfig.cols,
         randomCount: e.arrayCaseConfig.randomCount, seed: e.arrayCaseConfig.seed,
       }),
-      'wrap',
+      e.acceleratorMode ?? 'wrap',
     )
     if (e.acceleratorRtlEvidence.ran) {
       // Evidence was built with simulation: exact comparison catches tampered ran/passed
