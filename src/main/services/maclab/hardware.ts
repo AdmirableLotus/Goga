@@ -1112,11 +1112,14 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
       cols: e.tiledMvmEvidence.cols,
       tileRows: e.tiledMvmEvidence.tileRows,
       numTiles: e.tiledMvmEvidence.numTiles,
+      W: e.tiledMvmEvidence.W,
+      x: e.tiledMvmEvidence.x,
       allMatch: e.tiledMvmEvidence.allMatch,
       sequenceChecksum: e.tiledMvmEvidence.sequenceChecksum,
       tiles: e.tiledMvmEvidence.tiles.map(t => ({
         tileIndex: t.tileIndex, rowStart: t.rowStart, rowEnd: t.rowEnd,
         tileRows: t.tileRows,
+        W: t.W,
         finalAcc: t.finalAcc, referenceAcc: t.referenceAcc,
         overflowFlags: t.overflowFlags, allRowsMatch: t.allRowsMatch,
         completionCycle: t.completionCycle,
@@ -1347,13 +1350,13 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     reasons.push(`acceleratorRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
-  // CP-056: independently re-run tiled MVM evidence.
+  // CP-056: independently re-run tiled MVM evidence using the stored W and x.
   try {
-    const tiledRng2 = (() => { let s = 0xC056_0001 >>> 0; return () => { s = (s + 0x6D2B79F5) | 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296 } })()
-    const ri8b = () => -128 + Math.floor(tiledRng2() * 256)
-    const tW = Array.from({ length: 8 }, () => Array.from({ length: 8 }, ri8b))
-    const tX = Array.from({ length: 8 }, ri8b)
-    const tileResult = reproduceTiledMvmEvidence(e.tiledMvmEvidence, tW, tX)
+    const tileResult = reproduceTiledMvmEvidence(
+      e.tiledMvmEvidence,
+      e.tiledMvmEvidence.W,
+      e.tiledMvmEvidence.x,
+    )
     if (!tileResult.reproducible) {
       for (const r of tileResult.reasons) reasons.push(`tiledMvmEvidence: ${r}`)
     }

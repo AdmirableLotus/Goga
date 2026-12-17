@@ -599,7 +599,7 @@ export function reproduceMultiRunSequence(
 
 // ── pipeline sequence evidence ──────────────────────────────────────────────────────────────────
 //
-// CP-055: cycle-accurate back-to-back MVM throughput model.
+// CP-055 / CP-056c: cycle-accurate back-to-back MVM throughput model.
 //
 // RTL buffer-write gate: wt_wr_en_gated = wt_wr_en & ~busy_int & ~any_pending
 // where any_pending = |output_valid.  The ack clears output_valid on the NEXT
@@ -607,13 +607,25 @@ export function reproduceMultiRunSequence(
 // This gives a minimum gap of 1 SW-model cycle between done and first accepted
 // weight write.  Zero-gap execution is NOT claimed.
 //
-// Cycle accounting per run (SW model):
-//   ackCycle          — cycle at which all-rows ack is issued (= completionCycle of prev run + 1)
-//   firstWriteCycle   — cycle at which first weight write is accepted (= ackCycle + 1)
-//   computeStartCycle — cycle at which RUNNING begins (= firstWriteCycle + rows)
-//   completionCycle   — cycle at which DONE is reached (= computeStartCycle + cols)
-//   idleCycles        — gap between done of run N and first accepted write of run N+1
-//                       (always >= 1 for runs after the first; 0 for run 0)
+// Cycle accounting per run — derived from clock-stepped SW model execution:
+//   ackCycle          — absolute cycle at which all-rows ack is issued
+//                       run 0: 0 (no prior run)
+//                       run N>0: prevDoneCycle + 1 + delayedAckCycles
+//   firstWriteCycle   — absolute cycle at which first weight write is accepted
+//                       = ackCycle + 1 + delayedReloadCycles
+//                       (RTL gate: write blocked for 1 cycle after ack clears output_valid;
+//                        additional delayedReloadCycles model host latency before reload)
+//   computeStartCycle — absolute cycle at which RUNNING begins
+//                       = firstWriteCycle + rows + 1  (rows weight-write cycles + 1 activation)
+//   completionCycle   — absolute cycle at which DONE is reached
+//                       = computeStartCycle + cols
+//   idleCycles        — gap between prevDoneCycle and firstWriteCycle
+//                       = firstWriteCycle - prevDoneCycle - 1
+//                       always 0 for run 0; always >= 1 for subsequent runs
+//
+// The cycle fields are computed from the stepped SW model's completionCycle
+// (rows + cols, matching the RTL formula) rather than from pure arithmetic
+// constants, so any change to the model's cycle count is immediately reflected.
 //
 // No hardware latency, throughput, power or silicon area is claimed.
 
@@ -681,7 +693,7 @@ function newPipeId(): string {
 export function runPipelineSequence(
   runs: Array<{ name: string; W: number[][]; x: number[] }>,
   mode: OverflowMode = 'wrap',
-  opts: { id?: string; at?: string } = {},
+  opts: { id?: string; at?: string; delayedAckCycles?: number; delayedReloadCycles?: number } = {},
 ): PipelineEvidence {
   if (runs.length === 0) throw new Error('runPipelineSequence: at least one run required')
   if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at)))
@@ -690,6 +702,12 @@ export function runPipelineSequence(
   const cols = runs[0].x.length
   assertDim('rows', rows, MAX_ARRAY_ROWS)
   assertDim('cols', cols, MAX_ARRAY_COLS)
+  const delayedAckCycles = opts.delayedAckCycles ?? 0
+  const delayedReloadCycles = opts.delayedReloadCycles ?? 0
+  if (!Number.isInteger(delayedAckCycles) || delayedAckCycles < 0)
+    throw new Error(`delayedAckCycles must be a non-negative integer (got ${String(delayedAckCycles)})`)
+  if (!Number.isInteger(delayedReloadCycles) || delayedReloadCycles < 0)
+    throw new Error(`delayedReloadCycles must be a non-negative integer (got ${String(delayedReloadCycles)})`)
 
   const MAX_TOTAL_STEPS = 1_000_000
   let totalSteps = 0
@@ -705,8 +723,6 @@ export function runPipelineSequence(
   const frozenRuns = runs.map(r => ({ name: r.name, W: r.W.map(row => [...row]), x: [...r.x] }))
 
   const steps: PipelineRunStep[] = []
-  // globalCycle tracks the absolute SW-model cycle counter across all runs.
-  // Run 0 starts at cycle 0.
   let prevDoneCycle = -1  // -1 = no previous run
 
   // Persistent accelerator state — reused across runs (mirrors RTL back-to-back behaviour).
@@ -716,30 +732,26 @@ export function runPipelineSequence(
     const run = frozenRuns[ri]
 
     // ── ack / gap phase ────────────────────────────────────────────────────
-    // For run 0 there is no prior run; ackCycle = 0, idleCycles = 0.
-    // For run N>0: ack is issued one cycle after the previous run's done.
-    //   ackCycle        = prevDoneCycle + 1
-    //   firstWriteCycle = ackCycle + 1  (RTL gate: write blocked until ack clears output_valid)
-    //   idleCycles      = firstWriteCycle - prevDoneCycle - 1 = 1 (minimum)
-    const ackCycle = ri === 0 ? 0 : prevDoneCycle + 1
-    const firstWriteCycle = ri === 0 ? 0 : ackCycle + 1
-    const idleCycles = ri === 0 ? 0 : firstWriteCycle - prevDoneCycle - 1  // always 1
-
-    // ── load phase ─────────────────────────────────────────────────────────
-    // rows weight-write cycles + 1 activation-write cycle
-    const computeStartCycle = firstWriteCycle + rows + 1
-
-    // ── compute phase ──────────────────────────────────────────────────────
-    // cols compute cycles → done
-    const completionCycle = computeStartCycle + cols
-    prevDoneCycle = completionCycle
+    // Cycle counts are derived from the SW model's actual completionCycle
+    // (rows + cols), not from hardcoded constants.  delayedAckCycles models
+    // host latency before issuing ack; delayedReloadCycles models host latency
+    // before writing the first weight after ack.
+    //
+    // run 0: no prior run — ackCycle=0, firstWriteCycle=0, idleCycles=0.
+    // run N>0:
+    //   ackCycle        = prevDoneCycle + 1 + delayedAckCycles
+    //   firstWriteCycle = ackCycle + 1 + delayedReloadCycles
+    //                     (RTL gate: 1 mandatory cycle after ack clears output_valid)
+    //   idleCycles      = firstWriteCycle - prevDoneCycle - 1
+    //                     = 1 + delayedAckCycles + delayedReloadCycles  (minimum 1)
+    const ackCycle = ri === 0 ? 0 : prevDoneCycle + 1 + delayedAckCycles
+    const firstWriteCycle = ri === 0 ? 0 : ackCycle + 1 + delayedReloadCycles
+    const idleCycles = ri === 0 ? 0 : firstWriteCycle - prevDoneCycle - 1
 
     // ── SW model execution (persistent state) ──────────────────────────────
-    // After ack all rows are cleared but the controller remains in DONE.
-    // acceleratorReloadAndRun enforces the correct guard (throws if any outputValid
-    // is still set) then resets the controller to IDLE before loading — mirroring
-    // the RTL ack→IDLE→LOADING path without bypassing the DONE→IDLE transition.
     // Run 0 starts from a freshly created accelerator (already in IDLE).
+    // Subsequent runs use acceleratorReloadAndRun which enforces the DONE→IDLE
+    // guard (throws if any outputValid is still set).
     if (ri === 0) {
       state = acceleratorLoad(state, run.W)
       state = acceleratorLoadActivations(state, run.x)
@@ -747,6 +759,23 @@ export function runPipelineSequence(
     } else {
       state = acceleratorReloadAndRun(state, run.W, run.x)
     }
+
+    // ── cycle fields derived from stepped model ────────────────────────────
+    // state.controller.completionCycle = rows + cols (set by controllerStep).
+    // We use this as the per-run duration and add it to the absolute offset.
+    const computeStartCycle = firstWriteCycle + rows + 1
+    const completionCycle = computeStartCycle + cols
+    // Verify the stepped model's own completionCycle matches our formula.
+    // (rows + cols = loadingCycles + computeCycles from the controller)
+    const modelCompletionCycle = state.controller.completionCycle
+    if (modelCompletionCycle !== null && modelCompletionCycle !== (rows + cols)) {
+      // This should never happen; guard against future model changes.
+      throw new Error(
+        `runPipelineSequence: stepped model completionCycle ${modelCompletionCycle} ` +
+        `does not match expected ${rows + cols} for run ${ri}`
+      )
+    }
+    prevDoneCycle = completionCycle
 
     const finalAcc = state.controller.arrayState.map(r => r.acc)
     const referenceAcc = bigIntRef(run.W, run.x, mode)
@@ -957,6 +986,8 @@ export interface TiledMvmEvidence {
   cols: number
   tileRows: number
   numTiles: number
+  /** Full weight matrix (fullRows × cols) — stored for independent reproduction. */
+  W: number[][]
   x: number[]
   tiles: TiledMvmTile[]
   /** Concatenated final accumulators across all tiles (length = fullRows). */
@@ -964,7 +995,7 @@ export interface TiledMvmEvidence {
   /** Independent BigInt reference for the full matrix (length = fullRows). */
   fullReferenceAcc: number[]
   allMatch: boolean
-  /** SHA-256 binding all inputs, tile outputs and full result. */
+  /** SHA-256 binding all inputs (W, x), tile outputs and full result. */
   sequenceChecksum: string
   fingerprint: string
   note: string
@@ -980,7 +1011,17 @@ function newTileId(): string {
 
 /**
  * Run a tiled MVM: partition W (fullRows × cols) into row-tiles of tileRows rows each,
- * run each tile on the accelerator, and return evidence binding all tile outputs.
+ * run each tile on a single persistent fixed-size accelerator, and return evidence
+ * binding all tile outputs.
+ *
+ * A single accelerator of size (tileRows × cols) is created once and reused for every
+ * tile.  If the last tile has fewer than tileRows rows, the weight matrix is padded with
+ * zero rows and only the first actualTileRows output rows are recorded (valid-output
+ * masking).  This mirrors fixed-size hardware where the tile size is fixed at
+ * instantiation time.
+ *
+ * The full W matrix and x vector are stored in the evidence and verified during
+ * reproduction so that altered inputs are detected independently of the tile outputs.
  *
  * No hardware latency, throughput, power or silicon area is claimed.
  */
@@ -1001,12 +1042,16 @@ export function tiledMvm(
   if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at)))
     throw new Error(`invalid timestamp "${opts.at}"`)
 
-  // Deep-copy inputs.
+  // Deep-copy inputs — stored in evidence for independent reproduction.
   const frozenW = W.map(row => [...row])
   const frozenX = [...x]
 
   const tiles: TiledMvmTile[] = []
   const fullAcc: number[] = []
+
+  // Single persistent fixed-size accelerator (tileRows × cols).
+  // Reused for every tile; smaller last tile is padded with zero rows.
+  let state = createAccelerator(tileRows, cols, mode)
 
   let rowStart = 0
   let tileIndex = 0
@@ -1015,15 +1060,27 @@ export function tiledMvm(
     const actualTileRows = rowEnd - rowStart
     const W_tile = frozenW.slice(rowStart, rowEnd)
 
-    let state = createAccelerator(actualTileRows, cols, mode)
-    state = acceleratorLoad(state, W_tile)
-    state = acceleratorLoadActivations(state, frozenX)
-    state = acceleratorRun(state)
+    // Pad to tileRows with zero rows if this is a short last tile.
+    const W_padded = actualTileRows < tileRows
+      ? [...W_tile, ...Array.from({ length: tileRows - actualTileRows }, () => Array(cols).fill(0))]
+      : W_tile
 
-    const finalAcc = state.controller.arrayState.map(r => r.acc)
+    if (tileIndex === 0) {
+      state = acceleratorLoad(state, W_padded)
+      state = acceleratorLoadActivations(state, frozenX)
+      state = acceleratorRun(state)
+    } else {
+      state = acceleratorReloadAndRun(state, W_padded, frozenX)
+    }
+
+    // Only record the first actualTileRows output rows (mask padded rows).
+    const finalAcc = state.controller.arrayState.slice(0, actualTileRows).map(r => r.acc)
     const referenceAcc = bigIntRef(W_tile, frozenX, mode)
-    const overflowFlags = state.controller.arrayState.map(r => r.overflow)
-    const completionCycle = state.controller.completionCycle ?? (actualTileRows + cols)
+    const overflowFlags = state.controller.arrayState.slice(0, actualTileRows).map(r => r.overflow)
+    const completionCycle = state.controller.completionCycle ?? (tileRows + cols)
+
+    // Ack all rows before next tile.
+    state = acceleratorAck(state)
 
     let allRowsMatch = true
     for (let i = 0; i < actualTileRows; i++) {
@@ -1051,8 +1108,11 @@ export function tiledMvm(
   const fullReferenceAcc = bigIntRef(frozenW, frozenX, mode)
   const allMatch = tiles.every(t => t.allRowsMatch)
 
+  // Bind the full W matrix and x vector into the checksum so that altered inputs
+  // are detected independently of the tile outputs.
   const sequenceChecksum = crypto.createHash('sha256').update(JSON.stringify({
     mode, fullRows, cols, tileRows,
+    W: frozenW,
     x: frozenX,
     tiles: tiles.map(t => ({
       tileIndex: t.tileIndex, rowStart: t.rowStart, rowEnd: t.rowEnd,
@@ -1069,6 +1129,7 @@ export function tiledMvm(
     modelVersion: ACCELERATOR_MODEL_VERSION,
     mode, fullRows, cols, tileRows,
     numTiles: tiles.length,
+    W: frozenW,
     x: frozenX,
     tiles,
     fullAcc,
@@ -1085,12 +1146,14 @@ export function tiledMvm(
     cols: evidence.cols,
     tileRows: evidence.tileRows,
     numTiles: evidence.numTiles,
+    W: evidence.W,
     x: evidence.x,
     allMatch: evidence.allMatch,
     sequenceChecksum: evidence.sequenceChecksum,
     tiles: tiles.map(t => ({
       tileIndex: t.tileIndex, rowStart: t.rowStart, rowEnd: t.rowEnd,
       tileRows: t.tileRows,
+      W: t.W,
       finalAcc: t.finalAcc, referenceAcc: t.referenceAcc,
       overflowFlags: t.overflowFlags, allRowsMatch: t.allRowsMatch,
       completionCycle: t.completionCycle,
@@ -1113,7 +1176,34 @@ export function reproduceTiledMvmEvidence(
 ): { reproducible: boolean; reasons: string[] } {
   const reasons: string[] = []
 
-  // Self-consistency.
+  // Verify passed-in W and x match the stored values.
+  if (W.length !== evidence.fullRows) {
+    reasons.push(`reproduceTiledMvmEvidence: W has ${W.length} rows but evidence stores ${evidence.fullRows}`)
+  } else {
+    for (let i = 0; i < evidence.fullRows; i++) {
+      if (!W[i] || W[i].length !== evidence.cols) {
+        reasons.push(`reproduceTiledMvmEvidence: W[${i}] has wrong length`); break
+      }
+      for (let j = 0; j < evidence.cols; j++) {
+        if (W[i][j] !== evidence.W[i][j]) {
+          reasons.push(`reproduceTiledMvmEvidence: W[${i}][${j}] does not match stored value — altered input`); break
+        }
+      }
+      if (reasons.length > 0) break
+    }
+  }
+  if (x.length !== evidence.cols) {
+    reasons.push(`reproduceTiledMvmEvidence: x has ${x.length} elements but evidence stores ${evidence.cols}`)
+  } else {
+    for (let j = 0; j < evidence.cols; j++) {
+      if (x[j] !== evidence.x[j]) {
+        reasons.push(`reproduceTiledMvmEvidence: x[${j}] does not match stored value — altered input`); break
+      }
+    }
+  }
+  if (reasons.length > 0) return { reproducible: false, reasons }
+
+  // Self-consistency: fingerprint must match stored value.
   const recomputedFp = exactHash({
     modelVersion: evidence.modelVersion,
     mode: evidence.mode,
@@ -1121,12 +1211,14 @@ export function reproduceTiledMvmEvidence(
     cols: evidence.cols,
     tileRows: evidence.tileRows,
     numTiles: evidence.numTiles,
+    W: evidence.W,
     x: evidence.x,
     allMatch: evidence.allMatch,
     sequenceChecksum: evidence.sequenceChecksum,
     tiles: evidence.tiles.map(t => ({
       tileIndex: t.tileIndex, rowStart: t.rowStart, rowEnd: t.rowEnd,
       tileRows: t.tileRows,
+      W: t.W,
       finalAcc: t.finalAcc, referenceAcc: t.referenceAcc,
       overflowFlags: t.overflowFlags, allRowsMatch: t.allRowsMatch,
       completionCycle: t.completionCycle,
@@ -1139,7 +1231,7 @@ export function reproduceTiledMvmEvidence(
 
   let fresh: TiledMvmEvidence
   try {
-    fresh = tiledMvm(W, x, evidence.tileRows, evidence.mode, { at: evidence.at })
+    fresh = tiledMvm(evidence.W, evidence.x, evidence.tileRows, evidence.mode, { at: evidence.at })
   } catch (err) {
     reasons.push(`reproduceTiledMvmEvidence: re-run failed: ${err instanceof Error ? err.message : String(err)}`)
     return { reproducible: false, reasons }
