@@ -206,8 +206,8 @@ describe('W-07 CP-054 P1 — genuine RTL saturation (Icarus Verilog)', () => {
 // ── P2: Hardware evidence ─────────────────────────────────────────────────────
 
 describe('W-07 CP-054 P2 — hardware evidence mode binding', () => {
-  it('P2-version: HARDWARE_HARNESS_VERSION is 0.7.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.7.0')
+  it('P2-version: HARDWARE_HARNESS_VERSION is 0.8.0', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.8.0')
   })
 
   it('P2-wrap-mode: buildHardwareEvidence default mode=wrap, acceleratorMode=wrap', () => {
@@ -520,7 +520,7 @@ describe('W-07 CP-054 P5 — full verification (RTL, synthesis, regression)', ()
     expect(rSat.cyclesCompleted).toBe(24)
   }, 120_000)
 
-  it('P5-synth-wrap: SATURATE=0 synthesis exits 0, 4123 cells, 0 problems', () => {
+  it('P5-synth-wrap: SATURATE=0 synthesis exits 0, 4125 cells, 0 problems', () => {
     const tc = probeRtlToolchain()
     if (!tc.synthesisAvailable) return
     const env = buildRtlEnv()
@@ -542,12 +542,12 @@ describe('W-07 CP-054 P5 — full verification (RTL, synthesis, regression)', ()
       const out = execFileSync('yosys', ['-p', script], {
         encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'], env,
       })
-      expect(out).toMatch(/4123\s+cells/)
+      expect(out).toMatch(/4125\s+cells/)
       expect(out).toMatch(/Found and reported 0 problems/)
     } finally { fs.rmSync(tmp, { recursive: true, force: true }) }
   }, 120_000)
 
-  it('P5-synth-sat: SATURATE=1 synthesis exits 0, 4275 cells, 0 problems', () => {
+  it('P5-synth-sat: SATURATE=1 synthesis exits 0, 4277 cells, 0 problems', () => {
     const tc = probeRtlToolchain()
     if (!tc.synthesisAvailable) return
     const env = buildRtlEnv()
@@ -569,7 +569,7 @@ describe('W-07 CP-054 P5 — full verification (RTL, synthesis, regression)', ()
       const out = execFileSync('yosys', ['-p', script], {
         encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'], env,
       })
-      expect(out).toMatch(/4275\s+cells/)
+      expect(out).toMatch(/4277\s+cells/)
       expect(out).toMatch(/Found and reported 0 problems/)
     } finally { fs.rmSync(tmp, { recursive: true, force: true }) }
   }, 120_000)

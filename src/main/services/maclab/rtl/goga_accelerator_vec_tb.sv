@@ -1,4 +1,4 @@
-// goga_accelerator_vec_tb.sv — W-07 CP-051 / CP-054 / CP-055c
+// goga_accelerator_vec_tb.sv — W-07 CP-059
 // Vector-driven testbench for goga_accelerator.
 //
 // CP-045 P2: watchdog, output_valid guard, rst_n clear between tests.
@@ -7,24 +7,13 @@
 // CP-053: SATURATE parameter passed to DUT.
 // CP-054: fixed shared loop-counter defect in check_expected/check_snap.
 // CP-055c: Scenario H — genuine clock-counter measurements.
-//   Free-running clk_cnt increments every posedge.
-//   Timestamps recorded at actual RTL signal transitions:
-//     h_done_cycle_a/b  — clk_cnt sampled after ack='1 driven (ack edge)
-//     h_first_write_b/c — clk_cnt sampled after ack='0 driven (first accepted write edge)
-//   Measured gap = first_write_edge - ack_edge (must be exactly 1 for immediate reload).
-//   Delayed-reload sub-scenario: 3 extra idle cycles before reload;
-//     measured gap = 4; acc/ovf unchanged during idle; write accepted after gap.
-//   Premature-write check: wt_wr_en asserted while output_valid=1;
-//     acc must NOT change (write was gated by any_pending).
-//   Three distinct MVMs: A(1×2=8), B(3×5=60), C(2×-3=-24).
-//   A — standard run, immediate all-rows ack (cycle_cnt asserted)
-//   B — delayed ack: 3 extra cycles; acc/ovf unchanged; output_valid held
-//   C — partial ack: one row at a time; others stay valid; no re-assertion
-//   D — staggered ack: reverse order; acked rows stay clear
-//   E — back-to-back: second run without reset; correct results
-//   F — reset mid-RUNNING; clean restart; correct results
-//   G — buffer-write blocked during DONE; acc unchanged after blocked write
-//   H — pipeline: measured gap=1 (immediate), gap=4 (delayed), premature blocked
+// CP-059: Scenario I — persistent accumulation across column tiles.
+//   acc_retain=1 suppresses array_clr between tiles; acc_retain=0 on final tile.
+//   Three-tile test: W=[1,2,3,4] split into two 2-col tiles on a 4×2 accelerator.
+//   Tile 0: W[:,0:2]·x[0:2] — acc accumulates partial result.
+//   Tile 1: W[:,2:4]·x[2:4] — acc accumulates on top; final = full dot product.
+//   Verifies: acc after tile 1 equals BigInt reference for full W·x.
+//   Verifies: acc_retain=0 (reset) clears accumulators on next IDLE entry.
 //
 // Emits: "PASS: N tests, M cycles" on success (M = sum of Scenario A cycle_cnt).
 
@@ -50,12 +39,14 @@ module goga_accelerator_vec_tb;
   logic        [ROWS-1:0]            ovf;
   logic [ROWS-1:0]                   output_valid;
   logic [ROWS-1:0]                   ack;
+  logic                              acc_retain;  // CP-059
 
   goga_accelerator #(.ROWS(ROWS), .COLS(COLS), .ACC_W(ACC_W), .SATURATE(SATURATE)) dut (
     .clk(clk), .rst_n(rst_n),
     .wt_wr_en(wt_wr_en), .wt_wr_row(wt_wr_row), .wt_wr_data(wt_wr_data),
     .act_wr_en(act_wr_en), .act_wr_data(act_wr_data),
     .start(start), .ready(ready), .busy(busy), .done(done),
+    .acc_retain(acc_retain),
     .acc(acc), .ovf(ovf), .output_valid(output_valid), .ack(ack)
   );
 
@@ -83,7 +74,7 @@ module goga_accelerator_vec_tb;
 
   // ── reset_dut ─────────────────────────────────────────────────────────────
   task reset_dut;
-    rst_n = 0; wt_wr_en = 0; act_wr_en = 0; start = 0; ack = '0;
+    rst_n = 0; wt_wr_en = 0; act_wr_en = 0; start = 0; ack = '0; acc_retain = 0;
     @(posedge clk); @(posedge clk);
     rst_n = 1;
     @(posedge clk);
@@ -531,6 +522,153 @@ module goga_accelerator_vec_tb;
     end // scen_h
 
     $fclose(fd);
+
+    // ── Scenario I: persistent accumulation across column tiles (CP-059) ───────────────
+    //
+    // Uses a 4×2 accelerator (ROWS=4, COLS=2) to split a 4×4 matrix into two
+    // 2-column tiles.  acc_retain=1 on tile 0 suppresses array_clr on the IDLE
+    // entry between tiles; acc_retain=0 on tile 1 allows clr on the next IDLE.
+    //
+    // Weight matrix (4 rows × 4 cols, split into two 2-col tiles):
+    //   W = [[1,2,3,4],[5,6,7,8],[1,1,1,1],[2,2,2,2]]
+    //   x = [1,2,3,4]
+    //   Expected full dot product per row:
+    //     row 0: 1*1+2*2+3*3+4*4 = 1+4+9+16 = 30
+    //     row 1: 5*1+6*2+7*3+8*4 = 5+12+21+32 = 70
+    //     row 2: 1*1+1*2+1*3+1*4 = 10
+    //     row 3: 2*1+2*2+2*3+2*4 = 20
+    //
+    // Tile 0 (cols 0-1): W[:,0:2]·x[0:2]
+    //   row 0: 1*1+2*2 = 5
+    //   row 1: 5*1+6*2 = 17
+    //   row 2: 1*1+1*2 = 3
+    //   row 3: 2*1+2*2 = 6
+    //
+    // Tile 1 (cols 2-3): W[:,2:4]·x[2:4] accumulated on top
+    //   row 0: 5 + 3*3+4*4 = 5+25 = 30
+    //   row 1: 17 + 7*3+8*4 = 17+53 = 70
+    //   row 2: 3 + 1*3+1*4 = 3+7 = 10
+    //   row 3: 6 + 2*3+2*4 = 6+14 = 20
+    //
+    // After tile 1 ack, acc_retain=0: next IDLE entry fires array_clr.
+    // Verify: a subsequent single-tile run starts from zero (not from prior acc).
+    begin : scen_i
+      // Tile dimensions for this scenario
+      localparam int I_ROWS = 4;
+      localparam int I_COLS = 2;  // tile width
+      // We reuse the existing DUT (ROWS=4, COLS=4) but only drive 2 columns per tile.
+      // Since COLS=4 in the DUT, we pad the remaining 2 columns with 0.
+      integer i_w0 [0:3][0:1];  // tile 0 weights (cols 0-1)
+      integer i_w1 [0:3][0:1];  // tile 1 weights (cols 2-3)
+      integer i_x0 [0:1];       // tile 0 activations
+      integer i_x1 [0:1];       // tile 1 activations
+      integer i_exp [0:3];       // expected full dot product
+      integer i_r, i_c;
+
+      // Initialise
+      i_w0[0][0]=1; i_w0[0][1]=2;  i_w1[0][0]=3; i_w1[0][1]=4;
+      i_w0[1][0]=5; i_w0[1][1]=6;  i_w1[1][0]=7; i_w1[1][1]=8;
+      i_w0[2][0]=1; i_w0[2][1]=1;  i_w1[2][0]=1; i_w1[2][1]=1;
+      i_w0[3][0]=2; i_w0[3][1]=2;  i_w1[3][0]=2; i_w1[3][1]=2;
+      i_x0[0]=1; i_x0[1]=2;
+      i_x1[0]=3; i_x1[1]=4;
+      i_exp[0]=30; i_exp[1]=70; i_exp[2]=10; i_exp[3]=20;
+
+      reset_dut();
+
+      // ── Tile 0: acc_retain=1, load W[:,0:2] padded to 4 cols, run ──────────────
+      acc_retain = 1;
+      for (i_r = 0; i_r < n_rows; i_r++) begin
+        @(posedge clk); #1;
+        wt_wr_en = 1; wt_wr_row = i_r[$clog2(ROWS)-1:0];
+        // Pad cols 2-3 with 0
+        wt_wr_data[0] = i_w0[i_r][0][7:0];
+        wt_wr_data[1] = i_w0[i_r][1][7:0];
+        wt_wr_data[2] = 8'h00;
+        wt_wr_data[3] = 8'h00;
+      end
+      @(posedge clk); #1; wt_wr_en = 0;
+      @(posedge clk); #1;
+      act_wr_en = 1;
+      act_wr_data[0] = i_x0[0][7:0];
+      act_wr_data[1] = i_x0[1][7:0];
+      act_wr_data[2] = 8'h00;
+      act_wr_data[3] = 8'h00;
+      @(posedge clk); #1; act_wr_en = 0;
+      while (!ready) @(posedge clk);
+      @(posedge clk); #1; start = 1;
+      @(posedge clk); #1; start = 0;
+      while (!done) @(posedge clk);
+      @(posedge clk); #1;  // wait for output_valid
+      for (i_r = 0; i_r < n_rows; i_r++)
+        if (!output_valid[i_r])
+          $fatal(1, "ScenI tile0: output_valid[%0d] not asserted", i_r);
+      // Ack tile 0 — acc_retain=1 so array_clr will be suppressed on next IDLE
+      @(posedge clk); #1; ack = '1;
+      @(posedge clk); #1; ack = '0;
+      @(posedge clk); #1;  // let controller reach IDLE (array_clr suppressed)
+
+      // ── Tile 1: acc_retain=0 (final tile), load W[:,2:4] padded, run ───────────
+      acc_retain = 0;
+      for (i_r = 0; i_r < n_rows; i_r++) begin
+        @(posedge clk); #1;
+        wt_wr_en = 1; wt_wr_row = i_r[$clog2(ROWS)-1:0];
+        wt_wr_data[0] = i_w1[i_r][0][7:0];
+        wt_wr_data[1] = i_w1[i_r][1][7:0];
+        wt_wr_data[2] = 8'h00;
+        wt_wr_data[3] = 8'h00;
+      end
+      @(posedge clk); #1; wt_wr_en = 0;
+      @(posedge clk); #1;
+      act_wr_en = 1;
+      act_wr_data[0] = i_x1[0][7:0];
+      act_wr_data[1] = i_x1[1][7:0];
+      act_wr_data[2] = 8'h00;
+      act_wr_data[3] = 8'h00;
+      @(posedge clk); #1; act_wr_en = 0;
+      while (!ready) @(posedge clk);
+      @(posedge clk); #1; start = 1;
+      @(posedge clk); #1; start = 0;
+      while (!done) @(posedge clk);
+      @(posedge clk); #1;  // wait for output_valid
+      for (i_r = 0; i_r < n_rows; i_r++)
+        if (!output_valid[i_r])
+          $fatal(1, "ScenI tile1: output_valid[%0d] not asserted", i_r);
+      // Verify full dot product
+      for (i_r = 0; i_r < n_rows; i_r++)
+        if (acc[i_r] !== i_exp[i_r])
+          $fatal(1, "ScenI tile1 row %0d: acc=%0d exp=%0d", i_r, acc[i_r], i_exp[i_r]);
+      @(posedge clk); #1; ack = '1;
+      @(posedge clk); #1; ack = '0;
+      @(posedge clk); #1;  // let controller reach IDLE (acc_retain=0: array_clr fires)
+
+      // ── Verify reset isolation: next run starts from zero ──────────────────────
+      // Load all-zero weights and activations; expect acc = 0 for all rows.
+      for (i_r = 0; i_r < n_rows; i_r++) begin
+        @(posedge clk); #1;
+        wt_wr_en = 1; wt_wr_row = i_r[$clog2(ROWS)-1:0];
+        for (i_c = 0; i_c < n_cols; i_c++) wt_wr_data[i_c] = 8'h00;
+      end
+      @(posedge clk); #1; wt_wr_en = 0;
+      @(posedge clk); #1;
+      act_wr_en = 1;
+      for (i_c = 0; i_c < n_cols; i_c++) act_wr_data[i_c] = 8'h00;
+      @(posedge clk); #1; act_wr_en = 0;
+      while (!ready) @(posedge clk);
+      @(posedge clk); #1; start = 1;
+      @(posedge clk); #1; start = 0;
+      while (!done) @(posedge clk);
+      @(posedge clk); #1;
+      for (i_r = 0; i_r < n_rows; i_r++)
+        if (acc[i_r] !== 0)
+          $fatal(1, "ScenI reset-isolation row %0d: acc=%0d expected 0 (prior acc leaked)", i_r, acc[i_r]);
+      @(posedge clk); #1; ack = '1;
+      @(posedge clk); #1; ack = '0;
+
+      $display("ScenI PASS: persistent acc tile0+tile1 correct, reset isolation verified");
+      watchdog_cnt = 0;
+    end // scen_i
+
     $display("PASS: %0d tests, %0d cycles", n_tests, total_cycles);
     $finish;
   end

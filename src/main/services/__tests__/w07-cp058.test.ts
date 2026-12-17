@@ -8,7 +8,7 @@
  * P1 (12): Correctness — partial acc per tile, cross-tile sum, BigInt reference agreement.
  * P2 (11): Evidence integrity — W/x stored and bound, negative tamper tests.
  * P3 (10): Fixed-size accelerator — padding, completion cycle, tile layout.
- * P4  (7): Hardware evidence v0.7.0, reproduction in both modes.
+ * P4  (7): hardware evidence v0.8.0, reproduction in both modes.
  * P5  (5): Regression — validation errors, input freeze, version.
  *
  * No hardware latency, throughput, power or silicon area is claimed.
@@ -432,9 +432,9 @@ describe('W-07 CP-058 P3 — fixed-size accelerator, padding, tile layout', () =
 
 // ── P4: Hardware evidence ─────────────────────────────────────────────────────
 
-describe('W-07 CP-058 P4 — hardware evidence v0.7.0', () => {
-  it('P4-version: HARDWARE_HARNESS_VERSION is 0.7.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.7.0')
+describe('W-07 CP-058 P4 — hardware evidence v0.8.0', () => {
+  it('P4-version: HARDWARE_HARNESS_VERSION is 0.8.0', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.8.0')
   })
 
   it('P4-rc-tiled-in-hw-evidence: buildHardwareEvidence includes rowColTiledMvmEvidence', () => {

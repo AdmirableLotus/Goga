@@ -510,8 +510,8 @@ describe('W-07 CP-056c P3 — fixed-size accelerator, padding, valid-output mask
 // ── P4: Hardware evidence ─────────────────────────────────────────────────────
 
 describe('W-07 CP-056c P4 — hardware evidence v0.5.0', () => {
-  it('P4-version: HARDWARE_HARNESS_VERSION is 0.7.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.7.0')
+  it('P4-version: HARDWARE_HARNESS_VERSION is 0.8.0', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.8.0')
   })
 
   it('P4-tiled-in-hw-evidence: buildHardwareEvidence includes tiledMvmEvidence', () => {
@@ -560,7 +560,7 @@ describe('W-07 CP-056c P4 — hardware evidence v0.5.0', () => {
     expect(result.cyclesCompleted).toBe(108)
   }, 120_000)
 
-  it('P4-synth-wrap: SATURATE=0 synthesis 4123 cells, 0 problems', () => {
+  it('P4-synth-wrap: SATURATE=0 synthesis 4125 cells, 0 problems', () => {
     const tc = probeRtlToolchain()
     if (!tc.synthesisAvailable) return
     const env = buildRtlEnv()
@@ -582,7 +582,7 @@ describe('W-07 CP-056c P4 — hardware evidence v0.5.0', () => {
       const out = execFileSync('yosys', ['-p', script], {
         encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'], env,
       })
-      expect(out).toMatch(/4123\s+cells/)
+      expect(out).toMatch(/4125\s+cells/)
       expect(out).toMatch(/Found and reported 0 problems/)
     } finally { fs.rmSync(tmp, { recursive: true, force: true }) }
   }, 120_000)

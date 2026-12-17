@@ -14,7 +14,7 @@
  * P3: Timing contract reconciliation — rows+cols+3 at DONE, rows+cols+4 total
  * P4: Parameterized dimensions — 1x1, 1x8, 8x1, 2x3, 3x5, 4x4
  * P5: Overflow and recovery — accumulator overflow, back-to-back with overflow
- * P6: Synthesis — cell count 4123, 0 problems, stable netlist hash
+ * P6: Synthesis — cell count 4125, 0 problems, stable netlist hash
  *
  * No hardware latency, throughput, power or silicon area is claimed.
  */
@@ -440,13 +440,13 @@ describe('W-07 CP-051 P6 — Yosys synthesis after CP-051 changes', () => {
     } finally { fs.rmSync(tmp, { recursive: true, force: true }) }
   }, 120_000)
 
-  it('P6-C: goga_accelerator total cell count is 4123 (CP-051 adds done_d1, row_acked, any_pending)', () => {
+  it('P6-C: goga_accelerator total cell count is 4125 (CP-051 adds done_d1, row_acked, any_pending)', () => {
     const tc = probeRtlToolchain()
     if (!tc.synthesisAvailable) return
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-cp051-synth-'))
     try {
       const r = runYosys(accelScript(path.join(tmp, 'accel.json')))
-      expect(r.output).toMatch(/4123\s+cells/)
+      expect(r.output).toMatch(/4125\s+cells/)
     } finally { fs.rmSync(tmp, { recursive: true, force: true }) }
   }, 120_000)
 

@@ -356,6 +356,41 @@ export function reproduceAccelerator(
   return { reproducible: reasons.length === 0, reasons }
 }
 
+/**
+ * CP-059: Reload weights and activations for the next column tile, then run,
+ * WITHOUT clearing the MAC array accumulators.
+ *
+ * This models the RTL acc_retain path: the controller FSM and buffers are reset
+ * to IDLE so new weights/activations can be loaded, but the array_clr signal is
+ * suppressed — the accumulators retain their current values and the new tile's
+ * products are accumulated on top.
+ *
+ * Requires that no output rows are still pending (all outputValid cleared).
+ * Throws if any outputValid row is still set.
+ */
+export function acceleratorReloadAndRunPersistent(
+  acc: AcceleratorState,
+  W: number[][],
+  x: number[],
+): AcceleratorState {
+  if (acc.outputSignal.outputValid.some(v => v))
+    throw new Error('acceleratorReloadAndRunPersistent: pending output rows must be acknowledged before reloading')
+  // Preserve the current arrayState (accumulators + overflow flags).
+  const savedArrayState = acc.controller.arrayState
+  // Reset controller FSM and buffers (but we will restore arrayState immediately).
+  let next: AcceleratorState = {
+    ...acc,
+    controller: {
+      ...controllerReset(acc.controller),
+      arrayState: savedArrayState,  // restore — do NOT clear
+    },
+    outputSignal: resetOutputSignal(acc.outputSignal),
+  }
+  next = acceleratorLoad(next, W)
+  next = acceleratorLoadActivations(next, x)
+  return acceleratorRun(next)
+}
+
 // ── multi-run sequence evidence ──────────────────────────────────────────────────────────────────
 //
 // CP-052: sequence-level evidence binding inputs, outputs, ack transitions,
@@ -2063,7 +2098,372 @@ export function reproduceRowColTiledMvmEvidence(
   return { reproducible: reasons.length === 0, reasons }
 }
 
-// ── standard accelerator test cases ──────────────────────────────────────────────────────────────
+// ── persistent column-tiled MVM evidence ──────────────────────────────────────────────────────────
+//
+// CP-059: partition a wide matrix into column-tiles and run each tile on the single accelerator
+// WITHOUT clearing the accumulators between tiles.  The MAC array accumulates the full dot
+// product directly across all column tiles — no SW-side summation is needed.
+//
+// This models the RTL acc_retain path: the controller FSM and buffers are reset between tiles
+// but the array_clr signal is suppressed, so the accumulators retain their running totals.
+//
+// Tile layout:
+//   rows × fullCols matrix split into T tiles of tileCols columns each.
+//   If fullCols is not divisible by tileCols the last tile is narrower (zero-padded).
+//   Each tile runs one MVM on the persistent accelerator; the final acc after all tiles
+//   equals the full dot product W·x.
+//
+// Per-tile evidence records:
+//   accAfterTile  — the running accumulator state after this tile (rows values)
+//   tileContrib   — the contribution of this tile alone (accAfterTile − accBeforeTile)
+//   referenceContrib — independent BigInt reference for this tile's contribution
+//   overflowFlags — sticky overflow flags after this tile
+//
+// No hardware latency, throughput, power or silicon area is claimed.
+
+export interface PersistentColTiledMvmTile {
+  tileIndex: number
+  colStart: number
+  colEnd: number          // exclusive
+  actualTileCols: number
+  W: number[][]           // rows × actualTileCols
+  x: number[]             // actualTileCols
+  /** Running accumulator state after this tile (rows values). */
+  accAfterTile: number[]
+  /** Contribution of this tile: accAfterTile[i] − accBeforeTile[i] (INT32 wrap/sat). */
+  tileContrib: number[]
+  /** Independent BigInt reference for this tile's contribution alone. */
+  referenceContrib: number[]
+  overflowFlags: boolean[]
+  allRowsMatch: boolean
+  completionCycle: number
+}
+
+export interface PersistentColTiledMvmEvidence {
+  id: string
+  at: string
+  modelVersion: string
+  mode: OverflowMode
+  rows: number
+  fullCols: number
+  tileCols: number
+  numTiles: number
+  /** Full weight matrix (rows × fullCols) — stored for independent reproduction. */
+  W: number[][]
+  /** Full activation vector (fullCols) — stored for independent reproduction. */
+  x: number[]
+  tiles: PersistentColTiledMvmTile[]
+  /** Final accumulator after all tiles (length = rows). Equals the full dot product. */
+  fullAcc: number[]
+  /** Independent BigInt reference for the full matrix (length = rows). */
+  fullReferenceAcc: number[]
+  allMatch: boolean
+  sequenceChecksum: string
+  fingerprint: string
+  note: string
+}
+
+const PERSISTENT_COL_TILED_NOTE =
+  'Software model only. Accumulators persist across column tiles without clearing; ' +
+  'the MAC array accumulates the full dot product directly. ' +
+  'No hardware latency, throughput, power or silicon area is claimed or implied.'
+
+function newPersistColTileId(): string {
+  try { return `macpct-${crypto.randomUUID()}` } catch { return `macpct-${Date.now()}` }
+}
+
+/**
+ * CP-059: Run a persistent column-tiled MVM.
+ * Partitions W (rows × fullCols) into column-tiles of tileCols columns each.
+ * Runs each tile on a single persistent fixed-size accelerator WITHOUT clearing
+ * the accumulators between tiles.  The final accumulator equals the full dot product.
+ *
+ * No hardware latency, throughput, power or silicon area is claimed.
+ */
+export function persistentColTiledMvm(
+  W: number[][],
+  x: number[],
+  tileCols: number,
+  mode: OverflowMode = 'wrap',
+  opts: { id?: string; at?: string } = {},
+): PersistentColTiledMvmEvidence {
+  if (typeof mode !== 'string' || !['wrap', 'saturate'].includes(mode))
+    throw new Error(`overflow mode must be 'wrap' or 'saturate' (got ${String(mode)})`)
+  const rows = W.length
+  const fullCols = x.length
+  assertDim('rows', rows, MAX_ARRAY_ROWS)
+  assertDim('fullCols', fullCols, MAX_ARRAY_COLS)
+  assertDim('tileCols', tileCols, MAX_ARRAY_COLS)
+  if (tileCols > fullCols)
+    throw new Error(`persistentColTiledMvm: tileCols (${tileCols}) must not exceed fullCols (${fullCols})`)
+  if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at)))
+    throw new Error(`invalid timestamp "${opts.at}"`)
+
+  // Validate W: rectangular, correct column count, all INT8.
+  for (let i = 0; i < rows; i++) {
+    if (!Array.isArray(W[i]))
+      throw new Error(`persistentColTiledMvm: W[${i}] is not an array`)
+    if (W[i].length !== fullCols)
+      throw new Error(`persistentColTiledMvm: W[${i}] has ${W[i].length} columns but x has ${fullCols} elements`)
+    for (let j = 0; j < fullCols; j++) {
+      const v = W[i][j]
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < INT8_MIN || v > INT8_MAX)
+        throw new Error(`persistentColTiledMvm: W[${i}][${j}] must be a signed INT8 integer in [${INT8_MIN}, ${INT8_MAX}] (got ${String(v)})`)
+    }
+  }
+  // Validate x: all INT8.
+  for (let j = 0; j < fullCols; j++) {
+    const v = x[j]
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < INT8_MIN || v > INT8_MAX)
+      throw new Error(`persistentColTiledMvm: x[${j}] must be a signed INT8 integer in [${INT8_MIN}, ${INT8_MAX}] (got ${String(v)})`)
+  }
+
+  const frozenW = W.map(row => [...row])
+  const frozenX = [...x]
+
+  const tiles: PersistentColTiledMvmTile[] = []
+
+  // Single persistent fixed-size accelerator (rows × tileCols).
+  let state = createAccelerator(rows, tileCols, mode)
+  let firstTile = true
+
+  let colStart = 0
+  let tileIndex = 0
+  while (colStart < fullCols) {
+    const colEnd = Math.min(colStart + tileCols, fullCols)
+    const actualTileCols = colEnd - colStart
+
+    const W_tile = frozenW.map(row => row.slice(colStart, colEnd))
+    const x_tile = frozenX.slice(colStart, colEnd)
+
+    // Pad to tileCols with zero columns if this is a short last tile.
+    const W_padded = actualTileCols < tileCols
+      ? frozenW.map(row => [...row.slice(colStart, colEnd), ...Array(tileCols - actualTileCols).fill(0)])
+      : W_tile
+    const x_padded = actualTileCols < tileCols
+      ? [...x_tile, ...Array(tileCols - actualTileCols).fill(0)]
+      : x_tile
+
+    // Record accumulator state before this tile.
+    const accBeforeTile = state.controller.arrayState.map(r => r.acc)
+
+    if (firstTile) {
+      state = acceleratorLoad(state, W_padded)
+      state = acceleratorLoadActivations(state, x_padded)
+      state = acceleratorRun(state)
+      firstTile = false
+    } else {
+      // Persistent reload: preserve accumulators, reset FSM/buffers only.
+      state = acceleratorReloadAndRunPersistent(state, W_padded, x_padded)
+    }
+
+    const accAfterTile = state.controller.arrayState.map(r => r.acc)
+    const overflowFlags = state.controller.arrayState.map(r => r.overflow)
+    const completionCycle = state.controller.completionCycle ?? (rows + tileCols)
+
+    // Tile contribution: accAfterTile − accBeforeTile in INT32.
+    const tileContrib = accAfterTile.map((v, i) => {
+      const diff = v - accBeforeTile[i]
+      return mode === 'saturate'
+        ? (diff > INT32_MAX ? INT32_MAX : diff < INT32_MIN ? INT32_MIN : diff)
+        : wrapInt32(diff)
+    })
+
+    // Independent BigInt reference for this tile's contribution.
+    const referenceContrib = bigIntRef(W_tile, x_tile, mode)
+
+    // Ack all rows before next tile.
+    state = acceleratorAck(state)
+
+    let allRowsMatch = true
+    for (let i = 0; i < rows; i++) {
+      if (tileContrib[i] !== referenceContrib[i]) { allRowsMatch = false; break }
+    }
+
+    tiles.push({
+      tileIndex,
+      colStart,
+      colEnd,
+      actualTileCols,
+      W: W_tile,
+      x: x_tile,
+      accAfterTile,
+      tileContrib,
+      referenceContrib,
+      overflowFlags,
+      allRowsMatch,
+      completionCycle,
+    })
+    colStart = colEnd
+    tileIndex++
+  }
+
+  // Final accumulator = accAfterTile of the last tile.
+  const fullAcc = tiles[tiles.length - 1].accAfterTile
+  const fullReferenceAcc = bigIntRef(frozenW, frozenX, mode)
+  const allMatch = tiles.every(t => t.allRowsMatch) &&
+    fullAcc.every((v, i) => v === fullReferenceAcc[i])
+
+  const sequenceChecksum = crypto.createHash('sha256').update(JSON.stringify({
+    mode, rows, fullCols, tileCols,
+    W: frozenW, x: frozenX,
+    tiles: tiles.map(t => ({
+      tileIndex: t.tileIndex, colStart: t.colStart, colEnd: t.colEnd,
+      W: t.W, x: t.x,
+      accAfterTile: t.accAfterTile, tileContrib: t.tileContrib,
+      referenceContrib: t.referenceContrib,
+      overflowFlags: t.overflowFlags, completionCycle: t.completionCycle,
+    })),
+    fullAcc, fullReferenceAcc,
+  })).digest('hex')
+
+  const evidence: PersistentColTiledMvmEvidence = {
+    id: opts.id?.trim() || newPersistColTileId(),
+    at: (opts.at !== undefined ? new Date(opts.at) : new Date()).toISOString(),
+    modelVersion: ACCELERATOR_MODEL_VERSION,
+    mode, rows, fullCols, tileCols,
+    numTiles: tiles.length,
+    W: frozenW, x: frozenX,
+    tiles, fullAcc, fullReferenceAcc, allMatch,
+    sequenceChecksum, fingerprint: '', note: PERSISTENT_COL_TILED_NOTE,
+  }
+  evidence.fingerprint = exactHash({
+    modelVersion: evidence.modelVersion,
+    mode: evidence.mode,
+    rows: evidence.rows,
+    fullCols: evidence.fullCols,
+    tileCols: evidence.tileCols,
+    numTiles: evidence.numTiles,
+    W: evidence.W, x: evidence.x,
+    allMatch: evidence.allMatch,
+    sequenceChecksum: evidence.sequenceChecksum,
+    tiles: tiles.map(t => ({
+      tileIndex: t.tileIndex, colStart: t.colStart, colEnd: t.colEnd,
+      actualTileCols: t.actualTileCols,
+      W: t.W, x: t.x,
+      accAfterTile: t.accAfterTile, tileContrib: t.tileContrib,
+      referenceContrib: t.referenceContrib,
+      overflowFlags: t.overflowFlags, allRowsMatch: t.allRowsMatch,
+      completionCycle: t.completionCycle,
+    })),
+    fullAcc: evidence.fullAcc,
+    fullReferenceAcc: evidence.fullReferenceAcc,
+  })
+  return evidence
+}
+
+/**
+ * CP-059: independently reproduce a PersistentColTiledMvmEvidence record.
+ */
+export function reproducePersistentColTiledMvmEvidence(
+  evidence: PersistentColTiledMvmEvidence,
+  W: number[][],
+  x: number[],
+): { reproducible: boolean; reasons: string[] } {
+  const reasons: string[] = []
+
+  // Verify passed-in W and x match stored values.
+  if (W.length !== evidence.rows) {
+    reasons.push(`reproducePersistentColTiledMvmEvidence: W has ${W.length} rows but evidence stores ${evidence.rows}`)
+  } else {
+    for (let i = 0; i < evidence.rows; i++) {
+      if (!W[i] || W[i].length !== evidence.fullCols) {
+        reasons.push(`reproducePersistentColTiledMvmEvidence: W[${i}] has wrong length`); break
+      }
+      for (let j = 0; j < evidence.fullCols; j++) {
+        if (W[i][j] !== evidence.W[i][j]) {
+          reasons.push(`reproducePersistentColTiledMvmEvidence: W[${i}][${j}] does not match stored value — altered input`); break
+        }
+      }
+      if (reasons.length > 0) break
+    }
+  }
+  if (x.length !== evidence.fullCols) {
+    reasons.push(`reproducePersistentColTiledMvmEvidence: x has ${x.length} elements but evidence stores ${evidence.fullCols}`)
+  } else {
+    for (let j = 0; j < evidence.fullCols; j++) {
+      if (x[j] !== evidence.x[j]) {
+        reasons.push(`reproducePersistentColTiledMvmEvidence: x[${j}] does not match stored value — altered input`); break
+      }
+    }
+  }
+  if (reasons.length > 0) return { reproducible: false, reasons }
+
+  // Self-consistency.
+  const recomputedFp = exactHash({
+    modelVersion: evidence.modelVersion,
+    mode: evidence.mode,
+    rows: evidence.rows,
+    fullCols: evidence.fullCols,
+    tileCols: evidence.tileCols,
+    numTiles: evidence.numTiles,
+    W: evidence.W, x: evidence.x,
+    allMatch: evidence.allMatch,
+    sequenceChecksum: evidence.sequenceChecksum,
+    tiles: evidence.tiles.map(t => ({
+      tileIndex: t.tileIndex, colStart: t.colStart, colEnd: t.colEnd,
+      actualTileCols: t.actualTileCols,
+      W: t.W, x: t.x,
+      accAfterTile: t.accAfterTile, tileContrib: t.tileContrib,
+      referenceContrib: t.referenceContrib,
+      overflowFlags: t.overflowFlags, allRowsMatch: t.allRowsMatch,
+      completionCycle: t.completionCycle,
+    })),
+    fullAcc: evidence.fullAcc,
+    fullReferenceAcc: evidence.fullReferenceAcc,
+  })
+  if (recomputedFp !== evidence.fingerprint)
+    reasons.push('persistent col-tiled MVM evidence does not match its own fingerprint — it was altered after recording')
+
+  let fresh: PersistentColTiledMvmEvidence
+  try {
+    fresh = persistentColTiledMvm(evidence.W, evidence.x, evidence.tileCols, evidence.mode, { at: evidence.at })
+  } catch (err) {
+    reasons.push(`reproducePersistentColTiledMvmEvidence: re-run failed: ${err instanceof Error ? err.message : String(err)}`)
+    return { reproducible: false, reasons }
+  }
+
+  if (fresh.fingerprint !== evidence.fingerprint)
+    reasons.push('re-running the persistent col-tiled MVM produced a different fingerprint — it does not reproduce')
+  if (fresh.sequenceChecksum !== evidence.sequenceChecksum)
+    reasons.push('sequenceChecksum does not reproduce — output values were altered after recording')
+  if (fresh.allMatch !== evidence.allMatch)
+    reasons.push('allMatch does not reproduce — altered after recording')
+  if (fresh.numTiles !== evidence.numTiles)
+    reasons.push(`numTiles does not reproduce — stored ${evidence.numTiles}, fresh ${fresh.numTiles}`)
+
+  for (let ti = 0; ti < fresh.tiles.length; ti++) {
+    const ft = fresh.tiles[ti], et = evidence.tiles[ti]
+    if (!et) { reasons.push(`tile ${ti} missing from stored evidence`); break }
+    for (let ri = 0; ri < fresh.rows; ri++) {
+      if (ft.accAfterTile[ri] !== et.accAfterTile[ri]) {
+        reasons.push(`tile ${ti} row ${ri} accAfterTile does not reproduce — altered after recording`); break
+      }
+      if (ft.tileContrib[ri] !== et.tileContrib[ri]) {
+        reasons.push(`tile ${ti} row ${ri} tileContrib does not reproduce — altered after recording`); break
+      }
+      if (ft.referenceContrib[ri] !== et.referenceContrib[ri]) {
+        reasons.push(`tile ${ti} row ${ri} referenceContrib does not reproduce — altered after recording`); break
+      }
+    }
+    if (ft.completionCycle !== et.completionCycle)
+      reasons.push(`tile ${ti} completionCycle does not reproduce — altered after recording`)
+    if (reasons.length > 0) break
+  }
+
+  for (let ri = 0; ri < fresh.rows; ri++) {
+    if (fresh.fullAcc[ri] !== evidence.fullAcc[ri]) {
+      reasons.push(`fullAcc[${ri}] does not reproduce — altered after recording`); break
+    }
+    if (fresh.fullReferenceAcc[ri] !== evidence.fullReferenceAcc[ri]) {
+      reasons.push(`fullReferenceAcc[${ri}] does not reproduce — altered after recording`); break
+    }
+  }
+
+  return { reproducible: reasons.length === 0, reasons }
+}
+
+// ── standard accelerator test cases ──────────────────────────────────────────────────────────────────
 
 function mulberry32(seed: number): () => number {
   let s = seed >>> 0

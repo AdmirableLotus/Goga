@@ -1,4 +1,4 @@
-// goga_accelerator.sv — W-07 CP-051
+// goga_accelerator.sv — W-07 CP-059
 // Top-level integrated Goga-MAC accelerator.
 //
 // CP-045 P2 fixes:
@@ -9,6 +9,10 @@
 // CP-051: buffer-write gate extended to DONE state — writes are blocked while any
 //   output_valid row is still pending, preventing corruption of the next run's buffers
 //   before the current results are consumed.
+// CP-059: acc_retain input — when asserted, suppresses array_clr in IDLE so accumulators
+//   persist across back-to-back column tiles.  The host asserts acc_retain before the
+//   first tile and deasserts it on the final tile so the array_clr fires on the next IDLE
+//   entry (beginning of the next row-group or standalone MVM).
 //
 // Connects:
 //   goga_weight_buffer    — ROWS × COLS INT8 weight storage
@@ -63,6 +67,10 @@ module goga_accelerator #(
   output logic                                  ready,
   output logic                                  busy,
   output logic                                  done,
+
+  // CP-059: accumulator-retain — when asserted, suppresses array_clr in IDLE
+  // so accumulators persist across back-to-back column tiles.
+  input  logic                                  acc_retain,
 
   // Results
   output logic signed [ROWS-1:0][ACC_W-1:0]     acc,
@@ -170,9 +178,10 @@ module goga_accelerator #(
 
   assign busy = busy_int;
   assign done = done_pulse;
-  // Assert clr only when controller is in IDLE — not during LOADING, READY, RUNNING or DONE.
-  // This prevents clearing accumulators while weights are being loaded.
-  assign array_clr = idle_out & rst_n;
+  // CP-059: assert clr only when controller is in IDLE AND acc_retain is not asserted.
+  // When acc_retain=1, the accumulators persist into the next column tile.
+  // When acc_retain=0 (default), clr fires on every IDLE entry (original behaviour).
+  assign array_clr = idle_out & rst_n & ~acc_retain;
 
   // Output-valid
   goga_mac_output #(.ROWS(ROWS)) out_reg (

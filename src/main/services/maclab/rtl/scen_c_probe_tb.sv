@@ -21,12 +21,14 @@ module scen_c_probe_tb;
   logic        [ROWS-1:0]            ovf;
   logic [ROWS-1:0]                   output_valid;
   logic [ROWS-1:0]                   ack;
+  logic                              acc_retain = 0;  // CP-059: tie low
 
   goga_accelerator #(.ROWS(ROWS),.COLS(COLS),.ACC_W(ACC_W)) dut (
     .clk(clk),.rst_n(rst_n),
     .wt_wr_en(wt_wr_en),.wt_wr_row(wt_wr_row),.wt_wr_data(wt_wr_data),
     .act_wr_en(act_wr_en),.act_wr_data(act_wr_data),
     .start(start),.ready(ready),.busy(busy),.done(done),
+    .acc_retain(acc_retain),
     .acc(acc),.ovf(ovf),.output_valid(output_valid),.ack(ack)
   );
 
