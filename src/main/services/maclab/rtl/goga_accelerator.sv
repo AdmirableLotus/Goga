@@ -41,9 +41,10 @@
 
 `timescale 1ns/1ps
 module goga_accelerator #(
-  parameter int ROWS  = 4,
-  parameter int COLS  = 4,
-  parameter int ACC_W = 32
+  parameter int ROWS     = 4,
+  parameter int COLS     = 4,
+  parameter int ACC_W    = 32,
+  parameter bit SATURATE = 0
 ) (
   input  logic                                  clk,
   input  logic                                  rst_n,
@@ -122,7 +123,7 @@ module goga_accelerator #(
   );
 
   // MAC array — clr asserted during IDLE to clear accumulators before each new run
-  goga_mac_array #(.ROWS(ROWS), .COLS(COLS), .ACC_W(ACC_W)) array (
+  goga_mac_array #(.ROWS(ROWS), .COLS(COLS), .ACC_W(ACC_W), .SATURATE(SATURATE)) array (
     .clk   (clk),
     .rst_n (rst_n),
     .clr   (array_clr),

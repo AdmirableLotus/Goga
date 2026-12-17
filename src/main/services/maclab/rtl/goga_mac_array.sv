@@ -35,9 +35,10 @@
 
 `timescale 1ns/1ps
 module goga_mac_array #(
-  parameter int ROWS  = 4,
-  parameter int COLS  = 4,
-  parameter int ACC_W = 32
+  parameter int ROWS     = 4,
+  parameter int COLS     = 4,
+  parameter int ACC_W    = 32,
+  parameter bit SATURATE = 0
 ) (
   input  logic                                  clk,
   input  logic                                  rst_n,
@@ -53,7 +54,7 @@ module goga_mac_array #(
   genvar i;
   generate
     for (i = 0; i < ROWS; i++) begin : row
-      goga_mac #(.ACC_W(ACC_W)) mac_inst (
+      goga_mac #(.ACC_W(ACC_W), .SATURATE(SATURATE)) mac_inst (
         .clk   (clk),
         .rst_n (rst_n),
         .en    (en),

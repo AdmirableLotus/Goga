@@ -20,6 +20,7 @@ module goga_accelerator_vec_tb;
   parameter int ROWS       = 4;
   parameter int COLS       = 4;
   parameter int ACC_W      = 32;
+  parameter bit SATURATE   = 0;
   parameter int MAX_CYCLES = 200000;
 
   logic                              clk = 0;
@@ -36,7 +37,7 @@ module goga_accelerator_vec_tb;
   logic [ROWS-1:0]                   output_valid;
   logic [ROWS-1:0]                   ack;
 
-  goga_accelerator #(.ROWS(ROWS), .COLS(COLS), .ACC_W(ACC_W)) dut (
+  goga_accelerator #(.ROWS(ROWS), .COLS(COLS), .ACC_W(ACC_W), .SATURATE(SATURATE)) dut (
     .clk(clk), .rst_n(rst_n),
     .wt_wr_en(wt_wr_en), .wt_wr_row(wt_wr_row), .wt_wr_data(wt_wr_data),
     .act_wr_en(act_wr_en), .act_wr_data(act_wr_data),
