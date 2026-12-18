@@ -1,0 +1,35 @@
+# synth_goga_accelerator_sat.ys — W-07 CP-067
+# Reproducible generic synthesis of goga_accelerator with SATURATE=1.
+#
+# Elaborates the full accelerator hierarchy (saturating overflow mode) to
+# technology-independent gates and reports cell/area statistics and structural
+# checks. This is NOT silicon and NOT a functional proof: functional equivalence
+# is the job of goga_accelerator_vec_tb.sv against the software reference.
+#
+# Run from this rtl/ directory:
+#   yosys -s synth_goga_accelerator_sat.ys
+#
+# Toolchain blocker on this host: yosys is not installed.
+# Install: apt install yosys  /  brew install yosys  /
+#          OSS CAD Suite: https://github.com/YosysHQ/oss-cad-suite-build/releases
+
+read_verilog -sv goga_mac.sv
+read_verilog -sv goga_mac_array.sv
+read_verilog -sv goga_weight_buffer.sv
+read_verilog -sv goga_activation_buffer.sv
+read_verilog -sv goga_mac_controller.sv
+read_verilog -sv goga_mac_output.sv
+read_verilog -sv goga_accelerator.sv
+chparam -set SATURATE 1 goga_accelerator
+hierarchy -top goga_accelerator
+proc
+opt
+fsm
+opt
+memory
+opt
+techmap
+opt
+stat
+check -assert
+write_json goga_accelerator_sat_netlist.json

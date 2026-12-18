@@ -297,7 +297,7 @@ describe('W-07 CP-066 P4 — HardwareEvidence integration', () => {
   })
 
   it('P4-version-is-0.15.0: HARDWARE_HARNESS_VERSION is exactly 0.15.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.15.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.16.0')
   })
 })
 

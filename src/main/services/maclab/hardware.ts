@@ -41,7 +41,7 @@ import {
   type RowColPersistentMvmEvidence, type Combined2dTiledMvmEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.15.0'
+export const HARDWARE_HARNESS_VERSION = '0.16.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -899,6 +899,10 @@ export interface HardwareEvidence {
   tileDispatchRtlEvidence: TileDispatchRtlResult
   /** CP-066: Yosys synthesis evidence for goga_tile_dispatch. */
   tileDispatchSynthEvidence: TileDispatchSynthResult
+  /** CP-067: Yosys synthesis evidence for goga_accelerator SATURATE=0. */
+  acceleratorSynthEvidence: AcceleratorSynthResult
+  /** CP-067: Yosys synthesis evidence for goga_accelerator SATURATE=1. */
+  acceleratorSynthSatEvidence: AcceleratorSynthResult
   fingerprint: string
 }
 
@@ -1069,6 +1073,82 @@ export function runRtlAccRetainComparison(
     }
     return { ran: true, passed: true, output: sim.trim(), blocker: null,
       failureKind: null, scenariosPassed, scenariosCount, tbSourceHash }
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+}
+
+// ── CP-067: Yosys synthesis evidence for goga_accelerator ──────────────────
+
+export interface AcceleratorSynthResult {
+  ran: boolean
+  passed: boolean
+  output: string
+  blocker: string | null
+  failureKind: RtlSimFailureKind
+  /** SATURATE parameter used for this synthesis run (0 or 1). */
+  saturate: 0 | 1
+  /** Total cell count reported by Yosys stat (all modules flattened). */
+  totalCells: number
+  /** SHA-256 of the synthesis script used for this run. */
+  synthScriptHash: string
+  /** SHA-256 of goga_accelerator.sv used for this run. */
+  rtlSourceHash: string
+}
+
+/**
+ * CP-067: run Yosys synthesis on goga_accelerator (SATURATE=0 or SATURATE=1).
+ * Parses the total cell count from the stat output.
+ * NEVER fabricates a pass.
+ */
+export function runYosysAcceleratorSynthesis(
+  saturate: 0 | 1 = 0,
+  rtlDir: string = path.join(__dirname, 'rtl'),
+): AcceleratorSynthResult {
+  const scriptName = saturate === 1 ? 'synth_goga_accelerator_sat.ys' : 'synth_goga_accelerator.ys'
+  const scriptPath = path.join(rtlDir, scriptName)
+  const srcPath = path.join(rtlDir, 'goga_accelerator.sv')
+  let synthScriptHash = '(not found)'
+  let rtlSourceHash = '(not found)'
+  try { synthScriptHash = crypto.createHash('sha256').update(fs.readFileSync(scriptPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+  try { rtlSourceHash = crypto.createHash('sha256').update(fs.readFileSync(srcPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+  const noSim: AcceleratorSynthResult = {
+    ran: false, passed: false, output: '', blocker: '', failureKind: 'toolchain-missing',
+    saturate, totalCells: 0, synthScriptHash, rtlSourceHash,
+  }
+  const tc = probeRtlToolchain()
+  if (!tc.synthesisAvailable) return { ...noSim, blocker: tc.blockerMessage }
+  const rtlEnv = buildRtlEnv()
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `goga-acc-synth${saturate}-`))
+  try {
+    const srcFiles = [
+      'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+      'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+      'goga_mac_output.sv', 'goga_accelerator.sv', scriptName,
+    ]
+    for (const f of srcFiles) {
+      try { fs.copyFileSync(path.join(rtlDir, f), path.join(tmp, f)) } catch { /* best effort */ }
+    }
+    let out: string
+    try {
+      out = execFileSync('yosys', ['-s', path.join(tmp, scriptName)],
+        { encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv, cwd: tmp })
+    } catch (err: any) {
+      const errOut = (err?.stdout ?? '') + (err?.stderr ?? '')
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: `Yosys accelerator synthesis (SATURATE=${saturate}) failed: ${err instanceof Error ? err.message : String(err)}`,
+        output: errOut }
+    }
+    const hasFail = /\b(error|assert)\b/i.test(out)
+    const cellMatches = [...out.matchAll(/(\d+)\s+cells/gi)]
+    const totalCells = cellMatches.length > 0 ? Number(cellMatches[cellMatches.length - 1][1]) : 0
+    if (hasFail || totalCells === 0) {
+      return { ran: true, passed: false, output: out.trim(),
+        blocker: `Yosys accelerator synthesis (SATURATE=${saturate}) reported errors or zero cells`,
+        failureKind: 'runtime-error', saturate, totalCells, synthScriptHash, rtlSourceHash }
+    }
+    return { ran: true, passed: true, output: out.trim(), blocker: null,
+      failureKind: null, saturate, totalCells, synthScriptHash, rtlSourceHash }
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
   }
@@ -1464,6 +1544,38 @@ export function buildHardwareEvidence(opts: {
             totalCells: 0, synthScriptHash, rtlSourceHash,
           } as TileDispatchSynthResult
         })(),
+    acceleratorSynthEvidence: opts.runSimulation
+      ? runYosysAcceleratorSynthesis(0, rtlDir)
+      : (() => {
+          const scriptPath = path.join(rtlDir, 'synth_goga_accelerator.ys')
+          const srcPath = path.join(rtlDir, 'goga_accelerator.sv')
+          let synthScriptHash = '(not found)'
+          let rtlSourceHash = '(not found)'
+          try { synthScriptHash = crypto.createHash('sha256').update(fs.readFileSync(scriptPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+          try { rtlSourceHash = crypto.createHash('sha256').update(fs.readFileSync(srcPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+          return {
+            ran: false, passed: false, output: '',
+            blocker: toolchain.synthesisAvailable ? 'runSimulation not requested' : toolchain.blockerMessage,
+            failureKind: toolchain.synthesisAvailable ? null : 'toolchain-missing',
+            saturate: 0 as 0 | 1, totalCells: 0, synthScriptHash, rtlSourceHash,
+          } as AcceleratorSynthResult
+        })(),
+    acceleratorSynthSatEvidence: opts.runSimulation
+      ? runYosysAcceleratorSynthesis(1, rtlDir)
+      : (() => {
+          const scriptPath = path.join(rtlDir, 'synth_goga_accelerator_sat.ys')
+          const srcPath = path.join(rtlDir, 'goga_accelerator.sv')
+          let synthScriptHash = '(not found)'
+          let rtlSourceHash = '(not found)'
+          try { synthScriptHash = crypto.createHash('sha256').update(fs.readFileSync(scriptPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+          try { rtlSourceHash = crypto.createHash('sha256').update(fs.readFileSync(srcPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+          return {
+            ran: false, passed: false, output: '',
+            blocker: toolchain.synthesisAvailable ? 'runSimulation not requested' : toolchain.blockerMessage,
+            failureKind: toolchain.synthesisAvailable ? null : 'toolchain-missing',
+            saturate: 1 as 0 | 1, totalCells: 0, synthScriptHash, rtlSourceHash,
+          } as AcceleratorSynthResult
+        })(),
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -1689,6 +1801,17 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     tileDispatchSynthTotalCells: e.tileDispatchSynthEvidence.totalCells,
     tileDispatchSynthScriptHash: e.tileDispatchSynthEvidence.synthScriptHash,
     tileDispatchSynthRtlSourceHash: e.tileDispatchSynthEvidence.rtlSourceHash,
+    // CP-067: bind accelerator synthesis evidence (wrap and saturate).
+    acceleratorSynthRan: e.acceleratorSynthEvidence.ran,
+    acceleratorSynthPassed: e.acceleratorSynthEvidence.passed,
+    acceleratorSynthTotalCells: e.acceleratorSynthEvidence.totalCells,
+    acceleratorSynthScriptHash: e.acceleratorSynthEvidence.synthScriptHash,
+    acceleratorSynthRtlSourceHash: e.acceleratorSynthEvidence.rtlSourceHash,
+    acceleratorSynthSatRan: e.acceleratorSynthSatEvidence.ran,
+    acceleratorSynthSatPassed: e.acceleratorSynthSatEvidence.passed,
+    acceleratorSynthSatTotalCells: e.acceleratorSynthSatEvidence.totalCells,
+    acceleratorSynthSatScriptHash: e.acceleratorSynthSatEvidence.synthScriptHash,
+    acceleratorSynthSatRtlSourceHash: e.acceleratorSynthSatEvidence.rtlSourceHash,
     // CP-059: bind persistent column-tiled MVM evidence.
     persistentColTiledMvmEvidenceContent: {
       modelVersion: e.persistentColTiledMvmEvidence.modelVersion,
@@ -2038,6 +2161,42 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     }
   } catch (err) {
     reasons.push(`tileDispatchRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-067: verify acceleratorSynthEvidence — fabrication guard.
+  try {
+    if (e.acceleratorSynthEvidence.ran) {
+      const freshAccSynth = runYosysAcceleratorSynthesis(0)
+      if (freshAccSynth.ran !== e.acceleratorSynthEvidence.ran)
+        reasons.push('acceleratorSynthEvidence.ran does not reproduce — evidence was altered after recording')
+      if (freshAccSynth.passed !== e.acceleratorSynthEvidence.passed)
+        reasons.push('acceleratorSynthEvidence.passed does not reproduce — evidence was altered after recording')
+      if (freshAccSynth.totalCells !== e.acceleratorSynthEvidence.totalCells)
+        reasons.push('acceleratorSynthEvidence.totalCells does not reproduce — evidence was altered after recording')
+    } else {
+      if (e.acceleratorSynthEvidence.passed)
+        reasons.push('acceleratorSynthEvidence.passed=true but ran=false — fabricated result')
+    }
+  } catch (err) {
+    reasons.push(`acceleratorSynthEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-067: verify acceleratorSynthSatEvidence — fabrication guard.
+  try {
+    if (e.acceleratorSynthSatEvidence.ran) {
+      const freshAccSynthSat = runYosysAcceleratorSynthesis(1)
+      if (freshAccSynthSat.ran !== e.acceleratorSynthSatEvidence.ran)
+        reasons.push('acceleratorSynthSatEvidence.ran does not reproduce — evidence was altered after recording')
+      if (freshAccSynthSat.passed !== e.acceleratorSynthSatEvidence.passed)
+        reasons.push('acceleratorSynthSatEvidence.passed does not reproduce — evidence was altered after recording')
+      if (freshAccSynthSat.totalCells !== e.acceleratorSynthSatEvidence.totalCells)
+        reasons.push('acceleratorSynthSatEvidence.totalCells does not reproduce — evidence was altered after recording')
+    } else {
+      if (e.acceleratorSynthSatEvidence.passed)
+        reasons.push('acceleratorSynthSatEvidence.passed=true but ran=false — fabricated result')
+    }
+  } catch (err) {
+    reasons.push(`acceleratorSynthSatEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
   // CP-066: verify tileDispatchSynthEvidence — fabrication guard.
