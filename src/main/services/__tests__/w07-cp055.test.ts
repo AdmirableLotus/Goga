@@ -239,7 +239,7 @@ describe('W-07 CP-055 P2 — PipelineEvidence fingerprint and reproduction', () 
   })
 
   it('P2-hw-evidence-version: HARDWARE_HARNESS_VERSION is 0.8.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.14.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.15.0')
   })
 
   it('P2-hw-evidence-pipeline: buildHardwareEvidence includes pipelineEvidence', () => {

@@ -41,7 +41,7 @@ import {
   type RowColPersistentMvmEvidence, type Combined2dTiledMvmEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.14.0'
+export const HARDWARE_HARNESS_VERSION = '0.15.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -897,6 +897,8 @@ export interface HardwareEvidence {
   combined2dTiledMvmEvidence: Combined2dTiledMvmEvidence
   /** CP-065: RTL tile-dispatch controller simulation result. */
   tileDispatchRtlEvidence: TileDispatchRtlResult
+  /** CP-066: Yosys synthesis evidence for goga_tile_dispatch. */
+  tileDispatchSynthEvidence: TileDispatchSynthResult
   fingerprint: string
 }
 
@@ -1067,6 +1069,81 @@ export function runRtlAccRetainComparison(
     }
     return { ran: true, passed: true, output: sim.trim(), blocker: null,
       failureKind: null, scenariosPassed, scenariosCount, tbSourceHash }
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+}
+
+// ── CP-066: Yosys synthesis evidence for goga_tile_dispatch ─────────────────
+
+export interface TileDispatchSynthResult {
+  ran: boolean
+  passed: boolean
+  output: string
+  blocker: string | null
+  failureKind: RtlSimFailureKind
+  /** Total cell count reported by Yosys stat (all modules flattened). */
+  totalCells: number
+  /** SHA-256 of the synthesis script used for this run. */
+  synthScriptHash: string
+  /** SHA-256 of the goga_tile_dispatch.sv source used for this run. */
+  rtlSourceHash: string
+}
+
+/**
+ * CP-066: run Yosys synthesis on goga_tile_dispatch and record cell count.
+ * Parses the total cell count from the stat output.
+ * NEVER fabricates a pass.
+ */
+export function runYosysTileDispatchSynthesis(
+  rtlDir: string = path.join(__dirname, 'rtl'),
+): TileDispatchSynthResult {
+  const scriptPath = path.join(rtlDir, 'synth_goga_tile_dispatch.ys')
+  const srcPath = path.join(rtlDir, 'goga_tile_dispatch.sv')
+  let synthScriptHash = '(not found)'
+  let rtlSourceHash = '(not found)'
+  try { synthScriptHash = crypto.createHash('sha256').update(fs.readFileSync(scriptPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+  try { rtlSourceHash = crypto.createHash('sha256').update(fs.readFileSync(srcPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+  const noSim: TileDispatchSynthResult = {
+    ran: false, passed: false, output: '', blocker: '', failureKind: 'toolchain-missing',
+    totalCells: 0, synthScriptHash, rtlSourceHash,
+  }
+  const tc = probeRtlToolchain()
+  if (!tc.synthesisAvailable) return { ...noSim, blocker: tc.blockerMessage }
+  const rtlEnv = buildRtlEnv()
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-tdisp-synth-'))
+  try {
+    // Copy all RTL sources and the script into tmp so relative paths in the .ys file work
+    const srcFiles = [
+      'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+      'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+      'goga_mac_output.sv', 'goga_accelerator.sv', 'goga_tile_dispatch.sv',
+      'synth_goga_tile_dispatch.ys',
+    ]
+    for (const f of srcFiles) {
+      try { fs.copyFileSync(path.join(rtlDir, f), path.join(tmp, f)) } catch { /* best effort */ }
+    }
+    let out: string
+    try {
+      out = execFileSync('yosys', ['-s', path.join(tmp, 'synth_goga_tile_dispatch.ys')],
+        { encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv, cwd: tmp })
+    } catch (err: any) {
+      const errOut = (err?.stdout ?? '') + (err?.stderr ?? '')
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: `Yosys tile-dispatch synthesis failed: ${err instanceof Error ? err.message : String(err)}`,
+        output: errOut }
+    }
+    const hasFail = /\b(error|assert)\b/i.test(out)
+    // Parse total cell count from stat output: last "N cells" line is the grand total
+    const cellMatches = [...out.matchAll(/(\d+)\s+cells/gi)]
+    const totalCells = cellMatches.length > 0 ? Number(cellMatches[cellMatches.length - 1][1]) : 0
+    if (hasFail || totalCells === 0) {
+      return { ran: true, passed: false, output: out.trim(),
+        blocker: `Yosys tile-dispatch synthesis reported errors or zero cells`,
+        failureKind: 'runtime-error', totalCells, synthScriptHash, rtlSourceHash }
+    }
+    return { ran: true, passed: true, output: out.trim(), blocker: null,
+      failureKind: null, totalCells, synthScriptHash, rtlSourceHash }
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
   }
@@ -1371,6 +1448,22 @@ export function buildHardwareEvidence(opts: {
             testsPassed: 0, tilesRun: 0, tbSourceHash,
           } as TileDispatchRtlResult
         })(),
+    tileDispatchSynthEvidence: opts.runSimulation
+      ? runYosysTileDispatchSynthesis(rtlDir)
+      : (() => {
+          const scriptPath = path.join(rtlDir, 'synth_goga_tile_dispatch.ys')
+          const srcPath = path.join(rtlDir, 'goga_tile_dispatch.sv')
+          let synthScriptHash = '(not found)'
+          let rtlSourceHash = '(not found)'
+          try { synthScriptHash = crypto.createHash('sha256').update(fs.readFileSync(scriptPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+          try { rtlSourceHash = crypto.createHash('sha256').update(fs.readFileSync(srcPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+          return {
+            ran: false, passed: false, output: '',
+            blocker: toolchain.synthesisAvailable ? 'runSimulation not requested' : toolchain.blockerMessage,
+            failureKind: toolchain.synthesisAvailable ? null : 'toolchain-missing',
+            totalCells: 0, synthScriptHash, rtlSourceHash,
+          } as TileDispatchSynthResult
+        })(),
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -1590,6 +1683,12 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     tileDispatchRtlTestsPassed: e.tileDispatchRtlEvidence.testsPassed,
     tileDispatchRtlTilesRun: e.tileDispatchRtlEvidence.tilesRun,
     tileDispatchRtlTbSourceHash: e.tileDispatchRtlEvidence.tbSourceHash,
+    // CP-066: bind tile-dispatch synthesis evidence.
+    tileDispatchSynthRan: e.tileDispatchSynthEvidence.ran,
+    tileDispatchSynthPassed: e.tileDispatchSynthEvidence.passed,
+    tileDispatchSynthTotalCells: e.tileDispatchSynthEvidence.totalCells,
+    tileDispatchSynthScriptHash: e.tileDispatchSynthEvidence.synthScriptHash,
+    tileDispatchSynthRtlSourceHash: e.tileDispatchSynthEvidence.rtlSourceHash,
     // CP-059: bind persistent column-tiled MVM evidence.
     persistentColTiledMvmEvidenceContent: {
       modelVersion: e.persistentColTiledMvmEvidence.modelVersion,
@@ -1939,6 +2038,24 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     }
   } catch (err) {
     reasons.push(`tileDispatchRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-066: verify tileDispatchSynthEvidence — fabrication guard.
+  try {
+    if (e.tileDispatchSynthEvidence.ran) {
+      const freshSynth = runYosysTileDispatchSynthesis()
+      if (freshSynth.ran !== e.tileDispatchSynthEvidence.ran)
+        reasons.push('tileDispatchSynthEvidence.ran does not reproduce — evidence was altered after recording')
+      if (freshSynth.passed !== e.tileDispatchSynthEvidence.passed)
+        reasons.push('tileDispatchSynthEvidence.passed does not reproduce — evidence was altered after recording')
+      if (freshSynth.totalCells !== e.tileDispatchSynthEvidence.totalCells)
+        reasons.push('tileDispatchSynthEvidence.totalCells does not reproduce — evidence was altered after recording')
+    } else {
+      if (e.tileDispatchSynthEvidence.passed)
+        reasons.push('tileDispatchSynthEvidence.passed=true but ran=false — fabricated result')
+    }
+  } catch (err) {
+    reasons.push(`tileDispatchSynthEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
   // CP-064: independently regenerate the combined 2D tiled seed matrix and re-run evidence.

@@ -424,7 +424,7 @@ describe('W-07 CP-065 P4 — measured cycle evidence', () => {
 
 describe('W-07 CP-065 P5 — full verification', () => {
   it('P5-version-is-0.14.0: HARDWARE_HARNESS_VERSION is exactly 0.14.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.14.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.15.0')
   })
 
   it('P5-scen-i-rtl-passes: Scenario I RTL simulation passes', () => {

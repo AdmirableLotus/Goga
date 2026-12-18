@@ -1,0 +1,35 @@
+# synth_goga_tile_dispatch.ys — W-07 CP-066
+# Reproducible generic synthesis of goga_tile_dispatch (2D tile-dispatch controller).
+#
+# Elaborates the full tile-dispatch hierarchy to technology-independent gates and reports
+# cell/area statistics and structural checks. This is NOT silicon and NOT a functional
+# proof: functional equivalence is the job of tile_dispatch_tb.sv against the
+# software reference (macaccelerator.ts / hardware.ts).
+#
+# Run from this rtl/ directory:
+#   yosys -s synth_goga_tile_dispatch.ys
+#
+# Toolchain blocker on this host: yosys is not installed.
+# Install: apt install yosys  /  brew install yosys  /
+#          OSS CAD Suite: https://github.com/YosysHQ/oss-cad-suite-build/releases
+
+read_verilog -sv goga_mac.sv
+read_verilog -sv goga_mac_array.sv
+read_verilog -sv goga_weight_buffer.sv
+read_verilog -sv goga_activation_buffer.sv
+read_verilog -sv goga_mac_controller.sv
+read_verilog -sv goga_mac_output.sv
+read_verilog -sv goga_accelerator.sv
+read_verilog -sv goga_tile_dispatch.sv
+hierarchy -top goga_tile_dispatch
+proc
+opt
+fsm
+opt
+memory
+opt
+techmap
+opt
+stat
+check -assert
+write_json goga_tile_dispatch_netlist.json
