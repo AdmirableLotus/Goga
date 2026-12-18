@@ -41,7 +41,7 @@ import {
   type RowColPersistentMvmEvidence, type Combined2dTiledMvmEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.17.0'
+export const HARDWARE_HARNESS_VERSION = '0.17.1'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -1096,6 +1096,42 @@ export interface AcceleratorSynthResult {
   synthScriptHash: string
   /** SHA-256 of goga_accelerator.sv used for this run. */
   rtlSourceHash: string
+  /** SHA-256 of each RTL dependency file (keyed by filename). */
+  dependencyHashes: Record<string, string>
+  /** SHA-256 of the generated JSON netlist file (empty string when not produced). */
+  netlistHash: string
+  /** Yosys version string from the synthesis output. */
+  yosysVersion: string
+  /** Raw process exit code (0 = success). */
+  exitCode: number
+  /** True when `check -assert` found 0 problems. */
+  checkPassed: boolean
+  /** Top module name as reported by Yosys hierarchy. */
+  topModule: string
+  /** Synthesis parameters (e.g. SATURATE value). */
+  parameters: Record<string, string | number>
+}
+
+/** Extract Yosys version from synthesis output. */
+function extractYosysVersion(out: string): string {
+  const m = out.match(/Yosys\s+([^\s(]+)/i)
+  return m ? m[1] : '(unknown)'
+}
+
+/** Extract top module from Yosys hierarchy output. */
+function extractTopModule(out: string): string {
+  const m = out.match(/hierarchy\s+-top\s+(\S+)/i) ?? out.match(/Top module:\s*(\S+)/i)
+  return m ? m[1] : '(unknown)'
+}
+
+/** True when Yosys check -assert found 0 problems. */
+function extractCheckPassed(out: string): boolean {
+  return /Found and reported 0 problems/i.test(out)
+}
+
+/** Compute SHA-256 of a file, returning '(not found)' on error. */
+function fileHash(p: string): string {
+  try { return crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex') } catch { return '(not found)' }
 }
 
 /**
@@ -1108,15 +1144,23 @@ export function runYosysAcceleratorSynthesis(
   rtlDir: string = path.join(__dirname, 'rtl'),
 ): AcceleratorSynthResult {
   const scriptName = saturate === 1 ? 'synth_goga_accelerator_sat.ys' : 'synth_goga_accelerator.ys'
+  const netlistName = saturate === 1 ? 'goga_accelerator_sat_netlist.json' : 'goga_accelerator_netlist.json'
   const scriptPath = path.join(rtlDir, scriptName)
   const srcPath = path.join(rtlDir, 'goga_accelerator.sv')
-  let synthScriptHash = '(not found)'
-  let rtlSourceHash = '(not found)'
-  try { synthScriptHash = crypto.createHash('sha256').update(fs.readFileSync(scriptPath, 'utf8')).digest('hex') } catch { /* best effort */ }
-  try { rtlSourceHash = crypto.createHash('sha256').update(fs.readFileSync(srcPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+  const depFiles = [
+    'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+    'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+    'goga_mac_output.sv', 'goga_accelerator.sv',
+  ]
+  const synthScriptHash = fileHash(scriptPath)
+  const rtlSourceHash = fileHash(srcPath)
+  const dependencyHashes: Record<string, string> = {}
+  for (const f of depFiles) dependencyHashes[f] = fileHash(path.join(rtlDir, f))
   const noSim: AcceleratorSynthResult = {
     ran: false, passed: false, output: '', blocker: '', failureKind: 'toolchain-missing',
     saturate, totalCells: 0, synthScriptHash, rtlSourceHash,
+    dependencyHashes, netlistHash: '', yosysVersion: '', exitCode: -1,
+    checkPassed: false, topModule: '', parameters: { SATURATE: saturate },
   }
   const tc = probeRtlToolchain()
   if (!tc.synthesisAvailable) return { ...noSim, blocker: tc.blockerMessage }
@@ -1132,25 +1176,36 @@ export function runYosysAcceleratorSynthesis(
       try { fs.copyFileSync(path.join(rtlDir, f), path.join(tmp, f)) } catch { /* best effort */ }
     }
     let out: string
+    let exitCode = 0
     try {
       out = execFileSync('yosys', ['-s', path.join(tmp, scriptName)],
         { encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv, cwd: tmp })
     } catch (err: any) {
+      exitCode = err?.status ?? 1
       const errOut = (err?.stdout ?? '') + (err?.stderr ?? '')
-      return { ...noSim, failureKind: 'runtime-error',
+      return { ...noSim, failureKind: 'runtime-error', exitCode,
         blocker: `Yosys accelerator synthesis (SATURATE=${saturate}) failed: ${err instanceof Error ? err.message : String(err)}`,
         output: errOut }
     }
+    const netlistPath = path.join(tmp, netlistName)
+    const netlistHash = fileHash(netlistPath)
     const hasFail = /\b(error|assert)\b/i.test(out)
     const cellMatches = [...out.matchAll(/(\d+)\s+cells/gi)]
     const totalCells = cellMatches.length > 0 ? Number(cellMatches[cellMatches.length - 1][1]) : 0
+    const checkPassed = extractCheckPassed(out)
+    const yosysVersion = extractYosysVersion(out)
+    const topModule = extractTopModule(out)
     if (hasFail || totalCells === 0) {
       return { ran: true, passed: false, output: out.trim(),
         blocker: `Yosys accelerator synthesis (SATURATE=${saturate}) reported errors or zero cells`,
-        failureKind: 'runtime-error', saturate, totalCells, synthScriptHash, rtlSourceHash }
+        failureKind: 'runtime-error', saturate, totalCells, synthScriptHash, rtlSourceHash,
+        dependencyHashes, netlistHash, yosysVersion, exitCode, checkPassed, topModule,
+        parameters: { SATURATE: saturate } }
     }
     return { ran: true, passed: true, output: out.trim(), blocker: null,
-      failureKind: null, saturate, totalCells, synthScriptHash, rtlSourceHash }
+      failureKind: null, saturate, totalCells, synthScriptHash, rtlSourceHash,
+      dependencyHashes, netlistHash, yosysVersion, exitCode, checkPassed, topModule,
+      parameters: { SATURATE: saturate } }
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
   }
@@ -1170,6 +1225,20 @@ export interface TileDispatchSynthResult {
   synthScriptHash: string
   /** SHA-256 of the goga_tile_dispatch.sv source used for this run. */
   rtlSourceHash: string
+  /** SHA-256 of each RTL dependency file (keyed by filename). */
+  dependencyHashes: Record<string, string>
+  /** SHA-256 of the generated JSON netlist file (empty string when not produced). */
+  netlistHash: string
+  /** Yosys version string from the synthesis output. */
+  yosysVersion: string
+  /** Raw process exit code (0 = success). */
+  exitCode: number
+  /** True when `check -assert` found 0 problems. */
+  checkPassed: boolean
+  /** Top module name as reported by Yosys hierarchy. */
+  topModule: string
+  /** Synthesis parameters (empty for tile_dispatch). */
+  parameters: Record<string, string | number>
 }
 
 /**
@@ -1182,20 +1251,26 @@ export function runYosysTileDispatchSynthesis(
 ): TileDispatchSynthResult {
   const scriptPath = path.join(rtlDir, 'synth_goga_tile_dispatch.ys')
   const srcPath = path.join(rtlDir, 'goga_tile_dispatch.sv')
-  let synthScriptHash = '(not found)'
-  let rtlSourceHash = '(not found)'
-  try { synthScriptHash = crypto.createHash('sha256').update(fs.readFileSync(scriptPath, 'utf8')).digest('hex') } catch { /* best effort */ }
-  try { rtlSourceHash = crypto.createHash('sha256').update(fs.readFileSync(srcPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+  const depFiles = [
+    'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+    'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+    'goga_mac_output.sv', 'goga_accelerator.sv', 'goga_tile_dispatch.sv',
+  ]
+  const synthScriptHash = fileHash(scriptPath)
+  const rtlSourceHash = fileHash(srcPath)
+  const dependencyHashes: Record<string, string> = {}
+  for (const f of depFiles) dependencyHashes[f] = fileHash(path.join(rtlDir, f))
   const noSim: TileDispatchSynthResult = {
     ran: false, passed: false, output: '', blocker: '', failureKind: 'toolchain-missing',
     totalCells: 0, synthScriptHash, rtlSourceHash,
+    dependencyHashes, netlistHash: '', yosysVersion: '', exitCode: -1,
+    checkPassed: false, topModule: '', parameters: {},
   }
   const tc = probeRtlToolchain()
   if (!tc.synthesisAvailable) return { ...noSim, blocker: tc.blockerMessage }
   const rtlEnv = buildRtlEnv()
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-tdisp-synth-'))
   try {
-    // Copy all RTL sources and the script into tmp so relative paths in the .ys file work
     const srcFiles = [
       'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
       'goga_activation_buffer.sv', 'goga_mac_controller.sv',
@@ -1206,26 +1281,34 @@ export function runYosysTileDispatchSynthesis(
       try { fs.copyFileSync(path.join(rtlDir, f), path.join(tmp, f)) } catch { /* best effort */ }
     }
     let out: string
+    let exitCode = 0
     try {
       out = execFileSync('yosys', ['-s', path.join(tmp, 'synth_goga_tile_dispatch.ys')],
         { encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv, cwd: tmp })
     } catch (err: any) {
+      exitCode = err?.status ?? 1
       const errOut = (err?.stdout ?? '') + (err?.stderr ?? '')
-      return { ...noSim, failureKind: 'runtime-error',
+      return { ...noSim, failureKind: 'runtime-error', exitCode,
         blocker: `Yosys tile-dispatch synthesis failed: ${err instanceof Error ? err.message : String(err)}`,
         output: errOut }
     }
+    const netlistPath = path.join(tmp, 'goga_tile_dispatch_netlist.json')
+    const netlistHash = fileHash(netlistPath)
     const hasFail = /\b(error|assert)\b/i.test(out)
-    // Parse total cell count from stat output: last "N cells" line is the grand total
     const cellMatches = [...out.matchAll(/(\d+)\s+cells/gi)]
     const totalCells = cellMatches.length > 0 ? Number(cellMatches[cellMatches.length - 1][1]) : 0
+    const checkPassed = extractCheckPassed(out)
+    const yosysVersion = extractYosysVersion(out)
+    const topModule = extractTopModule(out)
     if (hasFail || totalCells === 0) {
       return { ran: true, passed: false, output: out.trim(),
         blocker: `Yosys tile-dispatch synthesis reported errors or zero cells`,
-        failureKind: 'runtime-error', totalCells, synthScriptHash, rtlSourceHash }
+        failureKind: 'runtime-error', totalCells, synthScriptHash, rtlSourceHash,
+        dependencyHashes, netlistHash, yosysVersion, exitCode, checkPassed, topModule, parameters: {} }
     }
     return { ran: true, passed: true, output: out.trim(), blocker: null,
-      failureKind: null, totalCells, synthScriptHash, rtlSourceHash }
+      failureKind: null, totalCells, synthScriptHash, rtlSourceHash,
+      dependencyHashes, netlistHash, yosysVersion, exitCode, checkPassed, topModule, parameters: {} }
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
   }
@@ -1618,11 +1701,20 @@ export function buildHardwareEvidence(opts: {
           let rtlSourceHash = '(not found)'
           try { synthScriptHash = crypto.createHash('sha256').update(fs.readFileSync(scriptPath, 'utf8')).digest('hex') } catch { /* best effort */ }
           try { rtlSourceHash = crypto.createHash('sha256').update(fs.readFileSync(srcPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+          const depFiles = [
+            'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+            'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+            'goga_mac_output.sv', 'goga_accelerator.sv', 'goga_tile_dispatch.sv',
+          ]
+          const dependencyHashes: Record<string, string> = {}
+          for (const f of depFiles) dependencyHashes[f] = fileHash(path.join(rtlDir, f))
           return {
             ran: false, passed: false, output: '',
             blocker: toolchain.synthesisAvailable ? 'runSimulation not requested' : toolchain.blockerMessage,
             failureKind: toolchain.synthesisAvailable ? null : 'toolchain-missing',
             totalCells: 0, synthScriptHash, rtlSourceHash,
+            dependencyHashes, netlistHash: '', yosysVersion: '', exitCode: -1,
+            checkPassed: false, topModule: '', parameters: {},
           } as TileDispatchSynthResult
         })(),
     acceleratorSynthEvidence: opts.runSimulation
@@ -1634,11 +1726,20 @@ export function buildHardwareEvidence(opts: {
           let rtlSourceHash = '(not found)'
           try { synthScriptHash = crypto.createHash('sha256').update(fs.readFileSync(scriptPath, 'utf8')).digest('hex') } catch { /* best effort */ }
           try { rtlSourceHash = crypto.createHash('sha256').update(fs.readFileSync(srcPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+          const depFiles0 = [
+            'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+            'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+            'goga_mac_output.sv', 'goga_accelerator.sv',
+          ]
+          const dependencyHashes0: Record<string, string> = {}
+          for (const f of depFiles0) dependencyHashes0[f] = fileHash(path.join(rtlDir, f))
           return {
             ran: false, passed: false, output: '',
             blocker: toolchain.synthesisAvailable ? 'runSimulation not requested' : toolchain.blockerMessage,
             failureKind: toolchain.synthesisAvailable ? null : 'toolchain-missing',
             saturate: 0 as 0 | 1, totalCells: 0, synthScriptHash, rtlSourceHash,
+            dependencyHashes: dependencyHashes0, netlistHash: '', yosysVersion: '', exitCode: -1,
+            checkPassed: false, topModule: '', parameters: { SATURATE: 0 },
           } as AcceleratorSynthResult
         })(),
     acceleratorSynthSatEvidence: opts.runSimulation
@@ -1650,11 +1751,20 @@ export function buildHardwareEvidence(opts: {
           let rtlSourceHash = '(not found)'
           try { synthScriptHash = crypto.createHash('sha256').update(fs.readFileSync(scriptPath, 'utf8')).digest('hex') } catch { /* best effort */ }
           try { rtlSourceHash = crypto.createHash('sha256').update(fs.readFileSync(srcPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+          const depFiles1 = [
+            'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+            'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+            'goga_mac_output.sv', 'goga_accelerator.sv',
+          ]
+          const dependencyHashes1: Record<string, string> = {}
+          for (const f of depFiles1) dependencyHashes1[f] = fileHash(path.join(rtlDir, f))
           return {
             ran: false, passed: false, output: '',
             blocker: toolchain.synthesisAvailable ? 'runSimulation not requested' : toolchain.blockerMessage,
             failureKind: toolchain.synthesisAvailable ? null : 'toolchain-missing',
             saturate: 1 as 0 | 1, totalCells: 0, synthScriptHash, rtlSourceHash,
+            dependencyHashes: dependencyHashes1, netlistHash: '', yosysVersion: '', exitCode: -1,
+            checkPassed: false, topModule: '', parameters: { SATURATE: 1 },
           } as AcceleratorSynthResult
         })(),
     tileDispatchV2RtlEvidence: opts.runSimulation
@@ -1900,17 +2010,38 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     tileDispatchSynthTotalCells: e.tileDispatchSynthEvidence.totalCells,
     tileDispatchSynthScriptHash: e.tileDispatchSynthEvidence.synthScriptHash,
     tileDispatchSynthRtlSourceHash: e.tileDispatchSynthEvidence.rtlSourceHash,
+    tileDispatchSynthDependencyHashes: e.tileDispatchSynthEvidence.dependencyHashes,
+    tileDispatchSynthNetlistHash: e.tileDispatchSynthEvidence.netlistHash,
+    tileDispatchSynthYosysVersion: e.tileDispatchSynthEvidence.yosysVersion,
+    tileDispatchSynthExitCode: e.tileDispatchSynthEvidence.exitCode,
+    tileDispatchSynthCheckPassed: e.tileDispatchSynthEvidence.checkPassed,
+    tileDispatchSynthTopModule: e.tileDispatchSynthEvidence.topModule,
+    tileDispatchSynthParameters: e.tileDispatchSynthEvidence.parameters,
     // CP-067: bind accelerator synthesis evidence (wrap and saturate).
     acceleratorSynthRan: e.acceleratorSynthEvidence.ran,
     acceleratorSynthPassed: e.acceleratorSynthEvidence.passed,
     acceleratorSynthTotalCells: e.acceleratorSynthEvidence.totalCells,
     acceleratorSynthScriptHash: e.acceleratorSynthEvidence.synthScriptHash,
     acceleratorSynthRtlSourceHash: e.acceleratorSynthEvidence.rtlSourceHash,
+    acceleratorSynthDependencyHashes: e.acceleratorSynthEvidence.dependencyHashes,
+    acceleratorSynthNetlistHash: e.acceleratorSynthEvidence.netlistHash,
+    acceleratorSynthYosysVersion: e.acceleratorSynthEvidence.yosysVersion,
+    acceleratorSynthExitCode: e.acceleratorSynthEvidence.exitCode,
+    acceleratorSynthCheckPassed: e.acceleratorSynthEvidence.checkPassed,
+    acceleratorSynthTopModule: e.acceleratorSynthEvidence.topModule,
+    acceleratorSynthParameters: e.acceleratorSynthEvidence.parameters,
     acceleratorSynthSatRan: e.acceleratorSynthSatEvidence.ran,
     acceleratorSynthSatPassed: e.acceleratorSynthSatEvidence.passed,
     acceleratorSynthSatTotalCells: e.acceleratorSynthSatEvidence.totalCells,
     acceleratorSynthSatScriptHash: e.acceleratorSynthSatEvidence.synthScriptHash,
     acceleratorSynthSatRtlSourceHash: e.acceleratorSynthSatEvidence.rtlSourceHash,
+    acceleratorSynthSatDependencyHashes: e.acceleratorSynthSatEvidence.dependencyHashes,
+    acceleratorSynthSatNetlistHash: e.acceleratorSynthSatEvidence.netlistHash,
+    acceleratorSynthSatYosysVersion: e.acceleratorSynthSatEvidence.yosysVersion,
+    acceleratorSynthSatExitCode: e.acceleratorSynthSatEvidence.exitCode,
+    acceleratorSynthSatCheckPassed: e.acceleratorSynthSatEvidence.checkPassed,
+    acceleratorSynthSatTopModule: e.acceleratorSynthSatEvidence.topModule,
+    acceleratorSynthSatParameters: e.acceleratorSynthSatEvidence.parameters,
     // CP-059: bind persistent column-tiled MVM evidence.
     persistentColTiledMvmEvidenceContent: {
       modelVersion: e.persistentColTiledMvmEvidence.modelVersion,
@@ -2280,7 +2411,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     reasons.push(`tileDispatchV2RtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
-  // CP-067: verify acceleratorSynthEvidence — fabrication guard.
+  // CP-067: verify acceleratorSynthEvidence — fabrication guard + extended field check.
   try {
     if (e.acceleratorSynthEvidence.ran) {
       const freshAccSynth = runYosysAcceleratorSynthesis(0)
@@ -2290,6 +2421,12 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
         reasons.push('acceleratorSynthEvidence.passed does not reproduce — evidence was altered after recording')
       if (freshAccSynth.totalCells !== e.acceleratorSynthEvidence.totalCells)
         reasons.push('acceleratorSynthEvidence.totalCells does not reproduce — evidence was altered after recording')
+      if (freshAccSynth.netlistHash !== e.acceleratorSynthEvidence.netlistHash)
+        reasons.push('acceleratorSynthEvidence.netlistHash does not reproduce — evidence was altered after recording')
+      if (freshAccSynth.checkPassed !== e.acceleratorSynthEvidence.checkPassed)
+        reasons.push('acceleratorSynthEvidence.checkPassed does not reproduce — evidence was altered after recording')
+      if (freshAccSynth.topModule !== e.acceleratorSynthEvidence.topModule)
+        reasons.push('acceleratorSynthEvidence.topModule does not reproduce — evidence was altered after recording')
     } else {
       if (e.acceleratorSynthEvidence.passed)
         reasons.push('acceleratorSynthEvidence.passed=true but ran=false — fabricated result')
@@ -2298,7 +2435,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     reasons.push(`acceleratorSynthEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
-  // CP-067: verify acceleratorSynthSatEvidence — fabrication guard.
+  // CP-067: verify acceleratorSynthSatEvidence — fabrication guard + extended field check.
   try {
     if (e.acceleratorSynthSatEvidence.ran) {
       const freshAccSynthSat = runYosysAcceleratorSynthesis(1)
@@ -2308,6 +2445,12 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
         reasons.push('acceleratorSynthSatEvidence.passed does not reproduce — evidence was altered after recording')
       if (freshAccSynthSat.totalCells !== e.acceleratorSynthSatEvidence.totalCells)
         reasons.push('acceleratorSynthSatEvidence.totalCells does not reproduce — evidence was altered after recording')
+      if (freshAccSynthSat.netlistHash !== e.acceleratorSynthSatEvidence.netlistHash)
+        reasons.push('acceleratorSynthSatEvidence.netlistHash does not reproduce — evidence was altered after recording')
+      if (freshAccSynthSat.checkPassed !== e.acceleratorSynthSatEvidence.checkPassed)
+        reasons.push('acceleratorSynthSatEvidence.checkPassed does not reproduce — evidence was altered after recording')
+      if (freshAccSynthSat.topModule !== e.acceleratorSynthSatEvidence.topModule)
+        reasons.push('acceleratorSynthSatEvidence.topModule does not reproduce — evidence was altered after recording')
     } else {
       if (e.acceleratorSynthSatEvidence.passed)
         reasons.push('acceleratorSynthSatEvidence.passed=true but ran=false — fabricated result')
@@ -2316,7 +2459,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     reasons.push(`acceleratorSynthSatEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
-  // CP-066: verify tileDispatchSynthEvidence — fabrication guard.
+  // CP-066: verify tileDispatchSynthEvidence — fabrication guard + extended field check.
   try {
     if (e.tileDispatchSynthEvidence.ran) {
       const freshSynth = runYosysTileDispatchSynthesis()
@@ -2326,6 +2469,12 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
         reasons.push('tileDispatchSynthEvidence.passed does not reproduce — evidence was altered after recording')
       if (freshSynth.totalCells !== e.tileDispatchSynthEvidence.totalCells)
         reasons.push('tileDispatchSynthEvidence.totalCells does not reproduce — evidence was altered after recording')
+      if (freshSynth.netlistHash !== e.tileDispatchSynthEvidence.netlistHash)
+        reasons.push('tileDispatchSynthEvidence.netlistHash does not reproduce — evidence was altered after recording')
+      if (freshSynth.checkPassed !== e.tileDispatchSynthEvidence.checkPassed)
+        reasons.push('tileDispatchSynthEvidence.checkPassed does not reproduce — evidence was altered after recording')
+      if (freshSynth.topModule !== e.tileDispatchSynthEvidence.topModule)
+        reasons.push('tileDispatchSynthEvidence.topModule does not reproduce — evidence was altered after recording')
     } else {
       if (e.tileDispatchSynthEvidence.passed)
         reasons.push('tileDispatchSynthEvidence.passed=true but ran=false — fabricated result')

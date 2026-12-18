@@ -12,8 +12,8 @@
  *   P8  HardwareEvidence has tileDispatchV2RtlEvidence field
  *   P9  buildHardwareEvidence wires tileDispatchV2RtlEvidence (ran=false without runSimulation)
  *   P10 fabrication guard: passed=true with ran=false is rejected by reproduceHardwareEvidence
- *   P11 version is exactly 0.17.0
- *   P12 hw evidence reproduces at v0.17.0
+ *   P11 version is exactly 0.17.1
+ *   P12 hw evidence reproduces at v0.17.1
  */
 import path from 'path'
 import {
@@ -111,13 +111,13 @@ describe('CP-068: RTL tile-dispatch v2 testbench evidence', () => {
     expect(r.reasons.some(s => s.includes('tileDispatchV2RtlEvidence'))).toBe(true)
   })
 
-  it('P11-version-is-0.17.0: HARDWARE_HARNESS_VERSION is exactly 0.17.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.17.0')
+  it('P11-version-is-0.17.1: HARDWARE_HARNESS_VERSION is exactly 0.17.1', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.17.1')
   })
 
-  it('P12-hw-evidence-reproduces: hw evidence reproduces at v0.17.0', () => {
+  it('P12-hw-evidence-reproduces: hw evidence reproduces at v0.17.1', () => {
     const e = buildHardwareEvidence({ runSimulation: false })
-    expect(e.harnessVersion).toBe('0.17.0')
+    expect(e.harnessVersion).toBe('0.17.1')
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)
     expect(r.reasons).toHaveLength(0)
