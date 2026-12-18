@@ -434,7 +434,7 @@ describe('W-07 CP-058 P3 — fixed-size accelerator, padding, tile layout', () =
 
 describe('W-07 CP-058 P4 — hardware evidence v0.8.0', () => {
   it('P4-version: HARDWARE_HARNESS_VERSION is 0.8.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.18.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.19.0')
   })
 
   it('P4-rc-tiled-in-hw-evidence: buildHardwareEvidence includes rowColTiledMvmEvidence', () => {

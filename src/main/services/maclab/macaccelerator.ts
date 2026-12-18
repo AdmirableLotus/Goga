@@ -2866,6 +2866,285 @@ export function reproduceRowColPersistentMvmEvidence(
   return { reproducible: reasons.length === 0, reasons }
 }
 
+// ── double-buffer MVM evidence ──────────────────────────────────────────────────────────────────────
+//
+// CP-071: TypeScript software model for the double-buffer accelerator.
+//
+// Two independent banks (A and B) each hold a full weight matrix.
+// While bank A is computing, bank B can be loaded with the next matrix.
+// On completion, the banks switch: the loaded bank becomes active and the
+// previously active bank becomes free for loading.
+//
+// Bank-switch semantics (mirrors RTL):
+//   - switch_ok = !active_busy && !any_pending
+//   - do_switch = start && load_bank_ready && switch_ok
+//   - After switch: new active bank runs immediately; old bank is free.
+//
+// Cycle accounting (SW model, not RTL clock cycles):
+//   run 0:
+//     loadCycle  = 0  (load into free bank, no prior run)
+//     startCycle = 0  (switch + start immediately)
+//     doneCycle  = tileRows + tileCols  (rows weight-writes + 1 act + cols compute)
+//   run N > 0:
+//     loadCycle  = prevStartCycle  (parallel: load free bank while active bank computes)
+//     startCycle = prevDoneCycle + 1  (1-cycle minimum gap after ack)
+//     doneCycle  = startCycle + tileRows + tileCols
+//
+// No hardware latency, throughput, power or silicon area is claimed.
+
+export interface DoubleBufferRunStep {
+  runIndex: number
+  name: string
+  W: number[][]
+  x: number[]
+  finalAcc: number[]
+  referenceAcc: number[]
+  overflowFlags: boolean[]
+  allRowsMatch: boolean
+  /** SW-model cycle at which loading into the free bank began. */
+  loadCycle: number
+  /** SW-model cycle at which the bank switch + start occurred. */
+  startCycle: number
+  /** SW-model cycle at which DONE was reached. */
+  doneCycle: number
+  /** Cycles of parallel loading overlap with the previous run's compute phase.
+   *  0 for run 0; >= 0 for subsequent runs. */
+  parallelLoadCycles: number
+}
+
+export interface DoubleBufferMvmEvidence {
+  id: string
+  at: string
+  modelVersion: string
+  mode: OverflowMode
+  rows: number
+  cols: number
+  steps: DoubleBufferRunStep[]
+  allMatch: boolean
+  /** Total SW-model cycles from run 0 startCycle to last doneCycle. */
+  totalCycles: number
+  /** Total parallel-load cycles saved across all inter-run transitions. */
+  totalParallelLoadCycles: number
+  note: string
+  sequenceChecksum: string
+  fingerprint: string
+}
+
+const DOUBLE_BUFFER_NOTE =
+  'Software model only. Two banks allow parallel loading while the active bank computes. ' +
+  'Cycle counts are SW-model cycles, not RTL clock cycles. ' +
+  'No hardware latency, throughput, power or silicon area is claimed or implied.'
+
+function newDbId(): string {
+  try { return `macdb-${crypto.randomUUID()}` } catch { return `macdb-${Date.now()}` }
+}
+
+/**
+ * CP-071: Run a sequence of back-to-back MVMs on the double-buffer accelerator model.
+ * Models parallel loading: while bank A computes, bank B is loaded with the next matrix.
+ * Records load, start and done cycles for every run.
+ *
+ * No hardware latency, throughput, power or silicon area is claimed.
+ */
+export function doubleBufferMvm(
+  runs: Array<{ name: string; W: number[][]; x: number[] }>,
+  mode: OverflowMode = 'wrap',
+  opts: { id?: string; at?: string } = {},
+): DoubleBufferMvmEvidence {
+  if (runs.length === 0) throw new Error('doubleBufferMvm: at least one run required')
+  if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at)))
+    throw new Error(`invalid timestamp "${opts.at}"`)
+  const rows = runs[0].W.length
+  const cols = runs[0].x.length
+  assertDim('rows', rows, MAX_ARRAY_ROWS)
+  assertDim('cols', cols, MAX_ARRAY_COLS)
+
+  const MAX_TOTAL_STEPS = 1_000_000
+  let totalSteps = 0
+  for (const r of runs) {
+    if (r.W.length !== rows || r.x.length !== cols)
+      throw new Error(`doubleBufferMvm: all runs must have the same dimensions (${rows}×${cols})`)
+    totalSteps += r.W.length * r.x.length
+    if (totalSteps > MAX_TOTAL_STEPS)
+      throw new Error(`doubleBufferMvm: aggregate workload ${totalSteps} steps exceeds bound (${MAX_TOTAL_STEPS})`)
+  }
+
+  const frozenRuns = runs.map(r => ({ name: r.name, W: r.W.map(row => [...row]), x: [...r.x] }))
+
+  const steps: DoubleBufferRunStep[] = []
+  // Per-run cycle duration: rows weight-writes + 1 activation + cols compute
+  const runDuration = rows + 1 + cols
+
+  let prevStartCycle = -1
+  let prevDoneCycle = -1
+
+  for (let ri = 0; ri < frozenRuns.length; ri++) {
+    const run = frozenRuns[ri]
+
+    // Cycle accounting
+    const loadCycle = ri === 0 ? 0 : prevStartCycle
+    const startCycle = ri === 0 ? 0 : prevDoneCycle + 1
+    const doneCycle = startCycle + runDuration
+    // parallelLoadCycles: how many cycles of loading overlap with previous compute
+    // For run 0: 0. For run N>0: prevDoneCycle - loadCycle (clamped to [0, runDuration])
+    const parallelLoadCycles = ri === 0 ? 0 : Math.max(0, Math.min(prevDoneCycle - loadCycle, runDuration))
+
+    // SW model execution (single accelerator, reused)
+    let state = createAccelerator(rows, cols, mode)
+    state = acceleratorLoad(state, run.W)
+    state = acceleratorLoadActivations(state, run.x)
+    state = acceleratorRun(state)
+
+    const finalAcc = state.controller.arrayState.map(r => r.acc)
+    const referenceAcc = bigIntRef(run.W, run.x, mode)
+    const overflowFlags = state.controller.arrayState.map(r => r.overflow)
+
+    let allRowsMatch = true
+    for (let i = 0; i < rows; i++) {
+      if (finalAcc[i] !== referenceAcc[i]) { allRowsMatch = false; break }
+    }
+
+    steps.push({
+      runIndex: ri,
+      name: run.name,
+      W: run.W,
+      x: run.x,
+      finalAcc,
+      referenceAcc,
+      overflowFlags,
+      allRowsMatch,
+      loadCycle,
+      startCycle,
+      doneCycle,
+      parallelLoadCycles,
+    })
+
+    prevStartCycle = startCycle
+    prevDoneCycle = doneCycle
+  }
+
+  const allMatch = steps.every(s => s.allRowsMatch)
+  const totalCycles = steps.length > 0 ? steps[steps.length - 1].doneCycle : 0
+  const totalParallelLoadCycles = steps.reduce((s, r) => s + r.parallelLoadCycles, 0)
+
+  const sequenceChecksum = crypto.createHash('sha256').update(JSON.stringify({
+    mode, rows, cols,
+    steps: steps.map(s => ({
+      runIndex: s.runIndex, name: s.name,
+      W: s.W, x: s.x,
+      finalAcc: s.finalAcc, referenceAcc: s.referenceAcc,
+      overflowFlags: s.overflowFlags,
+      loadCycle: s.loadCycle, startCycle: s.startCycle,
+      doneCycle: s.doneCycle, parallelLoadCycles: s.parallelLoadCycles,
+    })),
+  })).digest('hex')
+
+  const evidence: DoubleBufferMvmEvidence = {
+    id: opts.id?.trim() || newDbId(),
+    at: (opts.at !== undefined ? new Date(opts.at) : new Date()).toISOString(),
+    modelVersion: ACCELERATOR_MODEL_VERSION,
+    mode, rows, cols, steps, allMatch,
+    totalCycles, totalParallelLoadCycles,
+    note: DOUBLE_BUFFER_NOTE,
+    sequenceChecksum,
+    fingerprint: '',
+  }
+  evidence.fingerprint = exactHash({
+    modelVersion: evidence.modelVersion,
+    mode: evidence.mode,
+    rows: evidence.rows,
+    cols: evidence.cols,
+    allMatch: evidence.allMatch,
+    totalCycles: evidence.totalCycles,
+    totalParallelLoadCycles: evidence.totalParallelLoadCycles,
+    sequenceChecksum: evidence.sequenceChecksum,
+    steps: steps.map(s => ({
+      runIndex: s.runIndex, name: s.name,
+      finalAcc: s.finalAcc, referenceAcc: s.referenceAcc,
+      overflowFlags: s.overflowFlags,
+      loadCycle: s.loadCycle, startCycle: s.startCycle,
+      doneCycle: s.doneCycle, parallelLoadCycles: s.parallelLoadCycles,
+      allRowsMatch: s.allRowsMatch,
+    })),
+  })
+  return evidence
+}
+
+/**
+ * CP-071: independently reproduce a DoubleBufferMvmEvidence record.
+ */
+export function reproduceDoubleBufferMvmEvidence(
+  evidence: DoubleBufferMvmEvidence,
+  runs: Array<{ name: string; W: number[][]; x: number[] }>,
+): { reproducible: boolean; reasons: string[] } {
+  const reasons: string[] = []
+
+  // Self-consistency.
+  const recomputedFp = exactHash({
+    modelVersion: evidence.modelVersion,
+    mode: evidence.mode,
+    rows: evidence.rows,
+    cols: evidence.cols,
+    allMatch: evidence.allMatch,
+    totalCycles: evidence.totalCycles,
+    totalParallelLoadCycles: evidence.totalParallelLoadCycles,
+    sequenceChecksum: evidence.sequenceChecksum,
+    steps: evidence.steps.map(s => ({
+      runIndex: s.runIndex, name: s.name,
+      finalAcc: s.finalAcc, referenceAcc: s.referenceAcc,
+      overflowFlags: s.overflowFlags,
+      loadCycle: s.loadCycle, startCycle: s.startCycle,
+      doneCycle: s.doneCycle, parallelLoadCycles: s.parallelLoadCycles,
+      allRowsMatch: s.allRowsMatch,
+    })),
+  })
+  if (recomputedFp !== evidence.fingerprint)
+    reasons.push('double-buffer evidence does not match its own fingerprint — it was altered after recording')
+
+  let fresh: DoubleBufferMvmEvidence
+  try {
+    fresh = doubleBufferMvm(runs, evidence.mode, { at: evidence.at })
+  } catch (err) {
+    reasons.push(`reproduceDoubleBufferMvmEvidence: re-run failed: ${err instanceof Error ? err.message : String(err)}`)
+    return { reproducible: false, reasons }
+  }
+
+  if (fresh.fingerprint !== evidence.fingerprint)
+    reasons.push('re-running the double-buffer MVM produced a different fingerprint — it does not reproduce')
+  if (fresh.sequenceChecksum !== evidence.sequenceChecksum)
+    reasons.push('sequenceChecksum does not reproduce — output values or cycle measurements were altered after recording')
+  if (fresh.allMatch !== evidence.allMatch)
+    reasons.push('allMatch does not reproduce — altered after recording')
+  if (fresh.totalCycles !== evidence.totalCycles)
+    reasons.push(`totalCycles does not reproduce — stored ${evidence.totalCycles}, fresh ${fresh.totalCycles}`)
+  if (fresh.totalParallelLoadCycles !== evidence.totalParallelLoadCycles)
+    reasons.push(`totalParallelLoadCycles does not reproduce — stored ${evidence.totalParallelLoadCycles}, fresh ${fresh.totalParallelLoadCycles}`)
+
+  for (let si = 0; si < fresh.steps.length; si++) {
+    const fs = fresh.steps[si], es = evidence.steps[si]
+    if (!es) { reasons.push(`step ${si} missing from stored evidence`); break }
+    for (let ri = 0; ri < fresh.rows; ri++) {
+      if (fs.finalAcc[ri] !== es.finalAcc[ri]) {
+        reasons.push(`step ${si} row ${ri} finalAcc does not reproduce — altered after recording`); break
+      }
+      if (fs.referenceAcc[ri] !== es.referenceAcc[ri]) {
+        reasons.push(`step ${si} row ${ri} referenceAcc does not reproduce — altered after recording`); break
+      }
+    }
+    if (fs.loadCycle !== es.loadCycle)
+      reasons.push(`step ${si} loadCycle does not reproduce — altered after recording`)
+    if (fs.startCycle !== es.startCycle)
+      reasons.push(`step ${si} startCycle does not reproduce — altered after recording`)
+    if (fs.doneCycle !== es.doneCycle)
+      reasons.push(`step ${si} doneCycle does not reproduce — altered after recording`)
+    if (fs.parallelLoadCycles !== es.parallelLoadCycles)
+      reasons.push(`step ${si} parallelLoadCycles does not reproduce — altered after recording`)
+    if (reasons.length > 0) break
+  }
+
+  return { reproducible: reasons.length === 0, reasons }
+}
+
 // ── standard accelerator test cases ──────────────────────────────────────────────────────────────────
 
 function mulberry32(seed: number): () => number {

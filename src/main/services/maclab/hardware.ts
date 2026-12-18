@@ -36,12 +36,13 @@ import {
   persistentColTiledMvm, reproducePersistentColTiledMvmEvidence,
   rowColPersistentMvm, reproduceRowColPersistentMvmEvidence,
   combined2dTiledMvm, reproduceCombined2dTiledMvmEvidence,
+  doubleBufferMvm, reproduceDoubleBufferMvmEvidence,
   type AcceleratorReport, type AcceleratorTestCase, type PipelineEvidence, type TiledMvmEvidence,
   type ColumnTiledMvmEvidence, type RowColTiledMvmEvidence, type PersistentColTiledMvmEvidence,
-  type RowColPersistentMvmEvidence, type Combined2dTiledMvmEvidence,
+  type RowColPersistentMvmEvidence, type Combined2dTiledMvmEvidence, type DoubleBufferMvmEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.18.0'
+export const HARDWARE_HARNESS_VERSION = '0.19.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -909,6 +910,8 @@ export interface HardwareEvidence {
   doubleBufRtlEvidence: DoubleBufRtlResult
   /** CP-070: double-buffer Yosys synthesis evidence. */
   doubleBufSynthEvidence: DoubleBufSynthResult
+  /** CP-071: TypeScript double-buffer software model evidence. */
+  doubleBufSwEvidence: DoubleBufferMvmEvidence
   fingerprint: string
 }
 
@@ -1979,6 +1982,10 @@ export function buildHardwareEvidence(opts: {
             checkPassed: false, topModule: '',
           } as DoubleBufSynthResult
         })(),
+    doubleBufSwEvidence: (() => {
+      const dbRuns = acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x }))
+      return doubleBufferMvm(dbRuns, acceleratorMode, { at })
+    })(),
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -2337,6 +2344,12 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     doubleBufSynthNetlistHash: e.doubleBufSynthEvidence.netlistHash,
     doubleBufSynthCheckPassed: e.doubleBufSynthEvidence.checkPassed,
     doubleBufSynthTopModule: e.doubleBufSynthEvidence.topModule,
+    // CP-071: bind double-buffer SW model evidence.
+    doubleBufSwAllMatch: e.doubleBufSwEvidence.allMatch,
+    doubleBufSwTotalCycles: e.doubleBufSwEvidence.totalCycles,
+    doubleBufSwTotalParallelLoadCycles: e.doubleBufSwEvidence.totalParallelLoadCycles,
+    doubleBufSwSequenceChecksum: e.doubleBufSwEvidence.sequenceChecksum,
+    doubleBufSwFingerprint: e.doubleBufSwEvidence.fingerprint,
   })
 }
 
@@ -2830,6 +2843,20 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
   } catch (err) {
     reasons.push("doubleBufSynthEvidence reproduction failed: " + (err instanceof Error ? err.message : String(err)))
   }
+  // CP-071: verify doubleBufSwEvidence -- independent re-run.
+  try {
+    const dbRuns = standardAcceleratorCases({
+      rows: e.arrayCaseConfig.rows, cols: e.arrayCaseConfig.cols,
+      randomCount: e.arrayCaseConfig.randomCount, seed: e.arrayCaseConfig.seed,
+    }).map(c => ({ name: c.name, W: c.W, x: c.x }))
+    const dbResult = reproduceDoubleBufferMvmEvidence(e.doubleBufSwEvidence, dbRuns)
+    if (!dbResult.reproducible) {
+      for (const r of dbResult.reasons) reasons.push(`doubleBufSwEvidence: ${r}`)
+    }
+  } catch (err) {
+    reasons.push(`doubleBufSwEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
   // Hardware fingerprint self-consistency (catches tampered fields not covered above).
   const recomputedFp = computeHardwareFingerprint(e)
   if (recomputedFp !== e.fingerprint) {
