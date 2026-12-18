@@ -3,7 +3,7 @@
  *
  * P1 (10): Synthesis runner — passes or BLOCKED, cell count > 0, no errors,
  *          script hash, RTL source hash, no fabrication, synthesis-available guard.
- * P2 (10): Cell count evidence — 5202 cells (4×4 on 8×8), greater than accelerator
+ * P2 (10): Cell count evidence — 5199 cells (4×4 on 8×8), greater than accelerator
  *          alone, deterministic across two runs, bound in hw fingerprint, tamper detection.
  * P3 (10): Hash evidence — synthScriptHash matches disk file, rtlSourceHash matches
  *          disk file, hashes differ from each other, deterministic, bound in fingerprint.
@@ -106,9 +106,9 @@ describe('W-07 CP-066 P1 — synthesis runner', () => {
 // ── P2: Cell count evidence ───────────────────────────────────────────────────
 
 describe('W-07 CP-066 P2 — cell count evidence', () => {
-  it('P2-cell-count-5202: totalCells is 5202 for 4×4 on 8×8 (default params)', () => {
+  it('P2-cell-count-5199: totalCells is 5199 for 4×4 on 8×8 (default params)', () => {
     const r = runYosysTileDispatchSynthesis()
-    if (r.passed) expect(r.totalCells).toBe(5202)
+    if (r.passed) expect(r.totalCells).toBe(5199)
   })
 
   it('P2-cell-count-greater-than-accelerator: tile-dispatch has more cells than accelerator alone', () => {
@@ -166,7 +166,7 @@ describe('W-07 CP-066 P2 — cell count evidence', () => {
 
   it('P2-cell-count-in-output: output contains the cell count string', () => {
     const r = runYosysTileDispatchSynthesis()
-    if (r.passed) expect(r.output).toMatch(/5202\s+cells/)
+    if (r.passed) expect(r.output).toMatch(/5199\s+cells/)
   })
 
   it('P2-cell-count-not-zero-when-ran: totalCells is not 0 when ran=true', () => {
@@ -297,7 +297,7 @@ describe('W-07 CP-066 P4 — HardwareEvidence integration', () => {
   })
 
   it('P4-version-is-0.15.0: HARDWARE_HARNESS_VERSION is exactly 0.15.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.16.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.17.0')
   })
 })
 
@@ -320,7 +320,7 @@ describe('W-07 CP-066 P5 — full verification', () => {
     if (tc.synthesisAvailable) {
       const r = runYosysTileDispatchSynthesis()
       expect(r.passed).toBe(true)
-      expect(r.totalCells).toBe(5202)
+      expect(r.totalCells).toBe(5199)
     }
   })
 

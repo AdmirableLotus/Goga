@@ -1,4 +1,8 @@
-// goga_tile_dispatch.sv — CP-065
+// goga_tile_dispatch.sv — CP-068 (corrected from CP-065)
+//
+// CP-068 fix: latch col_tile_at_last and row_band_at_last at done_rose time
+// so band_done_out and dispatch_done_out fire correctly for single-tile
+// dispatches (where tile_cnt==0 at tile_complete time).
 //
 // Synthesizable 2D tile-dispatch controller wrapping goga_accelerator.
 //
@@ -15,9 +19,10 @@
 //   acc_retain = 0 on the first col-tile of each row-band (clears accumulators).
 //
 // Counter advancement:
-//   col_tile_cnt and row_band_cnt advance when the accelerator returns to IDLE
-//   (ack_all fires inside the accelerator, which is when done deasserts).
-//   We detect this as the falling edge of done (done_d1 && !done).
+//   col_tile_cnt and row_band_cnt advance on done_rose.
+//   band_done_out and dispatch_done_out fire on tile_complete, using
+//   col_was_last_r and row_was_last_r latched at done_rose time.
+//   This correctly handles single-tile dispatches (tile_cnt==0 at tile_complete).
 //
 // Cycle measurements (latched per tile):
 //   accepted_write_cycle: free_cyc when first wt_wr_en accepted for this tile.
@@ -182,10 +187,22 @@ module goga_tile_dispatch #(
   // ── counter advancement and output pulses ───────────────────────────────────
   // col_tile_cnt advances on done_rose so acc_retain_r is correct during DONE→IDLE.
   // Output pulses fire on tile_complete (accelerator back in IDLE).
-  logic col_tile_at_last; // col_tile_cnt is at last col-tile of band
-  logic row_band_at_last; // row_band_cnt is at last row-band
+  //
+  // CP-068: latch col_tile_at_last and row_band_at_last at done_rose time.
+  // Using the combinatorial signals at tile_complete time is wrong because
+  // col_tile_cnt has already been advanced by done_rose, so col_tile_at_last
+  // reflects the NEXT tile's position, not the completed tile's position.
+  // Additionally, the old tile_cnt != 32'd0 guard suppressed band_done_out
+  // and dispatch_done_out for single-tile dispatches.
+  logic col_tile_at_last; // col_tile_cnt is at last col-tile of band (current)
+  logic row_band_at_last; // row_band_cnt is at last row-band (current)
   assign col_tile_at_last = (col_tile_cnt == (NUM_COL_TILES[7:0] - 8'd1));
   assign row_band_at_last = (row_band_cnt == (NUM_ROW_BANDS[7:0] - 8'd1));
+
+  // Latched at done_rose: captures whether the completing tile was the last
+  // col-tile of its band and/or the last band of the dispatch.
+  logic col_was_last_r;
+  logic row_was_last_r;
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -197,13 +214,18 @@ module goga_tile_dispatch #(
       tile_done_out          <= 1'b0;
       band_done_out          <= 1'b0;
       dispatch_done_out      <= 1'b0;
+      col_was_last_r         <= 1'b0;
+      row_was_last_r         <= 1'b0;
     end else begin
       tile_done_out     <= 1'b0;
       band_done_out     <= 1'b0;
       dispatch_done_out <= 1'b0;
 
-      // Advance col_tile_cnt on done_rose so acc_retain is correct for DONE→IDLE
+      // Advance col_tile_cnt on done_rose so acc_retain is correct for DONE→IDLE.
+      // Latch col_tile_at_last and row_band_at_last BEFORE advancing the counters.
       if (done_rose) begin
+        col_was_last_r <= col_tile_at_last;
+        row_was_last_r <= row_band_at_last;
         if (col_tile_at_last) begin
           col_tile_cnt <= 8'd0;
           if (row_band_at_last)
@@ -215,20 +237,20 @@ module goga_tile_dispatch #(
         end
       end
 
-      // Output pulses and measurements on tile_complete
+      // Output pulses and measurements on tile_complete.
+      // Use col_was_last_r / row_was_last_r (latched at done_rose) so the
+      // decision reflects the tile that just completed, not the next tile.
       if (tile_complete) begin
         tile_done_out <= 1'b1;
         inter_tile_gap_r <= (tile_cnt == 32'd0) ? 32'd0
                           : (accepted_write_cycle_r - prev_tile_done_cycle_r - 32'd1);
         prev_tile_done_cycle_r <= tile_done_cycle_r;
         tile_cnt <= tile_cnt + 32'd1;
-        // col_tile_cnt already advanced on done_rose; check if we just finished a band
-        // (col_tile_cnt is now 0 if we wrapped, and row_band advanced)
-        // band_done when col_tile_cnt just wrapped to 0
-        if (col_tile_cnt == 8'd0 && tile_cnt != 32'd0) begin
+        // band_done when the completed tile was the last col-tile of its band
+        if (col_was_last_r) begin
           band_done_out <= 1'b1;
-          // dispatch_done when row_band also wrapped
-          if (row_band_cnt == 8'd0) begin
+          // dispatch_done when it was also the last row-band
+          if (row_was_last_r) begin
             dispatch_done_out <= 1'b1;
             tile_cnt <= 32'd0;
           end

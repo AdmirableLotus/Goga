@@ -41,7 +41,7 @@ import {
   type RowColPersistentMvmEvidence, type Combined2dTiledMvmEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.16.0'
+export const HARDWARE_HARNESS_VERSION = '0.17.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -903,6 +903,8 @@ export interface HardwareEvidence {
   acceleratorSynthEvidence: AcceleratorSynthResult
   /** CP-067: Yosys synthesis evidence for goga_accelerator SATURATE=1. */
   acceleratorSynthSatEvidence: AcceleratorSynthResult
+  /** CP-068: RTL tile-dispatch v2 testbench result (7 scenarios, CP-068 fix verification). */
+  tileDispatchV2RtlEvidence: TileDispatchV2RtlResult
   fingerprint: string
 }
 
@@ -1316,6 +1318,85 @@ export function runRtlTileDispatchComparison(
   }
 }
 
+// ── CP-068: RTL tile-dispatch v2 simulation ─────────────────────────────────
+
+export interface TileDispatchV2RtlResult {
+  ran: boolean
+  passed: boolean
+  output: string
+  blocker: string | null
+  failureKind: RtlSimFailureKind
+  /** Number of scenarios passed (S1–S7). */
+  scenariosPassed: number
+  /** SHA-256 of the testbench source file used for this run. */
+  tbSourceHash: string
+}
+
+/**
+ * CP-068: run the RTL tile-dispatch v2 testbench (tile_dispatch_v2_tb.sv).
+ * Verifies the CP-068 RTL fix: band_done_out/dispatch_done_out fire correctly
+ * for single-tile dispatches and all multi-tile configurations.
+ * NEVER fabricates a pass.
+ */
+export function runRtlTileDispatchV2Comparison(
+  rtlDir: string = path.join(__dirname, 'rtl'),
+): TileDispatchV2RtlResult {
+  const tbPath = path.join(rtlDir, 'tile_dispatch_v2_tb.sv')
+  let tbSourceHash = '(not found)'
+  try { tbSourceHash = crypto.createHash('sha256').update(fs.readFileSync(tbPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+  const noSim: TileDispatchV2RtlResult = {
+    ran: false, passed: false, output: '', blocker: '', failureKind: 'toolchain-missing',
+    scenariosPassed: 0, tbSourceHash,
+  }
+  const tc = probeRtlToolchain()
+  if (!tc.simulatorAvailable) return { ...noSim, blocker: tc.blockerMessage }
+  const rtlEnv = buildRtlEnv()
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-tdispv2-'))
+  try {
+    const outBin = path.join(tmp, 'tile_dispatch_v2_tb.vvp')
+    const srcFiles = [
+      'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+      'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+      'goga_mac_output.sv', 'goga_accelerator.sv', 'goga_tile_dispatch.sv',
+      'tile_dispatch_v2_tb.sv',
+    ].map(f => path.join(rtlDir, f))
+    try {
+      execFileSync('iverilog', ['-g2012', '-o', outBin, ...srcFiles],
+        { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
+    } catch (err) {
+      return { ...noSim, failureKind: 'compile-error',
+        blocker: `RTL tile-dispatch v2 compile failed: ${err instanceof Error ? err.message : String(err)}` }
+    }
+    let sim: string
+    try {
+      sim = execFileSync('vvp', [outBin],
+        { encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
+    } catch (err: any) {
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: `RTL tile-dispatch v2 simulation error: ${err instanceof Error ? err.message : String(err)}`,
+        output: err?.stdout ?? '' }
+    }
+    const hasFail = /\bFAIL\b/i.test(sim)
+    const hasComplete = /TILE_DISPATCH_V2: complete/i.test(sim)
+    const passMatch = sim.match(/PASS:\s*TILE_DISPATCH_V2\s+(\d+)\s+scenarios/i)
+    if (!passMatch || hasFail || !hasComplete) {
+      return { ran: true, passed: false, output: sim.trim(),
+        blocker: 'RTL tile-dispatch v2 testbench did not report a valid PASS summary',
+        failureKind: 'runtime-error', scenariosPassed: 0, tbSourceHash }
+    }
+    const scenariosPassed = Number(passMatch[1])
+    if (scenariosPassed !== 7) {
+      return { ran: true, passed: false, output: sim.trim(),
+        blocker: `RTL tile-dispatch v2 testbench reported ${scenariosPassed} scenarios (expected 7)`,
+        failureKind: 'runtime-error', scenariosPassed, tbSourceHash }
+    }
+    return { ran: true, passed: true, output: sim.trim(), blocker: null,
+      failureKind: null, scenariosPassed, tbSourceHash }
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+}
+
 function newId(given?: string): string {
   if (given && given.trim()) return given.trim()
   try { return `machw-${crypto.randomUUID()}` } catch { return `machw-${Date.now()}` }
@@ -1576,6 +1657,19 @@ export function buildHardwareEvidence(opts: {
             saturate: 1 as 0 | 1, totalCells: 0, synthScriptHash, rtlSourceHash,
           } as AcceleratorSynthResult
         })(),
+    tileDispatchV2RtlEvidence: opts.runSimulation
+      ? runRtlTileDispatchV2Comparison(rtlDir)
+      : (() => {
+          const tbPath = path.join(rtlDir, 'tile_dispatch_v2_tb.sv')
+          let tbSourceHash = '(not found)'
+          try { tbSourceHash = crypto.createHash('sha256').update(fs.readFileSync(tbPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+          return {
+            ran: false, passed: false, output: '',
+            blocker: toolchain.simulatorAvailable ? 'runSimulation not requested' : toolchain.blockerMessage,
+            failureKind: toolchain.simulatorAvailable ? null : 'toolchain-missing',
+            scenariosPassed: 0, tbSourceHash,
+          } as TileDispatchV2RtlResult
+        })(),
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -1795,6 +1889,11 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     tileDispatchRtlTestsPassed: e.tileDispatchRtlEvidence.testsPassed,
     tileDispatchRtlTilesRun: e.tileDispatchRtlEvidence.tilesRun,
     tileDispatchRtlTbSourceHash: e.tileDispatchRtlEvidence.tbSourceHash,
+    // CP-068: bind tile-dispatch v2 RTL evidence.
+    tileDispatchV2RtlRan: e.tileDispatchV2RtlEvidence.ran,
+    tileDispatchV2RtlPassed: e.tileDispatchV2RtlEvidence.passed,
+    tileDispatchV2RtlScenariosPassed: e.tileDispatchV2RtlEvidence.scenariosPassed,
+    tileDispatchV2RtlTbSourceHash: e.tileDispatchV2RtlEvidence.tbSourceHash,
     // CP-066: bind tile-dispatch synthesis evidence.
     tileDispatchSynthRan: e.tileDispatchSynthEvidence.ran,
     tileDispatchSynthPassed: e.tileDispatchSynthEvidence.passed,
@@ -2161,6 +2260,24 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     }
   } catch (err) {
     reasons.push(`tileDispatchRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-068: verify tileDispatchV2RtlEvidence — fabrication guard.
+  try {
+    if (e.tileDispatchV2RtlEvidence.ran) {
+      const freshV2 = runRtlTileDispatchV2Comparison()
+      if (freshV2.ran !== e.tileDispatchV2RtlEvidence.ran)
+        reasons.push('tileDispatchV2RtlEvidence.ran does not reproduce — evidence was altered after recording')
+      if (freshV2.passed !== e.tileDispatchV2RtlEvidence.passed)
+        reasons.push('tileDispatchV2RtlEvidence.passed does not reproduce — evidence was altered after recording')
+      if (freshV2.scenariosPassed !== e.tileDispatchV2RtlEvidence.scenariosPassed)
+        reasons.push('tileDispatchV2RtlEvidence.scenariosPassed does not reproduce — evidence was altered after recording')
+    } else {
+      if (e.tileDispatchV2RtlEvidence.passed)
+        reasons.push('tileDispatchV2RtlEvidence.passed=true but ran=false — fabricated result')
+    }
+  } catch (err) {
+    reasons.push(`tileDispatchV2RtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
   // CP-067: verify acceleratorSynthEvidence — fabrication guard.
