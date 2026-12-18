@@ -445,7 +445,7 @@ describe('W-07 CP-059 P3 — overflow, sticky flags, padding, reset isolation', 
 
 describe('W-07 CP-059 P4 — hardware evidence v0.8.0', () => {
   it('P4-version: HARDWARE_HARNESS_VERSION is 0.8.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.17.1')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.18.0')
   })
 
   it('P4-persistent-in-hw-evidence: buildHardwareEvidence includes persistentColTiledMvmEvidence', () => {

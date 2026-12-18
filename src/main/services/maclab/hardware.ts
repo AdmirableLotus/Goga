@@ -1,4 +1,4 @@
-﻿import crypto from 'crypto'
+import crypto from 'crypto'
 import { execFileSync } from 'child_process'
 import fs from 'fs'
 import os from 'os'
@@ -41,7 +41,7 @@ import {
   type RowColPersistentMvmEvidence, type Combined2dTiledMvmEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.17.1'
+export const HARDWARE_HARNESS_VERSION = '0.18.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -905,6 +905,10 @@ export interface HardwareEvidence {
   acceleratorSynthSatEvidence: AcceleratorSynthResult
   /** CP-068: RTL tile-dispatch v2 testbench result (7 scenarios, CP-068 fix verification). */
   tileDispatchV2RtlEvidence: TileDispatchV2RtlResult
+  /** CP-070: double-buffer RTL simulation result (8 scenarios). */
+  doubleBufRtlEvidence: DoubleBufRtlResult
+  /** CP-070: double-buffer Yosys synthesis evidence. */
+  doubleBufSynthEvidence: DoubleBufSynthResult
   fingerprint: string
 }
 
@@ -1480,6 +1484,167 @@ export function runRtlTileDispatchV2Comparison(
   }
 }
 
+// ── CP-070: Double-buffer RTL simulation ─────────────────────────────────────
+
+export interface DoubleBufRtlResult {
+  ran: boolean
+  passed: boolean
+  output: string
+  blocker: string | null
+  failureKind: RtlSimFailureKind
+  scenariosPassed: number
+  perfTotalCycles: number
+  tbSourceHash: string
+}
+
+export function runRtlDoubleBufComparison(
+  rtlDir: string = path.join(__dirname, 'rtl'),
+): DoubleBufRtlResult {
+  const tbPath = path.join(rtlDir, 'double_buffer_tb.sv')
+  let tbSourceHash = '(not found)'
+  try { tbSourceHash = crypto.createHash('sha256').update(fs.readFileSync(tbPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+  const noSim: DoubleBufRtlResult = {
+    ran: false, passed: false, output: '', blocker: '', failureKind: 'toolchain-missing',
+    scenariosPassed: 0, perfTotalCycles: 0, tbSourceHash,
+  }
+  const tc = probeRtlToolchain()
+  if (!tc.simulatorAvailable) return { ...noSim, blocker: tc.blockerMessage }
+  const rtlEnv = buildRtlEnv()
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-dblbuf-'))
+  try {
+    const outBin = path.join(tmp, 'double_buffer_tb.vvp')
+    const srcFiles = [
+      'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+      'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+      'goga_mac_output.sv', 'goga_accelerator.sv',
+      'goga_double_buffer_accelerator.sv', 'double_buffer_tb.sv',
+    ].map(f => path.join(rtlDir, f))
+    try {
+      execFileSync('iverilog', ['-g2012', '-o', outBin, ...srcFiles],
+        { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
+    } catch (err) {
+      return { ...noSim, failureKind: 'compile-error',
+        blocker: `RTL double-buffer compile failed: ${err instanceof Error ? err.message : String(err)}` }
+    }
+    let sim: string
+    try {
+      sim = execFileSync('vvp', [outBin],
+        { encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
+    } catch (err: any) {
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: `RTL double-buffer simulation error: ${err instanceof Error ? err.message : String(err)}`,
+        output: err?.stdout ?? '' }
+    }
+    const hasFail = /\bFAIL\b/i.test(sim)
+    const hasComplete = /DOUBLE_BUFFER: complete/i.test(sim)
+    const passMatch = sim.match(/PASS:\s*DOUBLE_BUFFER\s+(\d+)\s+scenarios/i)
+    if (!passMatch || hasFail || !hasComplete) {
+      return { ran: true, passed: false, output: sim.trim(),
+        blocker: 'RTL double-buffer testbench did not report a valid PASS summary',
+        failureKind: 'runtime-error', scenariosPassed: 0, perfTotalCycles: 0, tbSourceHash }
+    }
+    const scenariosPassed = Number(passMatch[1])
+    const perfMatch = sim.match(/PASS S8:.*?total_cycles=(\d+)/i)
+    const perfTotalCycles = perfMatch ? Number(perfMatch[1]) : 0
+    if (scenariosPassed !== 8) {
+      return { ran: true, passed: false, output: sim.trim(),
+        blocker: `RTL double-buffer testbench reported ${scenariosPassed} scenarios (expected 8)`,
+        failureKind: 'runtime-error', scenariosPassed, perfTotalCycles, tbSourceHash }
+    }
+    return { ran: true, passed: true, output: sim.trim(), blocker: null,
+      failureKind: null, scenariosPassed, perfTotalCycles, tbSourceHash }
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+}
+
+// ── CP-070: Double-buffer Yosys synthesis ────────────────────────────────────
+
+export interface DoubleBufSynthResult {
+  ran: boolean
+  passed: boolean
+  output: string
+  blocker: string | null
+  failureKind: RtlSimFailureKind
+  totalCells: number
+  synthScriptHash: string
+  rtlSourceHash: string
+  dependencyHashes: Record<string, string>
+  netlistHash: string
+  yosysVersion: string
+  exitCode: number
+  checkPassed: boolean
+  topModule: string
+}
+
+export function runYosysDoubleBufSynthesis(
+  rtlDir: string = path.join(__dirname, 'rtl'),
+): DoubleBufSynthResult {
+  const scriptPath = path.join(rtlDir, 'synth_goga_double_buffer.ys')
+  const srcPath = path.join(rtlDir, 'goga_double_buffer_accelerator.sv')
+  const depFiles = [
+    'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+    'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+    'goga_mac_output.sv', 'goga_accelerator.sv', 'goga_double_buffer_accelerator.sv',
+  ]
+  const synthScriptHash = fileHash(scriptPath)
+  const rtlSourceHash = fileHash(srcPath)
+  const dependencyHashes: Record<string, string> = {}
+  for (const f of depFiles) dependencyHashes[f] = fileHash(path.join(rtlDir, f))
+  const noSim: DoubleBufSynthResult = {
+    ran: false, passed: false, output: '', blocker: '', failureKind: 'toolchain-missing',
+    totalCells: 0, synthScriptHash, rtlSourceHash,
+    dependencyHashes, netlistHash: '', yosysVersion: '', exitCode: -1,
+    checkPassed: false, topModule: '',
+  }
+  const tc = probeRtlToolchain()
+  if (!tc.synthesisAvailable) return { ...noSim, blocker: tc.blockerMessage }
+  const rtlEnv = buildRtlEnv()
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-dblbuf-synth-'))
+  try {
+    const srcFiles = [
+      'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+      'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+      'goga_mac_output.sv', 'goga_accelerator.sv',
+      'goga_double_buffer_accelerator.sv', 'synth_goga_double_buffer.ys',
+    ]
+    for (const f of srcFiles) {
+      try { fs.copyFileSync(path.join(rtlDir, f), path.join(tmp, f)) } catch { /* best effort */ }
+    }
+    let out: string
+    let exitCode = 0
+    try {
+      out = execFileSync('yosys', ['-s', path.join(tmp, 'synth_goga_double_buffer.ys')],
+        { encoding: 'utf8', timeout: 180_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv, cwd: tmp })
+    } catch (err: any) {
+      exitCode = err?.status ?? 1
+      const errOut = (err?.stdout ?? '') + (err?.stderr ?? '')
+      return { ...noSim, failureKind: 'runtime-error', exitCode,
+        blocker: `Yosys double-buffer synthesis failed: ${err instanceof Error ? err.message : String(err)}`,
+        output: errOut }
+    }
+    const netlistPath = path.join(tmp, 'goga_double_buffer_netlist.json')
+    const netlistHash = fileHash(netlistPath)
+    const hasFail = /\b(error|assert)\b/i.test(out)
+    const cellMatches = [...out.matchAll(/(\d+)\s+cells/gi)]
+    const totalCells = cellMatches.length > 0 ? Number(cellMatches[cellMatches.length - 1][1]) : 0
+    const checkPassed = extractCheckPassed(out)
+    const yosysVersion = extractYosysVersion(out)
+    const topModule = extractTopModule(out)
+    if (hasFail || totalCells === 0) {
+      return { ran: true, passed: false, output: out.trim(),
+        blocker: 'Yosys double-buffer synthesis reported errors or zero cells',
+        failureKind: 'runtime-error', totalCells, synthScriptHash, rtlSourceHash,
+        dependencyHashes, netlistHash, yosysVersion, exitCode, checkPassed, topModule }
+    }
+    return { ran: true, passed: true, output: out.trim(), blocker: null,
+      failureKind: null, totalCells, synthScriptHash, rtlSourceHash,
+      dependencyHashes, netlistHash, yosysVersion, exitCode, checkPassed, topModule }
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+}
+
 function newId(given?: string): string {
   if (given && given.trim()) return given.trim()
   try { return `machw-${crypto.randomUUID()}` } catch { return `machw-${Date.now()}` }
@@ -1779,6 +1944,40 @@ export function buildHardwareEvidence(opts: {
             failureKind: toolchain.simulatorAvailable ? null : 'toolchain-missing',
             scenariosPassed: 0, tbSourceHash,
           } as TileDispatchV2RtlResult
+        })(),
+    doubleBufRtlEvidence: opts.runSimulation
+      ? runRtlDoubleBufComparison(rtlDir)
+      : (() => {
+          const tbPath = path.join(rtlDir, 'double_buffer_tb.sv')
+          let tbSourceHash = '(not found)'
+          try { tbSourceHash = crypto.createHash('sha256').update(fs.readFileSync(tbPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+          return {
+            ran: false, passed: false, output: '',
+            blocker: toolchain.simulatorAvailable ? 'runSimulation not requested' : toolchain.blockerMessage,
+            failureKind: toolchain.simulatorAvailable ? null : 'toolchain-missing',
+            scenariosPassed: 0, perfTotalCycles: 0, tbSourceHash,
+          } as DoubleBufRtlResult
+        })(),
+    doubleBufSynthEvidence: opts.runSimulation
+      ? runYosysDoubleBufSynthesis(rtlDir)
+      : (() => {
+          const depFiles = [
+            'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+            'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+            'goga_mac_output.sv', 'goga_accelerator.sv', 'goga_double_buffer_accelerator.sv',
+          ]
+          const dependencyHashes: Record<string, string> = {}
+          for (const f of depFiles) dependencyHashes[f] = fileHash(path.join(rtlDir, f))
+          return {
+            ran: false, passed: false, output: '',
+            blocker: toolchain.synthesisAvailable ? 'runSimulation not requested' : toolchain.blockerMessage,
+            failureKind: toolchain.synthesisAvailable ? null : 'toolchain-missing',
+            totalCells: 0,
+            synthScriptHash: fileHash(path.join(rtlDir, 'synth_goga_double_buffer.ys')),
+            rtlSourceHash: fileHash(path.join(rtlDir, 'goga_double_buffer_accelerator.sv')),
+            dependencyHashes, netlistHash: '', yosysVersion: '', exitCode: -1,
+            checkPassed: false, topModule: '',
+          } as DoubleBufSynthResult
         })(),
     fingerprint: '',
   }
@@ -2123,6 +2322,21 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
         expectedCycles: c.expectedCycles, actualCycles: c.actualCycles, match: c.match,
       })),
     },
+    // CP-070: bind double-buffer RTL and synthesis evidence.
+    doubleBufRtlRan: e.doubleBufRtlEvidence.ran,
+    doubleBufRtlPassed: e.doubleBufRtlEvidence.passed,
+    doubleBufRtlScenariosPassed: e.doubleBufRtlEvidence.scenariosPassed,
+    doubleBufRtlPerfTotalCycles: e.doubleBufRtlEvidence.perfTotalCycles,
+    doubleBufRtlTbSourceHash: e.doubleBufRtlEvidence.tbSourceHash,
+    doubleBufSynthRan: e.doubleBufSynthEvidence.ran,
+    doubleBufSynthPassed: e.doubleBufSynthEvidence.passed,
+    doubleBufSynthTotalCells: e.doubleBufSynthEvidence.totalCells,
+    doubleBufSynthScriptHash: e.doubleBufSynthEvidence.synthScriptHash,
+    doubleBufSynthRtlSourceHash: e.doubleBufSynthEvidence.rtlSourceHash,
+    doubleBufSynthDependencyHashes: e.doubleBufSynthEvidence.dependencyHashes,
+    doubleBufSynthNetlistHash: e.doubleBufSynthEvidence.netlistHash,
+    doubleBufSynthCheckPassed: e.doubleBufSynthEvidence.checkPassed,
+    doubleBufSynthTopModule: e.doubleBufSynthEvidence.topModule,
   })
 }
 
@@ -2580,6 +2794,41 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     }
   } catch (err) {
     reasons.push('throughputEvidence reproduction failed: ' + String(err instanceof Error ? err.message : String(err)))
+  }
+  // CP-070: verify doubleBufRtlEvidence and doubleBufSynthEvidence -- fabrication guard.
+  try {
+    if (e.doubleBufRtlEvidence.ran) {
+      const freshDb = runRtlDoubleBufComparison()
+      if (freshDb.ran !== e.doubleBufRtlEvidence.ran)
+        reasons.push('doubleBufRtlEvidence.ran does not reproduce -- evidence was altered after recording')
+      if (freshDb.passed !== e.doubleBufRtlEvidence.passed)
+        reasons.push('doubleBufRtlEvidence.passed does not reproduce -- evidence was altered after recording')
+      if (freshDb.scenariosPassed !== e.doubleBufRtlEvidence.scenariosPassed)
+        reasons.push('doubleBufRtlEvidence.scenariosPassed does not reproduce -- evidence was altered after recording')
+    } else {
+      if (e.doubleBufRtlEvidence.passed)
+        reasons.push('doubleBufRtlEvidence.passed=true but ran=false -- fabricated result')
+    }
+  } catch (err) {
+    reasons.push("doubleBufRtlEvidence reproduction failed: " + (err instanceof Error ? err.message : String(err)))
+  }
+  try {
+    if (e.doubleBufSynthEvidence.ran) {
+      const freshDbS = runYosysDoubleBufSynthesis()
+      if (freshDbS.ran !== e.doubleBufSynthEvidence.ran)
+        reasons.push('doubleBufSynthEvidence.ran does not reproduce -- evidence was altered after recording')
+      if (freshDbS.passed !== e.doubleBufSynthEvidence.passed)
+        reasons.push('doubleBufSynthEvidence.passed does not reproduce -- evidence was altered after recording')
+      if (freshDbS.totalCells !== e.doubleBufSynthEvidence.totalCells)
+        reasons.push('doubleBufSynthEvidence.totalCells does not reproduce -- evidence was altered after recording')
+      if (freshDbS.netlistHash !== e.doubleBufSynthEvidence.netlistHash)
+        reasons.push('doubleBufSynthEvidence.netlistHash does not reproduce -- evidence was altered after recording')
+    } else {
+      if (e.doubleBufSynthEvidence.passed)
+        reasons.push('doubleBufSynthEvidence.passed=true but ran=false -- fabricated result')
+    }
+  } catch (err) {
+    reasons.push("doubleBufSynthEvidence reproduction failed: " + (err instanceof Error ? err.message : String(err)))
   }
   // Hardware fingerprint self-consistency (catches tampered fields not covered above).
   const recomputedFp = computeHardwareFingerprint(e)

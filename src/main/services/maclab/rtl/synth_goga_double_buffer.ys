@@ -1,0 +1,34 @@
+# synth_goga_double_buffer.ys — W-07 CP-070
+# Reproducible generic synthesis of goga_double_buffer_accelerator.
+#
+# Elaborates the full double-buffer accelerator hierarchy to technology-independent
+# gates and reports cell/area statistics and structural checks.
+# This is NOT silicon and NOT a functional proof: functional equivalence is the job
+# of double_buffer_tb.sv against the software reference (hardware.ts).
+#
+# Run from this rtl/ directory:
+#   yosys -s synth_goga_double_buffer.ys
+#
+# Install: apt install yosys  /  brew install yosys  /
+#          OSS CAD Suite: https://github.com/YosysHQ/oss-cad-suite-build/releases
+
+read_verilog -sv goga_mac.sv
+read_verilog -sv goga_mac_array.sv
+read_verilog -sv goga_weight_buffer.sv
+read_verilog -sv goga_activation_buffer.sv
+read_verilog -sv goga_mac_controller.sv
+read_verilog -sv goga_mac_output.sv
+read_verilog -sv goga_accelerator.sv
+read_verilog -sv goga_double_buffer_accelerator.sv
+hierarchy -top goga_double_buffer_accelerator
+proc
+opt
+fsm
+opt
+memory
+opt
+techmap
+opt
+stat
+check -assert
+write_json goga_double_buffer_netlist.json
