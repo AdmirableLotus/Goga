@@ -150,26 +150,28 @@ describe('CP-071 P2 — numerical correctness', () => {
 
 describe('CP-071 P3 — cycle accounting', () => {
   const rows = 4, cols = 4
-  const runDuration = rows + 1 + cols  // 9
+  // CP-073: stepped FSM model. Run 0 loads for rows+1 cycles then switches.
+  // startCycle (switchCycle) for run 0 = rows + 1 = 5.
+  // doneCycle for run 0 = switchCycle + cols = 5 + 4 = 9.
 
-  it('P3-run0-start-at-zero: run 0 startCycle=0', () => {
+  it('P3-run0-start-after-load: run 0 startCycle = rows + 1 (stepped FSM)', () => {
     const ev = doubleBufferMvm(makeRuns(3, rows, cols), 'wrap', { at: AT })
-    expect(ev.steps[0].startCycle).toBe(0)
+    expect(ev.steps[0].startCycle).toBe(rows + 1)
   })
 
-  it('P3-run0-done-cycle: run 0 doneCycle = runDuration', () => {
+  it('P3-run0-done-cycle: run 0 doneCycle = startCycle + cols', () => {
     const ev = doubleBufferMvm(makeRuns(3, rows, cols), 'wrap', { at: AT })
-    expect(ev.steps[0].doneCycle).toBe(runDuration)
+    expect(ev.steps[0].doneCycle).toBe(ev.steps[0].startCycle + cols)
   })
 
-  it('P3-run1-start-after-done: run 1 startCycle = run 0 doneCycle + 1', () => {
+  it('P3-run1-start-after-done: run 1 startCycle >= run 0 doneCycle + 1', () => {
     const ev = doubleBufferMvm(makeRuns(3, rows, cols), 'wrap', { at: AT })
-    expect(ev.steps[1].startCycle).toBe(ev.steps[0].doneCycle + 1)
+    expect(ev.steps[1].startCycle).toBeGreaterThanOrEqual(ev.steps[0].doneCycle + 1)
   })
 
-  it('P3-run1-done-cycle: run 1 doneCycle = run 1 startCycle + runDuration', () => {
+  it('P3-run1-done-cycle: run 1 doneCycle = run 1 startCycle + cols', () => {
     const ev = doubleBufferMvm(makeRuns(3, rows, cols), 'wrap', { at: AT })
-    expect(ev.steps[1].doneCycle).toBe(ev.steps[1].startCycle + runDuration)
+    expect(ev.steps[1].doneCycle).toBe(ev.steps[1].startCycle + cols)
   })
 
   it('P3-total-cycles: totalCycles = last doneCycle', () => {
@@ -256,14 +258,14 @@ describe('CP-071 P5 — HardwareEvidence integration', () => {
 
   it('P5-hw-evidence-reproduces: buildHardwareEvidence reproduces at v0.19.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.20.0')
+    expect(e.harnessVersion).toBe('0.21.0')
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)
     expect(r.reasons).toHaveLength(0)
   })
 
   it('P5-version-is-0.19.0: HARDWARE_HARNESS_VERSION is exactly 0.19.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.20.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.21.0')
   })
 
   it('P5-total-cycles-bound-in-fingerprint: changing totalCycles changes hw fingerprint', () => {

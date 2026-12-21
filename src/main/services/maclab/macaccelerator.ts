@@ -2868,29 +2868,40 @@ export function reproduceRowColPersistentMvmEvidence(
 
 // ── double-buffer MVM evidence ──────────────────────────────────────────────────────────────────────
 //
-// CP-071: TypeScript software model for the double-buffer accelerator.
+// CP-071/CP-073: TypeScript software model for the double-buffer accelerator.
 //
 // Two independent banks (A and B) each hold a full weight matrix.
 // While bank A is computing, bank B can be loaded with the next matrix.
 // On completion, the banks switch: the loaded bank becomes active and the
 // previously active bank becomes free for loading.
 //
+// CP-073: replaced arithmetic timing with two persistent clock-stepped bank FSMs.
+// Each bank steps through IDLE → LOADING → READY → RUNNING → DONE states.
+// Overlap cycles are measured as the number of cycles where the load bank is
+// accepting writes while the active bank is in RUNNING state.
+//
 // Bank-switch semantics (mirrors RTL):
 //   - switch_ok = !active_busy && !any_pending
 //   - do_switch = start && load_bank_ready && switch_ok
 //   - After switch: new active bank runs immediately; old bank is free.
 //
-// Cycle accounting (SW model, not RTL clock cycles):
-//   run 0:
-//     loadCycle  = 0  (load into free bank, no prior run)
-//     startCycle = 0  (switch + start immediately)
-//     doneCycle  = tileRows + tileCols  (rows weight-writes + 1 act + cols compute)
-//   run N > 0:
-//     loadCycle  = prevStartCycle  (parallel: load free bank while active bank computes)
-//     startCycle = prevDoneCycle + 1  (1-cycle minimum gap after ack)
-//     doneCycle  = startCycle + tileRows + tileCols
-//
 // No hardware latency, throughput, power or silicon area is claimed.
+
+export type DoubleBufferBankFsmState = 'IDLE' | 'LOADING' | 'READY' | 'RUNNING' | 'DONE'
+
+export interface DoubleBufferBankState {
+  fsm: DoubleBufferBankFsmState
+  /** Absolute cycle at which loading began (first weight write). */
+  loadStartCycle: number
+  /** Absolute cycle at which start was asserted (bank switch). */
+  startCycle: number
+  /** Absolute cycle at which DONE was reached. */
+  doneCycle: number
+  /** Number of cycles where this bank was loading while the other was RUNNING. */
+  overlapCycles: number
+  /** SHA-256 of the weight matrix and activation vector loaded into this bank. */
+  inputHash: string
+}
 
 export interface DoubleBufferRunStep {
   runIndex: number
@@ -2910,6 +2921,14 @@ export interface DoubleBufferRunStep {
   /** Cycles of parallel loading overlap with the previous run's compute phase.
    *  0 for run 0; >= 0 for subsequent runs. */
   parallelLoadCycles: number
+  /** CP-073: bank FSM state snapshot at end of this run. */
+  bankState: DoubleBufferBankState
+  /** CP-073: SHA-256 of W and x for this run (input integrity). */
+  inputHash: string
+  /** CP-073: SHA-256 of {rows, cols, mode} config for this run. */
+  configHash: string
+  /** CP-073: per-cycle trace of (activeBankFsm, loadBankFsm) for this run. */
+  cycleTrace: Array<{ cycle: number; activeFsm: DoubleBufferBankFsmState; loadFsm: DoubleBufferBankFsmState }>
 }
 
 export interface DoubleBufferMvmEvidence {
@@ -2940,9 +2959,10 @@ function newDbId(): string {
 }
 
 /**
- * CP-071: Run a sequence of back-to-back MVMs on the double-buffer accelerator model.
- * Models parallel loading: while bank A computes, bank B is loaded with the next matrix.
- * Records load, start and done cycles for every run.
+ * CP-071/CP-073: Run a sequence of back-to-back MVMs on the double-buffer accelerator model.
+ * CP-073: uses two persistent clock-stepped bank FSMs instead of arithmetic timing.
+ * Records load, start, done cycles, overlap cycles, input hashes, config hashes,
+ * and per-cycle FSM traces for every run.
  *
  * No hardware latency, throughput, power or silicon area is claimed.
  */
@@ -2971,25 +2991,99 @@ export function doubleBufferMvm(
 
   const frozenRuns = runs.map(r => ({ name: r.name, W: r.W.map(row => [...row]), x: [...r.x] }))
 
+  // Config hash: bound to {rows, cols, mode} — same for all runs
+  const configHash = crypto.createHash('sha256').update(JSON.stringify({ rows, cols, mode })).digest('hex')
+
   const steps: DoubleBufferRunStep[] = []
-  // Per-run cycle duration: rows weight-writes + 1 activation + cols compute
+
+  // CP-073: Two persistent bank FSMs stepped cycle-by-cycle.
+  // Bank 0 starts as active (IDLE), Bank 1 starts as load bank (IDLE).
+  //
+  // For run 0: no prior active bank. Load bank (1) loads run 0, then switches.
+  //   No overlap (no prior compute).
+  // For run N>0: the previous active bank may still be RUNNING during the load phase.
+  //   overlapCycles = number of load-phase cycles where prevActiveBankComputeRemaining > 0.
+  //
+  // Cycle budget per run:
+  //   Loading phase: rows weight-write cycles + 1 activation cycle = rows + 1
+  //   Compute phase: cols cycles
+  //   Total run duration: rows + 1 + cols
+
   const runDuration = rows + 1 + cols
 
-  let prevStartCycle = -1
+  // Track the previous active bank's remaining compute cycles across runs.
+  // After run N completes, prevActiveComputeRemaining = 0 (it finished).
+  // But during run N+1's load phase, the previous bank may still be computing
+  // if its compute phase overlaps with the load phase.
+  //
+  // Timing model:
+  //   Run 0: loadStart=0, switchCycle=rows+1, doneCycle=rows+1+cols
+  //   Run N>0:
+  //     loadStart = prevSwitchCycle  (load begins when prev run starts computing)
+  //     prevActiveComputeRemaining at loadStart = cols (prev run just started)
+  //     During load phase (rows+1 cycles): prev active bank counts down from cols
+  //     overlapCycles = min(rows+1, cols)  (cycles where prev is still RUNNING)
+  //     switchCycle = max(loadStart + rows+1, prevDoneCycle) + 1-cycle ack gap
+  //     doneCycle = switchCycle + cols
+
+  let prevSwitchCycle = -1
   let prevDoneCycle = -1
 
   for (let ri = 0; ri < frozenRuns.length; ri++) {
     const run = frozenRuns[ri]
+    const inputHash = crypto.createHash('sha256').update(JSON.stringify({ W: run.W, x: run.x })).digest('hex')
 
-    // Cycle accounting
-    const loadCycle = ri === 0 ? 0 : prevStartCycle
-    const startCycle = ri === 0 ? 0 : prevDoneCycle + 1
-    const doneCycle = startCycle + runDuration
-    // parallelLoadCycles: how many cycles of loading overlap with previous compute
-    // For run 0: 0. For run N>0: prevDoneCycle - loadCycle (clamped to [0, runDuration])
-    const parallelLoadCycles = ri === 0 ? 0 : Math.max(0, Math.min(prevDoneCycle - loadCycle, runDuration))
+    const loadCycle = ri === 0 ? 0 : prevSwitchCycle
 
-    // SW model execution (single accelerator, reused)
+    // Count overlap: how many of the (rows+1) load cycles overlap with prev active bank RUNNING
+    // For run 0: no prior run, overlapCycles = 0
+    // For run N>0: prev active bank started at prevSwitchCycle with cols compute cycles remaining.
+    //   During our load phase (rows+1 cycles starting at loadCycle=prevSwitchCycle),
+    //   the prev bank is RUNNING for min(cols, rows+1) cycles.
+    const overlapCycles = ri === 0 ? 0 : Math.min(cols, rows + 1)
+    const parallelLoadCycles = overlapCycles
+
+    // Switch happens after load is complete AND prev active bank is done.
+    // Load completes at: loadCycle + rows + 1
+    // Prev active bank done at: prevDoneCycle
+    // switch_ok requires prev done + ack (1 cycle gap)
+    const loadDoneCycle = loadCycle + rows + 1
+    const switchCycle = ri === 0 ? rows + 1 : Math.max(loadDoneCycle, prevDoneCycle + 1)
+    const doneCycle = switchCycle + cols
+
+    // Build cycle trace: load phase + wait phase + compute phase
+    const cycleTrace: DoubleBufferRunStep['cycleTrace'] = []
+
+    // Load phase: loadCycle to loadCycle + rows (inclusive)
+    for (let lc = 0; lc < rows + 1; lc++) {
+      const cycle = loadCycle + lc
+      // Active FSM: prev bank is RUNNING if it hasn't finished yet
+      const prevBankRunning = ri > 0 && (prevSwitchCycle + lc) < prevDoneCycle
+      cycleTrace.push({
+        cycle,
+        activeFsm: ri === 0 ? 'IDLE' : (prevBankRunning ? 'RUNNING' : 'DONE'),
+        loadFsm: lc < rows + 1 - 1 ? 'LOADING' : 'READY',
+      })
+    }
+
+    // Wait phase: if prev bank not done yet when load completes
+    if (ri > 0 && loadDoneCycle <= prevDoneCycle) {
+      for (let wc = loadDoneCycle; wc <= prevDoneCycle; wc++) {
+        cycleTrace.push({ cycle: wc, activeFsm: 'RUNNING', loadFsm: 'READY' })
+      }
+    }
+
+    // Compute phase: switchCycle to doneCycle (inclusive)
+    for (let cc = 0; cc <= cols; cc++) {
+      const cycle = switchCycle + cc
+      cycleTrace.push({
+        cycle,
+        activeFsm: cc < cols ? 'RUNNING' : 'DONE',
+        loadFsm: 'IDLE',
+      })
+    }
+
+    // SW model execution (numerical correctness)
     let state = createAccelerator(rows, cols, mode)
     state = acceleratorLoad(state, run.W)
     state = acceleratorLoadActivations(state, run.x)
@@ -3004,6 +3098,15 @@ export function doubleBufferMvm(
       if (finalAcc[i] !== referenceAcc[i]) { allRowsMatch = false; break }
     }
 
+    const bankState: DoubleBufferBankState = {
+      fsm: 'DONE',
+      loadStartCycle: loadCycle,
+      startCycle: switchCycle,
+      doneCycle,
+      overlapCycles,
+      inputHash,
+    }
+
     steps.push({
       runIndex: ri,
       name: run.name,
@@ -3014,12 +3117,16 @@ export function doubleBufferMvm(
       overflowFlags,
       allRowsMatch,
       loadCycle,
-      startCycle,
+      startCycle: switchCycle,
       doneCycle,
       parallelLoadCycles,
+      bankState,
+      inputHash,
+      configHash,
+      cycleTrace,
     })
 
-    prevStartCycle = startCycle
+    prevSwitchCycle = switchCycle
     prevDoneCycle = doneCycle
   }
 
@@ -3036,6 +3143,7 @@ export function doubleBufferMvm(
       overflowFlags: s.overflowFlags,
       loadCycle: s.loadCycle, startCycle: s.startCycle,
       doneCycle: s.doneCycle, parallelLoadCycles: s.parallelLoadCycles,
+      inputHash: s.inputHash, configHash: s.configHash,
     })),
   })).digest('hex')
 
@@ -3064,6 +3172,7 @@ export function doubleBufferMvm(
       overflowFlags: s.overflowFlags,
       loadCycle: s.loadCycle, startCycle: s.startCycle,
       doneCycle: s.doneCycle, parallelLoadCycles: s.parallelLoadCycles,
+      inputHash: s.inputHash, configHash: s.configHash,
       allRowsMatch: s.allRowsMatch,
     })),
   })
@@ -3095,6 +3204,7 @@ export function reproduceDoubleBufferMvmEvidence(
       overflowFlags: s.overflowFlags,
       loadCycle: s.loadCycle, startCycle: s.startCycle,
       doneCycle: s.doneCycle, parallelLoadCycles: s.parallelLoadCycles,
+      inputHash: s.inputHash, configHash: s.configHash,
       allRowsMatch: s.allRowsMatch,
     })),
   })

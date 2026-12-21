@@ -42,7 +42,7 @@ import {
   type RowColPersistentMvmEvidence, type Combined2dTiledMvmEvidence, type DoubleBufferMvmEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.20.0'
+export const HARDWARE_HARNESS_VERSION = '0.21.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -914,6 +914,8 @@ export interface HardwareEvidence {
   doubleBufSwEvidence: DoubleBufferMvmEvidence
   /** CP-072: double-buffer vector-driven SW-vs-RTL comparison result. */
   doubleBufVecRtlEvidence: DoubleBufVecRtlResult
+  /** CP-073: extended double-buffer vec RTL result with overlap, dep hashes, config hash. */
+  doubleBufVecRtlV2Evidence: DoubleBufVecRtlResultV2
   fingerprint: string
 }
 
@@ -1510,6 +1512,31 @@ export interface DoubleBufVecRtlResult {
   tbSourceHash: string
 }
 
+// ── CP-073: DoubleBufVecRtlResultV2 ──────────────────────────────────────────────────────────────────────
+//
+// Extended result for the CP-073 parameterized vec testbench.
+// Adds overlapCycles (measured by free_cyc), depHashes, configHash.
+
+export interface DoubleBufVecRtlResultV2 {
+  ran: boolean
+  passed: boolean
+  output: string
+  blocker: string | null
+  failureKind: RtlSimFailureKind
+  runsAttempted: number
+  rowComparisons: number
+  vectorHash: string
+  tbSourceHash: string
+  /** Measured overlap cycles from free_cyc counter in the testbench. */
+  overlapCycles: number
+  /** SHA-256 of each RTL dependency file (keyed by filename). */
+  depHashes: Record<string, string>
+  /** SHA-256 of {rows, cols, mode} config used for this run. */
+  configHash: string
+  /** Testbench configuration: rows, cols, saturate. */
+  tbConfig: { rows: number; cols: number; saturate: 0 | 1 }
+}
+
 /** CP-072: emit a double-buffer vector file from a sequence of runs.
  *  Uses the independent BigInt reference for expected outputs. */
 export function emitDoubleBufferVectorFile(
@@ -1587,6 +1614,103 @@ export function parseDoubleBufferVectorFile(text: string): ParsedDoubleBufferVec
   }
   const hash = crypto.createHash('sha256').update(text).digest('hex')
   return { rows, cols, nRuns, runs, hash }
+}
+
+/** CP-073: run the extended double-buffer SW-vs-RTL vector comparison.
+ *  Adds overlapCycles (parsed from OVERLAP line), depHashes, configHash.
+ *  NEVER fabricates a pass. */
+export function runRtlDoubleBufferVectorComparisonV2(
+  runs: Array<{ name: string; W: number[][]; x: number[] }>,
+  mode: 'wrap' | 'saturate' = 'wrap',
+  rtlDir: string = path.join(__dirname, 'rtl'),
+): DoubleBufVecRtlResultV2 {
+  const rows = runs[0]?.W.length ?? 4
+  const cols = runs[0]?.x.length ?? 4
+  const saturate: 0 | 1 = mode === 'saturate' ? 1 : 0
+  const tbConfig = { rows, cols, saturate }
+  const configHash = crypto.createHash('sha256').update(JSON.stringify({ rows, cols, mode })).digest('hex')
+  const depFileNames = [
+    'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+    'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+    'goga_mac_output.sv', 'goga_accelerator.sv',
+    'goga_double_buffer_accelerator.sv', 'double_buffer_vec_tb.sv',
+  ]
+  const depHashes: Record<string, string> = {}
+  for (const f of depFileNames) depHashes[f] = fileHash(path.join(rtlDir, f))
+
+  let vectorHash = ''
+  try {
+    const vecText = emitDoubleBufferVectorFile(runs, mode)
+    vectorHash = crypto.createHash('sha256').update(vecText).digest('hex')
+  } catch { vectorHash = '(error)' }
+  const tbPath = path.join(rtlDir, 'double_buffer_vec_tb.sv')
+  let tbSourceHash = '(not found)'
+  try { tbSourceHash = crypto.createHash('sha256').update(fs.readFileSync(tbPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+
+  const noSim: DoubleBufVecRtlResultV2 = {
+    ran: false, passed: false, output: '', blocker: '', failureKind: 'toolchain-missing',
+    runsAttempted: runs.length, rowComparisons: 0, vectorHash, tbSourceHash,
+    overlapCycles: 0, depHashes, configHash, tbConfig,
+  }
+  const tc = probeRtlToolchain()
+  if (!tc.simulatorAvailable) return { ...noSim, blocker: tc.blockerMessage }
+  const rtlEnv = buildRtlEnv()
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-dblbuf-v2-'))
+  try {
+    const vecText = emitDoubleBufferVectorFile(runs, mode)
+    const vecPath = path.join(tmp, 'double_buffer_vectors.txt')
+    fs.writeFileSync(vecPath, vecText)
+    const outBin = path.join(tmp, 'double_buffer_vec_tb.vvp')
+    const srcFiles = depFileNames.map(f => path.join(rtlDir, f))
+    try {
+      execFileSync('iverilog', ['-g2012', '-o', outBin, ...srcFiles],
+        { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
+    } catch (err) {
+      return { ...noSim, failureKind: 'compile-error',
+        blocker: `RTL double-buffer v2 vec compile failed: ${err instanceof Error ? err.message : String(err)}`,
+        vectorHash, tbSourceHash }
+    }
+    let sim: string
+    try {
+      sim = execFileSync('vvp', [outBin, `+vectors=${vecPath}`],
+        { encoding: 'utf8', timeout: 300_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
+    } catch (err: any) {
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: `RTL double-buffer v2 vec simulation error: ${err instanceof Error ? err.message : String(err)}`,
+        output: err?.stdout ?? '', vectorHash, tbSourceHash }
+    }
+    const hasFail = /\b(FAIL|MISMATCH|ERROR)\b/i.test(sim)
+    const hasComplete = /DOUBLE_BUFFER_VEC: complete/i.test(sim)
+    const passMatch = sim.match(/PASS:\s*DOUBLE_BUFFER_VEC\s+(\d+)\s+runs,\s*(\d+)\s+row-comparisons/i)
+    if (!passMatch || hasFail || !hasComplete) {
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: 'RTL double-buffer v2 vec testbench did not report a valid PASS summary',
+        output: sim.trim(), vectorHash, tbSourceHash }
+    }
+    const reportedRuns = Number(passMatch[1])
+    const reportedRows = Number(passMatch[2])
+    if (reportedRuns !== runs.length) {
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: `RTL double-buffer v2 vec testbench reported ${reportedRuns} runs but expected ${runs.length}`,
+        output: sim.trim(), vectorHash, tbSourceHash }
+    }
+    const expectedRowComparisons = runs.length * rows
+    if (reportedRows !== expectedRowComparisons) {
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: `RTL double-buffer v2 vec testbench reported ${reportedRows} row-comparisons but expected ${expectedRowComparisons}`,
+        output: sim.trim(), vectorHash, tbSourceHash }
+    }
+    // Parse overlap cycles from output: "OVERLAP_CYCLES: N"
+    const overlapMatch = sim.match(/OVERLAP_CYCLES:\s*(\d+)/i)
+    const overlapCycles = overlapMatch ? Number(overlapMatch[1]) : 0
+    return {
+      ran: true, passed: true, output: sim.trim(), blocker: null, failureKind: null,
+      runsAttempted: runs.length, rowComparisons: reportedRows, vectorHash, tbSourceHash,
+      overlapCycles, depHashes, configHash, tbConfig,
+    }
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
 }
 
 /** CP-072: run the double-buffer SW-vs-RTL vector comparison.
@@ -2192,6 +2316,40 @@ export function buildHardwareEvidence(opts: {
             runsAttempted: dbRuns.length, rowComparisons: 0, vectorHash, tbSourceHash,
           } as DoubleBufVecRtlResult
         })(),
+    doubleBufVecRtlV2Evidence: opts.runSimulation
+      ? runRtlDoubleBufferVectorComparisonV2(
+          acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x })),
+          acceleratorMode, rtlDir)
+      : (() => {
+          const dbRuns = acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x }))
+          const rows = dbRuns[0]?.W.length ?? 4
+          const cols = dbRuns[0]?.x.length ?? 4
+          const saturate: 0 | 1 = acceleratorMode === 'saturate' ? 1 : 0
+          let vectorHash = ''
+          try {
+            const vecText = emitDoubleBufferVectorFile(dbRuns, acceleratorMode)
+            vectorHash = crypto.createHash('sha256').update(vecText).digest('hex')
+          } catch { vectorHash = '(error)' }
+          const tbPath = path.join(rtlDir, 'double_buffer_vec_tb.sv')
+          let tbSourceHash = '(not found)'
+          try { tbSourceHash = crypto.createHash('sha256').update(fs.readFileSync(tbPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+          const depFileNames = [
+            'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+            'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+            'goga_mac_output.sv', 'goga_accelerator.sv',
+            'goga_double_buffer_accelerator.sv', 'double_buffer_vec_tb.sv',
+          ]
+          const depHashes: Record<string, string> = {}
+          for (const f of depFileNames) depHashes[f] = fileHash(path.join(rtlDir, f))
+          const configHash = crypto.createHash('sha256').update(JSON.stringify({ rows, cols, mode: acceleratorMode })).digest('hex')
+          return {
+            ran: false, passed: false, output: '',
+            blocker: toolchain.simulatorAvailable ? 'runSimulation not requested' : toolchain.blockerMessage,
+            failureKind: toolchain.simulatorAvailable ? null : 'toolchain-missing',
+            runsAttempted: dbRuns.length, rowComparisons: 0, vectorHash, tbSourceHash,
+            overlapCycles: 0, depHashes, configHash, tbConfig: { rows, cols, saturate },
+          } as DoubleBufVecRtlResultV2
+        })(),
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -2556,6 +2714,9 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     doubleBufSwTotalParallelLoadCycles: e.doubleBufSwEvidence.totalParallelLoadCycles,
     doubleBufSwSequenceChecksum: e.doubleBufSwEvidence.sequenceChecksum,
     doubleBufSwFingerprint: e.doubleBufSwEvidence.fingerprint,
+    // CP-073: bind inputHash and configHash from stepped FSM steps.
+    doubleBufSwStepInputHashes: e.doubleBufSwEvidence.steps.map(s => s.inputHash),
+    doubleBufSwStepConfigHashes: e.doubleBufSwEvidence.steps.map(s => s.configHash),
     // CP-072: bind double-buffer vector RTL evidence.
     doubleBufVecRtlRan: e.doubleBufVecRtlEvidence.ran,
     doubleBufVecRtlPassed: e.doubleBufVecRtlEvidence.passed,
@@ -2563,6 +2724,17 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     doubleBufVecRtlRowComparisons: e.doubleBufVecRtlEvidence.rowComparisons,
     doubleBufVecRtlVectorHash: e.doubleBufVecRtlEvidence.vectorHash,
     doubleBufVecRtlTbSourceHash: e.doubleBufVecRtlEvidence.tbSourceHash,
+    // CP-073: bind extended double-buffer vec RTL evidence.
+    doubleBufVecRtlV2Ran: e.doubleBufVecRtlV2Evidence.ran,
+    doubleBufVecRtlV2Passed: e.doubleBufVecRtlV2Evidence.passed,
+    doubleBufVecRtlV2RunsAttempted: e.doubleBufVecRtlV2Evidence.runsAttempted,
+    doubleBufVecRtlV2RowComparisons: e.doubleBufVecRtlV2Evidence.rowComparisons,
+    doubleBufVecRtlV2VectorHash: e.doubleBufVecRtlV2Evidence.vectorHash,
+    doubleBufVecRtlV2TbSourceHash: e.doubleBufVecRtlV2Evidence.tbSourceHash,
+    doubleBufVecRtlV2OverlapCycles: e.doubleBufVecRtlV2Evidence.overlapCycles,
+    doubleBufVecRtlV2DepHashes: e.doubleBufVecRtlV2Evidence.depHashes,
+    doubleBufVecRtlV2ConfigHash: e.doubleBufVecRtlV2Evidence.configHash,
+    doubleBufVecRtlV2TbConfig: e.doubleBufVecRtlV2Evidence.tbConfig,
   })
 }
 
@@ -3092,6 +3264,30 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     }
   } catch (err) {
     reasons.push(`doubleBufSwEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-073: verify doubleBufVecRtlV2Evidence -- fabrication guard.
+  try {
+    if (e.doubleBufVecRtlV2Evidence.ran) {
+      const freshV2 = runRtlDoubleBufferVectorComparisonV2(
+        standardAcceleratorCases({
+          rows: e.arrayCaseConfig.rows, cols: e.arrayCaseConfig.cols,
+          randomCount: e.arrayCaseConfig.randomCount, seed: e.arrayCaseConfig.seed,
+        }).map(c => ({ name: c.name, W: c.W, x: c.x })),
+        e.acceleratorMode ?? 'wrap',
+      )
+      if (freshV2.ran !== e.doubleBufVecRtlV2Evidence.ran)
+        reasons.push('doubleBufVecRtlV2Evidence.ran does not reproduce -- evidence was altered after recording')
+      if (freshV2.passed !== e.doubleBufVecRtlV2Evidence.passed)
+        reasons.push('doubleBufVecRtlV2Evidence.passed does not reproduce -- evidence was altered after recording')
+      if (freshV2.rowComparisons !== e.doubleBufVecRtlV2Evidence.rowComparisons)
+        reasons.push('doubleBufVecRtlV2Evidence.rowComparisons does not reproduce -- evidence was altered after recording')
+    } else {
+      if (e.doubleBufVecRtlV2Evidence.passed)
+        reasons.push('doubleBufVecRtlV2Evidence.passed=true but ran=false -- fabricated result')
+    }
+  } catch (err) {
+    reasons.push(`doubleBufVecRtlV2Evidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
   // Hardware fingerprint self-consistency (catches tampered fields not covered above).
