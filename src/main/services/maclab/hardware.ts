@@ -42,7 +42,7 @@ import {
   type RowColPersistentMvmEvidence, type Combined2dTiledMvmEvidence, type DoubleBufferMvmEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.19.0'
+export const HARDWARE_HARNESS_VERSION = '0.20.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -912,6 +912,8 @@ export interface HardwareEvidence {
   doubleBufSynthEvidence: DoubleBufSynthResult
   /** CP-071: TypeScript double-buffer software model evidence. */
   doubleBufSwEvidence: DoubleBufferMvmEvidence
+  /** CP-072: double-buffer vector-driven SW-vs-RTL comparison result. */
+  doubleBufVecRtlEvidence: DoubleBufVecRtlResult
   fingerprint: string
 }
 
@@ -1487,6 +1489,189 @@ export function runRtlTileDispatchV2Comparison(
   }
 }
 
+// ── CP-072: Double-buffer vector file format ────────────────────────────────
+//
+// Header line:  rows cols n_runs
+// Per-run block (one block per run):
+//   rows lines of COLS INT8 weight values (one row per line)
+//   1 line of COLS INT8 activation values
+//   1 line of ROWS INT32 expected accumulators
+//   1 line of ROWS expected overflow flags (0 or 1)
+
+export interface DoubleBufVecRtlResult {
+  ran: boolean
+  passed: boolean
+  output: string
+  blocker: string | null
+  failureKind: RtlSimFailureKind
+  runsAttempted: number
+  rowComparisons: number
+  vectorHash: string
+  tbSourceHash: string
+}
+
+/** CP-072: emit a double-buffer vector file from a sequence of runs.
+ *  Uses the independent BigInt reference for expected outputs. */
+export function emitDoubleBufferVectorFile(
+  runs: Array<{ name: string; W: number[][]; x: number[] }>,
+  mode: 'wrap' | 'saturate' = 'wrap',
+): string {
+  if (runs.length === 0) throw new Error('emitDoubleBufferVectorFile: no runs provided')
+  const rows = runs[0].W.length
+  const cols = runs[0].x.length
+  const lines: string[] = [`${rows} ${cols} ${runs.length}`]
+  for (const run of runs) {
+    if (run.W.length !== rows || run.x.length !== cols)
+      throw new Error('emitDoubleBufferVectorFile: all runs must have the same dimensions')
+    for (let r = 0; r < rows; r++) lines.push(run.W[r].join(' '))
+    lines.push(run.x.join(' '))
+    const expAcc: number[] = []
+    const expOvf: number[] = []
+    for (let r = 0; r < rows; r++) {
+      let exact = 0n
+      for (let j = 0; j < cols; j++) exact += BigInt(run.W[r][j]) * BigInt(run.x[j])
+      const overflows = exact > BigInt(INT32_MAX) || exact < BigInt(INT32_MIN)
+      expAcc.push(mode === 'saturate'
+        ? (exact > BigInt(INT32_MAX) ? INT32_MAX : exact < BigInt(INT32_MIN) ? INT32_MIN : Number(exact))
+        : bigIntWrapInt32(exact))
+      expOvf.push(overflows ? 1 : 0)
+    }
+    lines.push(expAcc.join(' '))
+    lines.push(expOvf.join(' '))
+  }
+  return lines.join('\n') + '\n'
+}
+
+export interface ParsedDoubleBufferVectorFile {
+  rows: number
+  cols: number
+  nRuns: number
+  runs: Array<{
+    W: number[][]
+    x: number[]
+    expAcc: number[]
+    expOvf: number[]
+  }>
+  hash: string
+}
+
+/** CP-072: parse a double-buffer vector file produced by emitDoubleBufferVectorFile. */
+export function parseDoubleBufferVectorFile(text: string): ParsedDoubleBufferVectorFile {
+  if (!text || text.trim() === '') throw new Error('empty double-buffer vector file')
+  const raw = text.split('\n').filter(l => l.trim() !== '')
+  if (raw.length < 2) throw new Error('double-buffer vector file missing header')
+  const hdr = raw[0].trim().split(/\s+/).map(Number)
+  if (hdr.length !== 3 || hdr.some(v => !Number.isInteger(v) || v < 1))
+    throw new Error(`malformed double-buffer vector file header: "${raw[0]}"`)
+  const [rows, cols, nRuns] = hdr
+  // Each run block: rows weight lines + 1 activation + 1 expAcc + 1 expOvf = rows + 3
+  const linesPerRun = rows + 3
+  if (raw.length - 1 !== nRuns * linesPerRun)
+    throw new Error(`double-buffer vector file run count mismatch: header says ${nRuns} runs (${nRuns * linesPerRun} data lines), found ${raw.length - 1}`)
+  const runs: ParsedDoubleBufferVectorFile['runs'] = []
+  let idx = 1
+  for (let ri = 0; ri < nRuns; ri++) {
+    const W: number[][] = []
+    for (let r = 0; r < rows; r++) {
+      const row = raw[idx++].trim().split(/\s+/).map(Number)
+      if (row.length !== cols) throw new Error(`run ${ri} weight row ${r}: expected ${cols} values, got ${row.length}`)
+      W.push(row)
+    }
+    const x = raw[idx++].trim().split(/\s+/).map(Number)
+    if (x.length !== cols) throw new Error(`run ${ri} activation: expected ${cols} values, got ${x.length}`)
+    const expAcc = raw[idx++].trim().split(/\s+/).map(Number)
+    if (expAcc.length !== rows) throw new Error(`run ${ri} expAcc: expected ${rows} values, got ${expAcc.length}`)
+    const expOvf = raw[idx++].trim().split(/\s+/).map(Number)
+    if (expOvf.length !== rows) throw new Error(`run ${ri} expOvf: expected ${rows} values, got ${expOvf.length}`)
+    runs.push({ W, x, expAcc, expOvf })
+  }
+  const hash = crypto.createHash('sha256').update(text).digest('hex')
+  return { rows, cols, nRuns, runs, hash }
+}
+
+/** CP-072: run the double-buffer SW-vs-RTL vector comparison.
+ *  NEVER fabricates a pass. */
+export function runRtlDoubleBufferVectorComparison(
+  runs: Array<{ name: string; W: number[][]; x: number[] }>,
+  mode: 'wrap' | 'saturate' = 'wrap',
+  rtlDir: string = path.join(__dirname, 'rtl'),
+): DoubleBufVecRtlResult {
+  const runsAttempted = runs.length
+  let vectorHash = ''
+  try {
+    const vecText = emitDoubleBufferVectorFile(runs, mode)
+    vectorHash = crypto.createHash('sha256').update(vecText).digest('hex')
+  } catch { vectorHash = '(error)' }
+  const tbPath = path.join(rtlDir, 'double_buffer_vec_tb.sv')
+  let tbSourceHash = '(not found)'
+  try { tbSourceHash = crypto.createHash('sha256').update(fs.readFileSync(tbPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+  const noSim: DoubleBufVecRtlResult = {
+    ran: false, passed: false, output: '', blocker: '', failureKind: 'toolchain-missing',
+    runsAttempted, rowComparisons: 0, vectorHash, tbSourceHash,
+  }
+  const tc = probeRtlToolchain()
+  if (!tc.simulatorAvailable) return { ...noSim, blocker: tc.blockerMessage }
+  const rtlEnv = buildRtlEnv()
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-dblbuf-vec-'))
+  try {
+    const vecText = emitDoubleBufferVectorFile(runs, mode)
+    const vecPath = path.join(tmp, 'double_buffer_vectors.txt')
+    fs.writeFileSync(vecPath, vecText)
+    const outBin = path.join(tmp, 'double_buffer_vec_tb.vvp')
+    const srcFiles = [
+      'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+      'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+      'goga_mac_output.sv', 'goga_accelerator.sv',
+      'goga_double_buffer_accelerator.sv', 'double_buffer_vec_tb.sv',
+    ].map(f => path.join(rtlDir, f))
+    try {
+      execFileSync('iverilog', ['-g2012', '-o', outBin, ...srcFiles],
+        { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
+    } catch (err) {
+      return { ...noSim, failureKind: 'compile-error',
+        blocker: `RTL double-buffer vec compile failed: ${err instanceof Error ? err.message : String(err)}`,
+        vectorHash, tbSourceHash }
+    }
+    let sim: string
+    try {
+      sim = execFileSync('vvp', [outBin, `+vectors=${vecPath}`],
+        { encoding: 'utf8', timeout: 300_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
+    } catch (err: any) {
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: `RTL double-buffer vec simulation error: ${err instanceof Error ? err.message : String(err)}`,
+        output: err?.stdout ?? '', vectorHash, tbSourceHash }
+    }
+    const hasFail = /\b(FAIL|MISMATCH|ERROR)\b/i.test(sim)
+    const hasComplete = /DOUBLE_BUFFER_VEC: complete/i.test(sim)
+    const passMatch = sim.match(/PASS:\s*DOUBLE_BUFFER_VEC\s+(\d+)\s+runs,\s*(\d+)\s+row-comparisons/i)
+    if (!passMatch || hasFail || !hasComplete) {
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: 'RTL double-buffer vec testbench did not report a valid PASS summary',
+        output: sim.trim(), vectorHash, tbSourceHash }
+    }
+    const reportedRuns = Number(passMatch[1])
+    const reportedRows = Number(passMatch[2])
+    if (reportedRuns !== runs.length) {
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: `RTL double-buffer vec testbench reported ${reportedRuns} runs but expected ${runs.length}`,
+        output: sim.trim(), vectorHash, tbSourceHash }
+    }
+    const rows = runs[0]?.W.length ?? 0
+    const expectedRowComparisons = runs.length * rows
+    if (reportedRows !== expectedRowComparisons) {
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: `RTL double-buffer vec testbench reported ${reportedRows} row-comparisons but expected ${expectedRowComparisons}`,
+        output: sim.trim(), vectorHash, tbSourceHash }
+    }
+    return {
+      ran: true, passed: true, output: sim.trim(), blocker: null, failureKind: null,
+      runsAttempted, rowComparisons: reportedRows, vectorHash, tbSourceHash,
+    }
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+}
+
 // ── CP-070: Double-buffer RTL simulation ─────────────────────────────────────
 
 export interface DoubleBufRtlResult {
@@ -1986,6 +2171,27 @@ export function buildHardwareEvidence(opts: {
       const dbRuns = acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x }))
       return doubleBufferMvm(dbRuns, acceleratorMode, { at })
     })(),
+    doubleBufVecRtlEvidence: opts.runSimulation
+      ? runRtlDoubleBufferVectorComparison(
+          acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x })),
+          acceleratorMode, rtlDir)
+      : (() => {
+          const dbRuns = acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x }))
+          let vectorHash = ''
+          try {
+            const vecText = emitDoubleBufferVectorFile(dbRuns, acceleratorMode)
+            vectorHash = crypto.createHash('sha256').update(vecText).digest('hex')
+          } catch { vectorHash = '(error)' }
+          const tbPath = path.join(rtlDir, 'double_buffer_vec_tb.sv')
+          let tbSourceHash = '(not found)'
+          try { tbSourceHash = crypto.createHash('sha256').update(fs.readFileSync(tbPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+          return {
+            ran: false, passed: false, output: '',
+            blocker: toolchain.simulatorAvailable ? 'runSimulation not requested' : toolchain.blockerMessage,
+            failureKind: toolchain.simulatorAvailable ? null : 'toolchain-missing',
+            runsAttempted: dbRuns.length, rowComparisons: 0, vectorHash, tbSourceHash,
+          } as DoubleBufVecRtlResult
+        })(),
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -2350,6 +2556,13 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     doubleBufSwTotalParallelLoadCycles: e.doubleBufSwEvidence.totalParallelLoadCycles,
     doubleBufSwSequenceChecksum: e.doubleBufSwEvidence.sequenceChecksum,
     doubleBufSwFingerprint: e.doubleBufSwEvidence.fingerprint,
+    // CP-072: bind double-buffer vector RTL evidence.
+    doubleBufVecRtlRan: e.doubleBufVecRtlEvidence.ran,
+    doubleBufVecRtlPassed: e.doubleBufVecRtlEvidence.passed,
+    doubleBufVecRtlRunsAttempted: e.doubleBufVecRtlEvidence.runsAttempted,
+    doubleBufVecRtlRowComparisons: e.doubleBufVecRtlEvidence.rowComparisons,
+    doubleBufVecRtlVectorHash: e.doubleBufVecRtlEvidence.vectorHash,
+    doubleBufVecRtlTbSourceHash: e.doubleBufVecRtlEvidence.tbSourceHash,
   })
 }
 
@@ -2843,6 +3056,30 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
   } catch (err) {
     reasons.push("doubleBufSynthEvidence reproduction failed: " + (err instanceof Error ? err.message : String(err)))
   }
+  // CP-072: verify doubleBufVecRtlEvidence -- fabrication guard.
+  try {
+    if (e.doubleBufVecRtlEvidence.ran) {
+      const freshVec = runRtlDoubleBufferVectorComparison(
+        standardAcceleratorCases({
+          rows: e.arrayCaseConfig.rows, cols: e.arrayCaseConfig.cols,
+          randomCount: e.arrayCaseConfig.randomCount, seed: e.arrayCaseConfig.seed,
+        }).map(c => ({ name: c.name, W: c.W, x: c.x })),
+        e.acceleratorMode ?? 'wrap',
+      )
+      if (freshVec.ran !== e.doubleBufVecRtlEvidence.ran)
+        reasons.push('doubleBufVecRtlEvidence.ran does not reproduce -- evidence was altered after recording')
+      if (freshVec.passed !== e.doubleBufVecRtlEvidence.passed)
+        reasons.push('doubleBufVecRtlEvidence.passed does not reproduce -- evidence was altered after recording')
+      if (freshVec.rowComparisons !== e.doubleBufVecRtlEvidence.rowComparisons)
+        reasons.push('doubleBufVecRtlEvidence.rowComparisons does not reproduce -- evidence was altered after recording')
+    } else {
+      if (e.doubleBufVecRtlEvidence.passed)
+        reasons.push('doubleBufVecRtlEvidence.passed=true but ran=false -- fabricated result')
+    }
+  } catch (err) {
+    reasons.push(`doubleBufVecRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
   // CP-071: verify doubleBufSwEvidence -- independent re-run.
   try {
     const dbRuns = standardAcceleratorCases({
