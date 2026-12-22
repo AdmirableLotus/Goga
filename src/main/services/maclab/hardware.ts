@@ -37,12 +37,14 @@ import {
   rowColPersistentMvm, reproduceRowColPersistentMvmEvidence,
   combined2dTiledMvm, reproduceCombined2dTiledMvmEvidence,
   doubleBufferMvm, reproduceDoubleBufferMvmEvidence,
+  clockSteppedDoubleBufferMvm, reproduceCsDbEvidence,
   type AcceleratorReport, type AcceleratorTestCase, type PipelineEvidence, type TiledMvmEvidence,
   type ColumnTiledMvmEvidence, type RowColTiledMvmEvidence, type PersistentColTiledMvmEvidence,
   type RowColPersistentMvmEvidence, type Combined2dTiledMvmEvidence, type DoubleBufferMvmEvidence,
+  type CsDbEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.24.0'
+export const HARDWARE_HARNESS_VERSION = '0.25.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -918,6 +920,8 @@ export interface HardwareEvidence {
   doubleBufVecRtlV2Evidence: DoubleBufVecRtlResultV2
   /** CP-076: multi-dimension RTL run results (4×4, 2×3, 3×2 in wrap+saturate). */
   multiDimRtlEvidence: MultiDimRtlResult
+  /** CP-077: clock-stepped double-buffer SW model evidence. */
+  csDbEvidence: CsDbEvidence
   fingerprint: string
 }
 
@@ -2527,6 +2531,9 @@ export function buildHardwareEvidence(opts: {
           { rows: 4, cols: 4, mode: 'saturate', runs: acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x })) },
         ], rtlDir)
       : { runs: [], allPassed: true, anyRan: false, rejectedDims: [] },
+    csDbEvidence: clockSteppedDoubleBufferMvm(
+      acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x })),
+      acceleratorMode, { at }),
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -2922,6 +2929,20 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
       ran: r.ran, passed: r.passed,
       overlapCycles: r.overlapCycles, rowComparisons: r.rowComparisons,
       tbParams: r.tbParams,
+    })),
+    // CP-077: bind clock-stepped double-buffer evidence.
+    csDbAllMatch: e.csDbEvidence.allMatch,
+    csDbTotalCycles: e.csDbEvidence.totalCycles,
+    csDbTotalOverlapCycles: e.csDbEvidence.totalOverlapCycles,
+    csDbSequenceChecksum: e.csDbEvidence.sequenceChecksum,
+    csDbFingerprint: e.csDbEvidence.fingerprint,
+    csDbRuns: e.csDbEvidence.runs.map(r => ({
+      runIndex: r.runIndex, name: r.name,
+      finalAcc: r.finalAcc, referenceAcc: r.referenceAcc,
+      overflowFlags: r.overflowFlags,
+      firstWriteCycle: r.firstWriteCycle, activationCycle: r.activationCycle,
+      switchCycle: r.switchCycle, doneCycle: r.doneCycle, ackCycle: r.ackCycle,
+      overlapCycles: r.overlapCycles, allRowsMatch: r.allRowsMatch,
     })),
   })
 }
@@ -3486,6 +3507,20 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     }
   } catch (err) {
     reasons.push(`multiDimRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-077: independently re-run csDbEvidence and compare.
+  try {
+    const csDbRuns = standardAcceleratorCases({
+      rows: e.arrayCaseConfig.rows, cols: e.arrayCaseConfig.cols,
+      randomCount: e.arrayCaseConfig.randomCount, seed: e.arrayCaseConfig.seed,
+    }).map(c => ({ name: c.name, W: c.W, x: c.x }))
+    const csDbResult = reproduceCsDbEvidence(e.csDbEvidence, csDbRuns)
+    if (!csDbResult.reproducible) {
+      for (const r of csDbResult.reasons) reasons.push(`csDbEvidence: ${r}`)
+    }
+  } catch (err) {
+    reasons.push(`csDbEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
   // Hardware fingerprint self-consistency (catches tampered fields not covered above).

@@ -375,7 +375,7 @@ describe('W-07 CP-063 P4 — accelerator protocol verification', () => {
 
 describe('W-07 CP-063 P5 — independent verification', () => {
   it('P5-version-is-0.12.0: HARDWARE_HARNESS_VERSION is exactly 0.12.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.24.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.25.0')
   })
 
   it('P5-scen-i-rtl-passes: Scenario I RTL simulation passes (Icarus Verilog)', () => {

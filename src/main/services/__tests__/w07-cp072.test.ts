@@ -5,7 +5,7 @@
  * P2 (numerical correctness): emitted expected values match independent BigInt reference.
  * P3 (RTL runner): runRtlDoubleBufferVectorComparison shape, no fabrication, toolchain-gated.
  * P4 (HardwareEvidence integration): doubleBufVecRtlEvidence field wired, fingerprint bound.
- * P5 (reproduce + version): hw evidence reproduces at v0.24.0, fabrication guard, tamper detected.
+ * P5 (reproduce + version): hw evidence reproduces at v0.25.0, fabrication guard, tamper detected.
  */
 
 import crypto from 'crypto'
@@ -345,13 +345,13 @@ describe('CP-072 P4 — HardwareEvidence integration', () => {
 // ── P5: reproduce + version ───────────────────────────────────────────────────
 
 describe('CP-072 P5 — reproduce and version', () => {
-  it('P5-version-is-0.24.0: HARDWARE_HARNESS_VERSION is exactly 0.24.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.24.0')
+  it('P5-version-is-0.25.0: HARDWARE_HARNESS_VERSION is exactly 0.25.0', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.25.0')
   })
 
-  it('P5-hw-evidence-reproduces: hw evidence reproduces at v0.24.0', () => {
+  it('P5-hw-evidence-reproduces: hw evidence reproduces at v0.25.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.24.0')
+    expect(e.harnessVersion).toBe('0.25.0')
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)
     expect(r.reasons).toHaveLength(0)
