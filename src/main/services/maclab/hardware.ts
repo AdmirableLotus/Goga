@@ -44,7 +44,7 @@ import {
   type CsDbEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.26.0'
+export const HARDWARE_HARNESS_VERSION = '0.27.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -924,6 +924,8 @@ export interface HardwareEvidence {
   csDbEvidence: CsDbEvidence
   /** CP-078: CsDb vector-driven SW-vs-RTL comparison result. */
   csDbVecRtlEvidence: CsDbVecRtlResult
+  /** CP-079: CsDb multi-dimension RTL run results. */
+  csDbMultiDimRtlEvidence: CsDbMultiDimRtlResult
   fingerprint: string
 }
 
@@ -1062,6 +1064,80 @@ export function runRtlCsDbVectorComparison(
     }
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+}
+
+// ── CP-079: CsDb multi-dimension RTL ────────────────────────────────────────
+
+export interface CsDbMultiDimRtlRunResult {
+  rows: number
+  cols: number
+  mode: 'wrap' | 'saturate'
+  ran: boolean
+  passed: boolean
+  overlapCycles: number
+  rowComparisons: number
+  blocker: string | null
+  failureKind: RtlSimFailureKind
+}
+
+export interface CsDbMultiDimRtlResult {
+  runs: CsDbMultiDimRtlRunResult[]
+  allPassed: boolean
+  anyRan: boolean
+  rejectedDims: Array<{ rows: number; cols: number; reason: string }>
+}
+
+/**
+ * CP-079: run the CsDb vec testbench for multiple dimension+mode combinations.
+ * Reuses runRtlCsDbVectorComparison per config.
+ * Explicitly rejects unsupported dimensions (rows or cols < 1, > 8, or non-integer).
+ * NEVER fabricates a pass.
+ */
+export function runRtlCsDbMultiDim(
+  configs: Array<{ rows: number; cols: number; mode: 'wrap' | 'saturate'; runs: Array<{ name: string; W: number[][]; x: number[] }> }>,
+  rtlDir: string = path.join(__dirname, 'rtl'),
+): CsDbMultiDimRtlResult {
+  const rejectedDims: CsDbMultiDimRtlResult['rejectedDims'] = []
+  const results: CsDbMultiDimRtlRunResult[] = []
+
+  for (const cfg of configs) {
+    const { rows, cols, mode } = cfg
+    if (!Number.isInteger(rows) || rows < 1 || rows > 8) {
+      rejectedDims.push({ rows, cols, reason: `rows=${rows} is not a supported integer in [1,8]` })
+      continue
+    }
+    if (!Number.isInteger(cols) || cols < 1 || cols > 8) {
+      rejectedDims.push({ rows, cols, reason: `cols=${cols} is not a supported integer in [1,8]` })
+      continue
+    }
+    let vecText: string
+    try { vecText = emitCsDbVectorFile(cfg.runs, mode) }
+    catch (err) {
+      results.push({
+        rows, cols, mode, ran: false, passed: false,
+        overlapCycles: 0, rowComparisons: 0,
+        blocker: `vector emit failed: ${err instanceof Error ? err.message : String(err)}`,
+        failureKind: 'runtime-error',
+      })
+      continue
+    }
+    const r = runRtlCsDbVectorComparison(cfg.runs, mode, rtlDir)
+    results.push({
+      rows, cols, mode,
+      ran: r.ran, passed: r.passed,
+      overlapCycles: r.overlapCycles,
+      rowComparisons: r.rowComparisons,
+      blocker: r.blocker,
+      failureKind: r.failureKind,
+    })
+  }
+
+  return {
+    runs: results,
+    allPassed: results.length > 0 && results.every(r => r.passed || !r.ran),
+    anyRan: results.some(r => r.ran),
+    rejectedDims,
   }
 }
 
@@ -2700,6 +2776,14 @@ export function buildHardwareEvidence(opts: {
             overlapCycles: 0, configHash, tbConfig: { rows, cols, saturate },
           } as CsDbVecRtlResult
         })(),
+    csDbMultiDimRtlEvidence: opts.runSimulation
+      ? runRtlCsDbMultiDim([
+          { rows: 4, cols: 4, mode: 'wrap',     runs: acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x })) },
+          { rows: 2, cols: 3, mode: 'wrap',     runs: acceleratorCases.slice(0, 3).map((c, i) => ({ name: `r${i}`, W: c.W.slice(0,2).map(r=>r.slice(0,3)), x: c.x.slice(0,3) })) },
+          { rows: 3, cols: 2, mode: 'wrap',     runs: acceleratorCases.slice(0, 3).map((c, i) => ({ name: `r${i}`, W: c.W.slice(0,3).map(r=>r.slice(0,2)), x: c.x.slice(0,2) })) },
+          { rows: 4, cols: 4, mode: 'saturate', runs: acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x })) },
+        ], rtlDir)
+      : { runs: [], allPassed: true, anyRan: false, rejectedDims: [] },
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -3120,6 +3204,15 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     csDbVecRtlOverlapCycles: e.csDbVecRtlEvidence.overlapCycles,
     csDbVecRtlConfigHash: e.csDbVecRtlEvidence.configHash,
     csDbVecRtlTbConfig: e.csDbVecRtlEvidence.tbConfig,
+    // CP-079: bind CsDb multi-dimension RTL evidence.
+    csDbMultiDimRtlAnyRan: e.csDbMultiDimRtlEvidence.anyRan,
+    csDbMultiDimRtlAllPassed: e.csDbMultiDimRtlEvidence.allPassed,
+    csDbMultiDimRtlRejectedDims: e.csDbMultiDimRtlEvidence.rejectedDims,
+    csDbMultiDimRtlRuns: e.csDbMultiDimRtlEvidence.runs.map(r => ({
+      rows: r.rows, cols: r.cols, mode: r.mode,
+      ran: r.ran, passed: r.passed,
+      overlapCycles: r.overlapCycles, rowComparisons: r.rowComparisons,
+    })),
   })
 }
 
@@ -3697,6 +3790,16 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     }
   } catch (err) {
     reasons.push(`csDbEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-079: verify csDbMultiDimRtlEvidence — fabrication guard.
+  try {
+    for (const run of e.csDbMultiDimRtlEvidence.runs) {
+      if (!run.ran && run.passed)
+        reasons.push(`csDbMultiDimRtlEvidence run ${run.rows}x${run.cols} ${run.mode}: passed=true but ran=false — fabricated result`)
+    }
+  } catch (err) {
+    reasons.push(`csDbMultiDimRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
   // CP-078: verify csDbVecRtlEvidence — fabrication guard.

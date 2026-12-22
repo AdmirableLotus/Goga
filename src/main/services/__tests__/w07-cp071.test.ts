@@ -258,14 +258,14 @@ describe('CP-071 P5 — HardwareEvidence integration', () => {
 
   it('P5-hw-evidence-reproduces: buildHardwareEvidence reproduces at v0.19.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.26.0')
+    expect(e.harnessVersion).toBe('0.27.0')
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)
     expect(r.reasons).toHaveLength(0)
   })
 
   it('P5-version-is-0.19.0: HARDWARE_HARNESS_VERSION is exactly 0.19.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.26.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.27.0')
   })
 
   it('P5-total-cycles-bound-in-fingerprint: changing totalCycles changes hw fingerprint', () => {
