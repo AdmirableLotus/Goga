@@ -44,7 +44,7 @@ import {
   type CsDbEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.25.0'
+export const HARDWARE_HARNESS_VERSION = '0.26.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -922,7 +922,147 @@ export interface HardwareEvidence {
   multiDimRtlEvidence: MultiDimRtlResult
   /** CP-077: clock-stepped double-buffer SW model evidence. */
   csDbEvidence: CsDbEvidence
+  /** CP-078: CsDb vector-driven SW-vs-RTL comparison result. */
+  csDbVecRtlEvidence: CsDbVecRtlResult
   fingerprint: string
+}
+
+// ── CP-078: CsDb vector file format and RTL comparison ──────────────────────
+//
+// Reuses the double-buffer vector file format (same RTL testbench double_buffer_vec_tb.sv).
+// The CsDb model produces the same numerical outputs as the double-buffer model;
+// the vector file binds W, x, expAcc, expOvf for each run.
+
+export interface CsDbVecRtlResult {
+  ran: boolean
+  passed: boolean
+  output: string
+  blocker: string | null
+  failureKind: RtlSimFailureKind
+  runsAttempted: number
+  rowComparisons: number
+  vectorHash: string
+  tbSourceHash: string
+  /** Measured overlap cycles from free_cyc counter in the testbench. */
+  overlapCycles: number
+  /** SHA-256 of {rows, cols, mode} config used for this run. */
+  configHash: string
+  /** Testbench configuration: rows, cols, saturate. */
+  tbConfig: { rows: number; cols: number; saturate: 0 | 1 }
+}
+
+/** CP-078: emit a CsDb vector file from a sequence of CsDb runs.
+ *  Uses the same format as emitDoubleBufferVectorFile (reuses double_buffer_vec_tb.sv).
+ *  Validates INT8 inputs strictly. */
+export function emitCsDbVectorFile(
+  runs: Array<{ name: string; W: number[][]; x: number[] }>,
+  mode: 'wrap' | 'saturate' = 'wrap',
+): string {
+  return emitDoubleBufferVectorFile(runs, mode)
+}
+
+/** CP-078: parse a CsDb vector file (same format as double-buffer vector file). */
+export function parseCsDbVectorFile(text: string): ParsedDoubleBufferVectorFile {
+  return parseDoubleBufferVectorFile(text)
+}
+
+/** CP-078: run the CsDb SW-vs-RTL vector comparison.
+ *  Reuses double_buffer_vec_tb.sv — the CsDb model produces the same numerical outputs.
+ *  NEVER fabricates a pass. */
+export function runRtlCsDbVectorComparison(
+  runs: Array<{ name: string; W: number[][]; x: number[] }>,
+  mode: 'wrap' | 'saturate' = 'wrap',
+  rtlDir: string = path.join(__dirname, 'rtl'),
+): CsDbVecRtlResult {
+  const rows = runs[0]?.W.length ?? 4
+  const cols = runs[0]?.x.length ?? 4
+  const saturate: 0 | 1 = mode === 'saturate' ? 1 : 0
+  const tbConfig = { rows, cols, saturate }
+  const configHash = crypto.createHash('sha256').update(JSON.stringify({ rows, cols, mode })).digest('hex')
+
+  let vectorHash = ''
+  try {
+    const vecText = emitCsDbVectorFile(runs, mode)
+    vectorHash = crypto.createHash('sha256').update(vecText).digest('hex')
+  } catch { vectorHash = '(error)' }
+  const tbPath = path.join(rtlDir, 'double_buffer_vec_tb.sv')
+  let tbSourceHash = '(not found)'
+  try { tbSourceHash = crypto.createHash('sha256').update(fs.readFileSync(tbPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+
+  const noSim: CsDbVecRtlResult = {
+    ran: false, passed: false, output: '', blocker: '', failureKind: 'toolchain-missing',
+    runsAttempted: runs.length, rowComparisons: 0, vectorHash, tbSourceHash,
+    overlapCycles: 0, configHash, tbConfig,
+  }
+  const tc = probeRtlToolchain()
+  if (!tc.simulatorAvailable) return { ...noSim, blocker: tc.blockerMessage }
+  const rtlEnv = buildRtlEnv()
+  const depFileNames = [
+    'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+    'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+    'goga_mac_output.sv', 'goga_accelerator.sv',
+    'goga_double_buffer_accelerator.sv', 'double_buffer_vec_tb.sv',
+  ]
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-csdb-vec-'))
+  try {
+    const vecText = emitCsDbVectorFile(runs, mode)
+    const vecPath = path.join(tmp, 'csdb_vectors.txt')
+    fs.writeFileSync(vecPath, vecText)
+    const outBin = path.join(tmp, 'csdb_vec_tb.vvp')
+    const srcFiles = depFileNames.map(f => path.join(rtlDir, f))
+    const ivArgs = ['-g2012',
+      '-P', `double_buffer_vec_tb.ROWS=${rows}`,
+      '-P', `double_buffer_vec_tb.COLS=${cols}`,
+      '-P', `double_buffer_vec_tb.SATURATE=${saturate}`,
+      '-o', outBin, ...srcFiles]
+    try {
+      execFileSync('iverilog', ivArgs,
+        { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
+    } catch (err) {
+      return { ...noSim, failureKind: 'compile-error',
+        blocker: `RTL CsDb vec compile failed: ${err instanceof Error ? err.message : String(err)}`,
+        vectorHash, tbSourceHash }
+    }
+    let sim: string
+    try {
+      sim = execFileSync('vvp', [outBin, `+vectors=${vecPath}`],
+        { encoding: 'utf8', timeout: 300_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
+    } catch (err: any) {
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: `RTL CsDb vec simulation error: ${err instanceof Error ? err.message : String(err)}`,
+        output: err?.stdout ?? '', vectorHash, tbSourceHash }
+    }
+    const hasFail = /\b(FAIL|MISMATCH|ERROR)\b/i.test(sim)
+    const hasComplete = /DOUBLE_BUFFER_VEC: complete/i.test(sim)
+    const passMatch = sim.match(/PASS:\s*DOUBLE_BUFFER_VEC\s+(\d+)\s+runs,\s*(\d+)\s+row-comparisons/i)
+    if (!passMatch || hasFail || !hasComplete) {
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: 'RTL CsDb vec testbench did not report a valid PASS summary',
+        output: sim.trim(), vectorHash, tbSourceHash }
+    }
+    const reportedRuns = Number(passMatch[1])
+    const reportedRows = Number(passMatch[2])
+    if (reportedRuns !== runs.length) {
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: `RTL CsDb vec testbench reported ${reportedRuns} runs but expected ${runs.length}`,
+        output: sim.trim(), vectorHash, tbSourceHash }
+    }
+    const expectedRowComparisons = runs.length * rows
+    if (reportedRows !== expectedRowComparisons) {
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: `RTL CsDb vec testbench reported ${reportedRows} row-comparisons but expected ${expectedRowComparisons}`,
+        output: sim.trim(), vectorHash, tbSourceHash }
+    }
+    const overlapMatch = sim.match(/OVERLAP_CYCLES:\s*(\d+)/i)
+    const overlapCycles = overlapMatch ? Number(overlapMatch[1]) : 0
+    return {
+      ran: true, passed: true, output: sim.trim(), blocker: null, failureKind: null,
+      runsAttempted: runs.length, rowComparisons: reportedRows, vectorHash, tbSourceHash,
+      overlapCycles, configHash, tbConfig,
+    }
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
 }
 
 // ── CP-062: RTL acc_retain Scenario II simulation ───────────────────────────────────────────────
@@ -2534,6 +2674,32 @@ export function buildHardwareEvidence(opts: {
     csDbEvidence: clockSteppedDoubleBufferMvm(
       acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x })),
       acceleratorMode, { at }),
+    csDbVecRtlEvidence: opts.runSimulation
+      ? runRtlCsDbVectorComparison(
+          acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x })),
+          acceleratorMode, rtlDir)
+      : (() => {
+          const csDbRuns = acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x }))
+          const rows = csDbRuns[0]?.W.length ?? 4
+          const cols = csDbRuns[0]?.x.length ?? 4
+          const saturate: 0 | 1 = acceleratorMode === 'saturate' ? 1 : 0
+          let vectorHash = ''
+          try {
+            const vecText = emitCsDbVectorFile(csDbRuns, acceleratorMode)
+            vectorHash = crypto.createHash('sha256').update(vecText).digest('hex')
+          } catch { vectorHash = '(error)' }
+          const tbPath = path.join(rtlDir, 'double_buffer_vec_tb.sv')
+          let tbSourceHash = '(not found)'
+          try { tbSourceHash = crypto.createHash('sha256').update(fs.readFileSync(tbPath, 'utf8')).digest('hex') } catch { /* best effort */ }
+          const configHash = crypto.createHash('sha256').update(JSON.stringify({ rows, cols, mode: acceleratorMode })).digest('hex')
+          return {
+            ran: false, passed: false, output: '',
+            blocker: toolchain.simulatorAvailable ? 'runSimulation not requested' : toolchain.blockerMessage,
+            failureKind: toolchain.simulatorAvailable ? null : 'toolchain-missing',
+            runsAttempted: csDbRuns.length, rowComparisons: 0, vectorHash, tbSourceHash,
+            overlapCycles: 0, configHash, tbConfig: { rows, cols, saturate },
+          } as CsDbVecRtlResult
+        })(),
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -2944,6 +3110,16 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
       switchCycle: r.switchCycle, doneCycle: r.doneCycle, ackCycle: r.ackCycle,
       overlapCycles: r.overlapCycles, allRowsMatch: r.allRowsMatch,
     })),
+    // CP-078: bind CsDb vector RTL evidence.
+    csDbVecRtlRan: e.csDbVecRtlEvidence.ran,
+    csDbVecRtlPassed: e.csDbVecRtlEvidence.passed,
+    csDbVecRtlRunsAttempted: e.csDbVecRtlEvidence.runsAttempted,
+    csDbVecRtlRowComparisons: e.csDbVecRtlEvidence.rowComparisons,
+    csDbVecRtlVectorHash: e.csDbVecRtlEvidence.vectorHash,
+    csDbVecRtlTbSourceHash: e.csDbVecRtlEvidence.tbSourceHash,
+    csDbVecRtlOverlapCycles: e.csDbVecRtlEvidence.overlapCycles,
+    csDbVecRtlConfigHash: e.csDbVecRtlEvidence.configHash,
+    csDbVecRtlTbConfig: e.csDbVecRtlEvidence.tbConfig,
   })
 }
 
@@ -3521,6 +3697,30 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     }
   } catch (err) {
     reasons.push(`csDbEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-078: verify csDbVecRtlEvidence — fabrication guard.
+  try {
+    if (e.csDbVecRtlEvidence.ran) {
+      const freshCsDbVec = runRtlCsDbVectorComparison(
+        standardAcceleratorCases({
+          rows: e.arrayCaseConfig.rows, cols: e.arrayCaseConfig.cols,
+          randomCount: e.arrayCaseConfig.randomCount, seed: e.arrayCaseConfig.seed,
+        }).map(c => ({ name: c.name, W: c.W, x: c.x })),
+        e.acceleratorMode ?? 'wrap',
+      )
+      if (freshCsDbVec.ran !== e.csDbVecRtlEvidence.ran)
+        reasons.push('csDbVecRtlEvidence.ran does not reproduce -- evidence was altered after recording')
+      if (freshCsDbVec.passed !== e.csDbVecRtlEvidence.passed)
+        reasons.push('csDbVecRtlEvidence.passed does not reproduce -- evidence was altered after recording')
+      if (freshCsDbVec.rowComparisons !== e.csDbVecRtlEvidence.rowComparisons)
+        reasons.push('csDbVecRtlEvidence.rowComparisons does not reproduce -- evidence was altered after recording')
+    } else {
+      if (e.csDbVecRtlEvidence.passed)
+        reasons.push('csDbVecRtlEvidence.passed=true but ran=false -- fabricated result')
+    }
+  } catch (err) {
+    reasons.push(`csDbVecRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
   // Hardware fingerprint self-consistency (catches tampered fields not covered above).
