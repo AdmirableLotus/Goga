@@ -414,7 +414,7 @@ describe('W-07 CP-060 P3 — overflow, padding, reset isolation', () => {
 
 describe('W-07 CP-060 P4 — hardware evidence v0.9.0', () => {
   it('P4-version: HARDWARE_HARNESS_VERSION is 0.9.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.28.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.29.0')
   })
 
   it('P4-rc-persistent-in-hw-evidence: buildHardwareEvidence includes rowColPersistentMvmEvidence', () => {

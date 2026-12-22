@@ -1,0 +1,33 @@
+# synth_goga_double_buffer_gl.ys — W-07 CP-081
+# Gate-level synthesis of goga_double_buffer_accelerator for iverilog simulation.
+#
+# Produces a Verilog gate-level netlist (goga_double_buffer_gl.v) that can be
+# compiled with iverilog alongside double_buffer_vec_tb.sv to verify the
+# synthesized netlist produces the same numerical outputs as the RTL source.
+#
+# Run from this rtl/ directory:
+#   yosys -s synth_goga_double_buffer_gl.ys
+#
+# Install: apt install yosys  /  brew install yosys  /
+#          OSS CAD Suite: https://github.com/YosysHQ/oss-cad-suite-build/releases
+
+read_verilog -sv goga_mac.sv
+read_verilog -sv goga_mac_array.sv
+read_verilog -sv goga_weight_buffer.sv
+read_verilog -sv goga_activation_buffer.sv
+read_verilog -sv goga_mac_controller.sv
+read_verilog -sv goga_mac_output.sv
+read_verilog -sv goga_accelerator.sv
+read_verilog -sv goga_double_buffer_accelerator.sv
+hierarchy -top goga_double_buffer_accelerator
+proc
+opt
+fsm
+opt
+memory
+opt
+techmap
+opt
+stat
+check -assert
+write_verilog -noattr goga_double_buffer_gl.v

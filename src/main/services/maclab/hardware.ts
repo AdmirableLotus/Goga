@@ -44,7 +44,7 @@ import {
   type CsDbEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.28.0'
+export const HARDWARE_HARNESS_VERSION = '0.29.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -928,6 +928,8 @@ export interface HardwareEvidence {
   csDbMultiDimRtlEvidence: CsDbMultiDimRtlResult
   /** CP-080: CsDb Yosys synthesis evidence (goga_double_buffer_accelerator). */
   csDbSynthEvidence: DoubleBufSynthResult
+  /** CP-081: CsDb gate-level simulation evidence. */
+  csDbGlEvidence: CsDbGlResult
   fingerprint: string
 }
 
@@ -1063,6 +1065,149 @@ export function runRtlCsDbVectorComparison(
       ran: true, passed: true, output: sim.trim(), blocker: null, failureKind: null,
       runsAttempted: runs.length, rowComparisons: reportedRows, vectorHash, tbSourceHash,
       overlapCycles, configHash, tbConfig,
+    }
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+}
+
+// ── CP-081: CsDb gate-level simulation ─────────────────────────────────────
+
+export interface CsDbGlResult {
+  ran: boolean
+  passed: boolean
+  output: string
+  blocker: string | null
+  failureKind: RtlSimFailureKind
+  runsAttempted: number
+  rowComparisons: number
+  vectorHash: string
+  glNetlistHash: string
+  synthScriptHash: string
+  overlapCycles: number
+}
+
+/**
+ * CP-081: synthesize goga_double_buffer_accelerator to a gate-level Verilog netlist
+ * using synth_goga_double_buffer_gl.ys, then compile and run double_buffer_vec_tb.sv
+ * against the netlist to verify numerical equivalence.
+ * NEVER fabricates a pass.
+ */
+export function runRtlCsDbGlComparison(
+  runs: Array<{ name: string; W: number[][]; x: number[] }>,
+  mode: 'wrap' | 'saturate' = 'wrap',
+  rtlDir: string = path.join(__dirname, 'rtl'),
+): CsDbGlResult {
+  const rows = runs[0]?.W.length ?? 4
+  const cols = runs[0]?.x.length ?? 4
+  const saturate: 0 | 1 = mode === 'saturate' ? 1 : 0
+  const synthScriptPath = path.join(rtlDir, 'synth_goga_double_buffer_gl.ys')
+  const synthScriptHash = fileHash(synthScriptPath)
+
+  let vectorHash = ''
+  try {
+    const vecText = emitCsDbVectorFile(runs, mode)
+    vectorHash = crypto.createHash('sha256').update(vecText).digest('hex')
+  } catch { vectorHash = '(error)' }
+
+  const noSim: CsDbGlResult = {
+    ran: false, passed: false, output: '', blocker: '', failureKind: 'toolchain-missing',
+    runsAttempted: runs.length, rowComparisons: 0, vectorHash, glNetlistHash: '', synthScriptHash,
+    overlapCycles: 0,
+  }
+  const tc = probeRtlToolchain()
+  if (!tc.synthesisAvailable || !tc.simulatorAvailable) {
+    return { ...noSim, blocker: tc.blockerMessage }
+  }
+  const rtlEnv = buildRtlEnv()
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-csdb-gl-'))
+  try {
+    // Copy all RTL sources + synthesis script into tmp
+    const srcFiles = [
+      'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+      'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+      'goga_mac_output.sv', 'goga_accelerator.sv',
+      'goga_double_buffer_accelerator.sv', 'synth_goga_double_buffer_gl.ys',
+      'double_buffer_gl_tb.sv',
+    ]
+    for (const f of srcFiles) {
+      try { fs.copyFileSync(path.join(rtlDir, f), path.join(tmp, f)) } catch { /* best effort */ }
+    }
+    // Run Yosys to produce gate-level Verilog
+    let yosysOut: string
+    try {
+      yosysOut = execFileSync('yosys', ['-s', path.join(tmp, 'synth_goga_double_buffer_gl.ys')],
+        { encoding: 'utf8', timeout: 180_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv, cwd: tmp })
+    } catch (err: any) {
+      const errOut = (err?.stdout ?? '') + (err?.stderr ?? '')
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: `Yosys GL synthesis failed: ${err instanceof Error ? err.message : String(err)}`,
+        output: errOut }
+    }
+    const glNetlistPath = path.join(tmp, 'goga_double_buffer_gl.v')
+    const glNetlistHash = fileHash(glNetlistPath)
+    if (glNetlistHash === '(not found)') {
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: 'Yosys GL synthesis did not produce goga_double_buffer_gl.v',
+        output: yosysOut.trim(), glNetlistHash, synthScriptHash }
+    }
+    // Copy testbench into tmp
+    try { fs.copyFileSync(path.join(rtlDir, 'double_buffer_gl_tb.sv'), path.join(tmp, 'double_buffer_gl_tb.sv')) } catch { /* best effort */ }
+    // Emit vector file
+    const vecText = emitCsDbVectorFile(runs, mode)
+    const vecPath = path.join(tmp, 'csdb_gl_vectors.txt')
+    fs.writeFileSync(vecPath, vecText)
+    // Compile GL netlist + GL testbench (no -P flags — parameters baked into netlist)
+    const outBin = path.join(tmp, 'csdb_gl_tb.vvp')
+    const ivArgs = ['-g2012',
+      '-o', outBin,
+      path.join(tmp, 'goga_double_buffer_gl.v'),
+      path.join(tmp, 'double_buffer_gl_tb.sv'),
+    ]
+    try {
+      execFileSync('iverilog', ivArgs,
+        { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
+    } catch (err) {
+      return { ...noSim, failureKind: 'compile-error',
+        blocker: `RTL CsDb GL compile failed: ${err instanceof Error ? err.message : String(err)}`,
+        glNetlistHash, synthScriptHash }
+    }
+    let sim: string
+    try {
+      sim = execFileSync('vvp', [outBin, `+vectors=${vecPath}`],
+        { encoding: 'utf8', timeout: 300_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
+    } catch (err: any) {
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: `RTL CsDb GL simulation error: ${err instanceof Error ? err.message : String(err)}`,
+        output: err?.stdout ?? '', glNetlistHash, synthScriptHash }
+    }
+    const hasFail = /\b(FAIL|MISMATCH|ERROR)\b/i.test(sim)
+    const hasComplete = /DOUBLE_BUFFER_VEC: complete/i.test(sim)
+    const passMatch = sim.match(/PASS:\s*DOUBLE_BUFFER_VEC\s+(\d+)\s+runs,\s*(\d+)\s+row-comparisons/i)
+    if (!passMatch || hasFail || !hasComplete) {
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: 'RTL CsDb GL testbench did not report a valid PASS summary',
+        output: sim.trim(), glNetlistHash, synthScriptHash }
+    }
+    const reportedRuns = Number(passMatch[1])
+    const reportedRows = Number(passMatch[2])
+    if (reportedRuns !== runs.length) {
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: `RTL CsDb GL testbench reported ${reportedRuns} runs but expected ${runs.length}`,
+        output: sim.trim(), glNetlistHash, synthScriptHash }
+    }
+    const expectedRowComparisons = runs.length * rows
+    if (reportedRows !== expectedRowComparisons) {
+      return { ...noSim, failureKind: 'runtime-error',
+        blocker: `RTL CsDb GL testbench reported ${reportedRows} row-comparisons but expected ${expectedRowComparisons}`,
+        output: sim.trim(), glNetlistHash, synthScriptHash }
+    }
+    const overlapMatch = sim.match(/OVERLAP_CYCLES:\s*(\d+)/i)
+    const overlapCycles = overlapMatch ? Number(overlapMatch[1]) : 0
+    return {
+      ran: true, passed: true, output: sim.trim(), blocker: null, failureKind: null,
+      runsAttempted: runs.length, rowComparisons: reportedRows, vectorHash, glNetlistHash,
+      synthScriptHash, overlapCycles,
     }
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
@@ -2807,6 +2952,26 @@ export function buildHardwareEvidence(opts: {
             checkPassed: false, topModule: '',
           } as DoubleBufSynthResult
         })(),
+    csDbGlEvidence: opts.runSimulation
+      ? runRtlCsDbGlComparison(
+          acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x })),
+          acceleratorMode, rtlDir)
+      : (() => {
+          const csDbRuns = acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x }))
+          let vectorHash = ''
+          try {
+            const vecText = emitCsDbVectorFile(csDbRuns, acceleratorMode)
+            vectorHash = crypto.createHash('sha256').update(vecText).digest('hex')
+          } catch { vectorHash = '(error)' }
+          return {
+            ran: false, passed: false, output: '',
+            blocker: (toolchain.synthesisAvailable && toolchain.simulatorAvailable) ? 'runSimulation not requested' : toolchain.blockerMessage,
+            failureKind: (toolchain.synthesisAvailable && toolchain.simulatorAvailable) ? null : 'toolchain-missing',
+            runsAttempted: csDbRuns.length, rowComparisons: 0, vectorHash,
+            glNetlistHash: '', synthScriptHash: fileHash(path.join(rtlDir, 'synth_goga_double_buffer_gl.ys')),
+            overlapCycles: 0,
+          } as CsDbGlResult
+        })(),
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -3246,6 +3411,15 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     csDbSynthNetlistHash: e.csDbSynthEvidence.netlistHash,
     csDbSynthCheckPassed: e.csDbSynthEvidence.checkPassed,
     csDbSynthTopModule: e.csDbSynthEvidence.topModule,
+    // CP-081: bind CsDb gate-level simulation evidence.
+    csDbGlRan: e.csDbGlEvidence.ran,
+    csDbGlPassed: e.csDbGlEvidence.passed,
+    csDbGlRunsAttempted: e.csDbGlEvidence.runsAttempted,
+    csDbGlRowComparisons: e.csDbGlEvidence.rowComparisons,
+    csDbGlVectorHash: e.csDbGlEvidence.vectorHash,
+    csDbGlNetlistHash: e.csDbGlEvidence.glNetlistHash,
+    csDbGlSynthScriptHash: e.csDbGlEvidence.synthScriptHash,
+    csDbGlOverlapCycles: e.csDbGlEvidence.overlapCycles,
   })
 }
 
@@ -3857,6 +4031,30 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     }
   } catch (err) {
     reasons.push(`csDbSynthEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-081: verify csDbGlEvidence — fabrication guard + exact comparison when ran.
+  try {
+    if (e.csDbGlEvidence.ran) {
+      const freshCsDbGl = runRtlCsDbGlComparison(
+        standardAcceleratorCases({
+          rows: e.arrayCaseConfig.rows, cols: e.arrayCaseConfig.cols,
+          randomCount: e.arrayCaseConfig.randomCount, seed: e.arrayCaseConfig.seed,
+        }).map(c => ({ name: c.name, W: c.W, x: c.x })),
+        e.acceleratorMode ?? 'wrap',
+      )
+      if (freshCsDbGl.ran !== e.csDbGlEvidence.ran)
+        reasons.push('csDbGlEvidence.ran does not reproduce — evidence was altered after recording')
+      if (freshCsDbGl.passed !== e.csDbGlEvidence.passed)
+        reasons.push('csDbGlEvidence.passed does not reproduce — evidence was altered after recording')
+      if (freshCsDbGl.rowComparisons !== e.csDbGlEvidence.rowComparisons)
+        reasons.push('csDbGlEvidence.rowComparisons does not reproduce — evidence was altered after recording')
+    } else {
+      if (e.csDbGlEvidence.passed)
+        reasons.push('csDbGlEvidence.passed=true but ran=false — fabricated result')
+    }
+  } catch (err) {
+    reasons.push(`csDbGlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
   // CP-078: verify csDbVecRtlEvidence — fabrication guard.
