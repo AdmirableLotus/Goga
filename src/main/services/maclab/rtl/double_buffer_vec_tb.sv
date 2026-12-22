@@ -1,7 +1,10 @@
-// double_buffer_vec_tb.sv — W-07 CP-074
+// double_buffer_vec_tb.sv — W-07 CP-075
 //
 // Vector-driven SW-vs-RTL equivalence testbench for goga_double_buffer_accelerator.
 // Reads a vector file produced by emitDoubleBufferVectorFile (hardware.ts).
+//
+// CP-075: ROWS, COLS, SATURATE are now compile-time parameters (iverilog -P flags)
+// so the testbench can be driven at any dimension without recompilation.
 //
 // CP-074: pipelined execution — load run N+1 into the load bank while run N
 // is computing.  load_started[N] is set at the exact posedge where start is
@@ -18,12 +21,11 @@
 
 `timescale 1ns/1ps
 
-module double_buffer_vec_tb;
-
-  localparam int ROWS     = 4;
-  localparam int COLS     = 4;
-  localparam int ACC_W    = 32;
-  localparam bit SATURATE = 0;
+module double_buffer_vec_tb
+  #(parameter int ROWS     = 4,
+    parameter int COLS     = 4,
+    parameter int ACC_W    = 32,
+    parameter bit SATURATE = 0);
 
   logic                              clk;
   logic                              rst_n;
@@ -246,6 +248,7 @@ module double_buffer_vec_tb;
     #10;
     if (fail_count == 0 && runs_passed == n_runs) begin
       $display("OVERLAP_CYCLES: %0d", overlap_count);
+      $display("TB_PARAMS: rows=%0d cols=%0d saturate=%0d", ROWS, COLS, SATURATE);
       $display("PASS: DOUBLE_BUFFER_VEC %0d runs, %0d row-comparisons",
         runs_passed, row_comparisons);
     end else begin

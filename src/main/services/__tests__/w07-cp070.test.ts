@@ -318,12 +318,12 @@ describe('CP-070 P5 — synthesis and HardwareEvidence integration', () => {
   })
 
   it('P5-version-is-0.18.0: HARDWARE_HARNESS_VERSION is exactly 0.18.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.22.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.23.0')
   })
 
   it('P5-hw-evidence-reproduces: hw evidence reproduces at v0.18.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.22.0')
+    expect(e.harnessVersion).toBe('0.23.0')
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)
     expect(r.reasons).toHaveLength(0)

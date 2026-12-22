@@ -42,7 +42,7 @@ import {
   type RowColPersistentMvmEvidence, type Combined2dTiledMvmEvidence, type DoubleBufferMvmEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.22.0'
+export const HARDWARE_HARNESS_VERSION = '0.23.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -1535,6 +1535,8 @@ export interface DoubleBufVecRtlResultV2 {
   configHash: string
   /** Testbench configuration: rows, cols, saturate. */
   tbConfig: { rows: number; cols: number; saturate: 0 | 1 }
+  /** CP-075: TB_PARAMS line emitted by the testbench confirming compile-time parameters. */
+  tbParams: string
 }
 
 /** CP-072: emit a double-buffer vector file from a sequence of runs.
@@ -1650,7 +1652,7 @@ export function runRtlDoubleBufferVectorComparisonV2(
   const noSim: DoubleBufVecRtlResultV2 = {
     ran: false, passed: false, output: '', blocker: '', failureKind: 'toolchain-missing',
     runsAttempted: runs.length, rowComparisons: 0, vectorHash, tbSourceHash,
-    overlapCycles: 0, depHashes, configHash, tbConfig,
+    overlapCycles: 0, depHashes, configHash, tbConfig, tbParams: '',
   }
   const tc = probeRtlToolchain()
   if (!tc.simulatorAvailable) return { ...noSim, blocker: tc.blockerMessage }
@@ -1662,8 +1664,13 @@ export function runRtlDoubleBufferVectorComparisonV2(
     fs.writeFileSync(vecPath, vecText)
     const outBin = path.join(tmp, 'double_buffer_vec_tb.vvp')
     const srcFiles = depFileNames.map(f => path.join(rtlDir, f))
+    const ivArgs = ['-g2012',
+      '-P', `double_buffer_vec_tb.ROWS=${rows}`,
+      '-P', `double_buffer_vec_tb.COLS=${cols}`,
+      '-P', `double_buffer_vec_tb.SATURATE=${saturate}`,
+      '-o', outBin, ...srcFiles]
     try {
-      execFileSync('iverilog', ['-g2012', '-o', outBin, ...srcFiles],
+      execFileSync('iverilog', ivArgs,
         { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
     } catch (err) {
       return { ...noSim, failureKind: 'compile-error',
@@ -1703,10 +1710,12 @@ export function runRtlDoubleBufferVectorComparisonV2(
     // Parse overlap cycles from output: "OVERLAP_CYCLES: N"
     const overlapMatch = sim.match(/OVERLAP_CYCLES:\s*(\d+)/i)
     const overlapCycles = overlapMatch ? Number(overlapMatch[1]) : 0
+    const tbParamsMatch = sim.match(/TB_PARAMS:[^\n]*/i)
+    const tbParams = tbParamsMatch ? tbParamsMatch[0].trim() : ''
     return {
       ran: true, passed: true, output: sim.trim(), blocker: null, failureKind: null,
       runsAttempted: runs.length, rowComparisons: reportedRows, vectorHash, tbSourceHash,
-      overlapCycles, depHashes, configHash, tbConfig,
+      overlapCycles, depHashes, configHash, tbConfig, tbParams,
     }
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
@@ -2347,7 +2356,7 @@ export function buildHardwareEvidence(opts: {
             blocker: toolchain.simulatorAvailable ? 'runSimulation not requested' : toolchain.blockerMessage,
             failureKind: toolchain.simulatorAvailable ? null : 'toolchain-missing',
             runsAttempted: dbRuns.length, rowComparisons: 0, vectorHash, tbSourceHash,
-            overlapCycles: 0, depHashes, configHash, tbConfig: { rows, cols, saturate },
+            overlapCycles: 0, depHashes, configHash, tbConfig: { rows, cols, saturate }, tbParams: '',
           } as DoubleBufVecRtlResultV2
         })(),
     fingerprint: '',
@@ -2735,6 +2744,7 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     doubleBufVecRtlV2DepHashes: e.doubleBufVecRtlV2Evidence.depHashes,
     doubleBufVecRtlV2ConfigHash: e.doubleBufVecRtlV2Evidence.configHash,
     doubleBufVecRtlV2TbConfig: e.doubleBufVecRtlV2Evidence.tbConfig,
+    doubleBufVecRtlV2TbParams: e.doubleBufVecRtlV2Evidence.tbParams,
   })
 }
 
