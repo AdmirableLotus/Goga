@@ -44,7 +44,7 @@ import {
   type CsDbEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.27.0'
+export const HARDWARE_HARNESS_VERSION = '0.28.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -926,6 +926,8 @@ export interface HardwareEvidence {
   csDbVecRtlEvidence: CsDbVecRtlResult
   /** CP-079: CsDb multi-dimension RTL run results. */
   csDbMultiDimRtlEvidence: CsDbMultiDimRtlResult
+  /** CP-080: CsDb Yosys synthesis evidence (goga_double_buffer_accelerator). */
+  csDbSynthEvidence: DoubleBufSynthResult
   fingerprint: string
 }
 
@@ -2784,6 +2786,27 @@ export function buildHardwareEvidence(opts: {
           { rows: 4, cols: 4, mode: 'saturate', runs: acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x })) },
         ], rtlDir)
       : { runs: [], allPassed: true, anyRan: false, rejectedDims: [] },
+    csDbSynthEvidence: opts.runSimulation
+      ? runYosysDoubleBufSynthesis(rtlDir)
+      : (() => {
+          const depFiles = [
+            'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+            'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+            'goga_mac_output.sv', 'goga_accelerator.sv', 'goga_double_buffer_accelerator.sv',
+          ]
+          const dependencyHashes: Record<string, string> = {}
+          for (const f of depFiles) dependencyHashes[f] = fileHash(path.join(rtlDir, f))
+          return {
+            ran: false, passed: false, output: '',
+            blocker: toolchain.synthesisAvailable ? 'runSimulation not requested' : toolchain.blockerMessage,
+            failureKind: toolchain.synthesisAvailable ? null : 'toolchain-missing',
+            totalCells: 0,
+            synthScriptHash: fileHash(path.join(rtlDir, 'synth_goga_double_buffer.ys')),
+            rtlSourceHash: fileHash(path.join(rtlDir, 'goga_double_buffer_accelerator.sv')),
+            dependencyHashes, netlistHash: '', yosysVersion: '', exitCode: -1,
+            checkPassed: false, topModule: '',
+          } as DoubleBufSynthResult
+        })(),
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -3213,6 +3236,16 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
       ran: r.ran, passed: r.passed,
       overlapCycles: r.overlapCycles, rowComparisons: r.rowComparisons,
     })),
+    // CP-080: bind CsDb synthesis evidence.
+    csDbSynthRan: e.csDbSynthEvidence.ran,
+    csDbSynthPassed: e.csDbSynthEvidence.passed,
+    csDbSynthTotalCells: e.csDbSynthEvidence.totalCells,
+    csDbSynthScriptHash: e.csDbSynthEvidence.synthScriptHash,
+    csDbSynthRtlSourceHash: e.csDbSynthEvidence.rtlSourceHash,
+    csDbSynthDependencyHashes: e.csDbSynthEvidence.dependencyHashes,
+    csDbSynthNetlistHash: e.csDbSynthEvidence.netlistHash,
+    csDbSynthCheckPassed: e.csDbSynthEvidence.checkPassed,
+    csDbSynthTopModule: e.csDbSynthEvidence.topModule,
   })
 }
 
@@ -3800,6 +3833,30 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     }
   } catch (err) {
     reasons.push(`csDbMultiDimRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-080: verify csDbSynthEvidence — fabrication guard + extended field check.
+  try {
+    if (e.csDbSynthEvidence.ran) {
+      const freshCsDbSynth = runYosysDoubleBufSynthesis()
+      if (freshCsDbSynth.ran !== e.csDbSynthEvidence.ran)
+        reasons.push('csDbSynthEvidence.ran does not reproduce — evidence was altered after recording')
+      if (freshCsDbSynth.passed !== e.csDbSynthEvidence.passed)
+        reasons.push('csDbSynthEvidence.passed does not reproduce — evidence was altered after recording')
+      if (freshCsDbSynth.totalCells !== e.csDbSynthEvidence.totalCells)
+        reasons.push('csDbSynthEvidence.totalCells does not reproduce — evidence was altered after recording')
+      if (freshCsDbSynth.netlistHash !== e.csDbSynthEvidence.netlistHash)
+        reasons.push('csDbSynthEvidence.netlistHash does not reproduce — evidence was altered after recording')
+      if (freshCsDbSynth.checkPassed !== e.csDbSynthEvidence.checkPassed)
+        reasons.push('csDbSynthEvidence.checkPassed does not reproduce — evidence was altered after recording')
+      if (freshCsDbSynth.topModule !== e.csDbSynthEvidence.topModule)
+        reasons.push('csDbSynthEvidence.topModule does not reproduce — evidence was altered after recording')
+    } else {
+      if (e.csDbSynthEvidence.passed)
+        reasons.push('csDbSynthEvidence.passed=true but ran=false — fabricated result')
+    }
+  } catch (err) {
+    reasons.push(`csDbSynthEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
   // CP-078: verify csDbVecRtlEvidence — fabrication guard.

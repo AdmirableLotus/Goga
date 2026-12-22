@@ -5,7 +5,7 @@
  * P2 — Clock-stepped SW model: genuine pipeline measurements.
  * P3 — Strict evidence integrity: reject malformed/tampered records.
  * P4 — Input validation: reject fractional, out-of-range, invalid ovf.
- * P5 — Version is 0.27.0 and HardwareEvidence reproduces.
+ * P5 — Version is 0.28.0 and HardwareEvidence reproduces.
  */
 
 import crypto from 'crypto'
@@ -496,14 +496,14 @@ describe('CP-076 P4 — input validation', () => {
 
 // ── P5: Version and reproduce ─────────────────────────────────────────────────
 
-describe('CP-076 P5 — version is 0.27.0 and HardwareEvidence reproduces', () => {
-  it('P5-version-is-0.27.0: HARDWARE_HARNESS_VERSION is exactly 0.27.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.27.0')
+describe('CP-076 P5 — version is 0.28.0 and HardwareEvidence reproduces', () => {
+  it('P5-version-is-0.28.0: HARDWARE_HARNESS_VERSION is exactly 0.28.0', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.28.0')
   })
 
-  it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.27.0', () => {
+  it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.28.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.27.0')
+    expect(e.harnessVersion).toBe('0.28.0')
   })
 
   it('P5-hw-evidence-has-multiDim-field: HardwareEvidence has multiDimRtlEvidence', () => {
@@ -518,7 +518,7 @@ describe('CP-076 P5 — version is 0.27.0 and HardwareEvidence reproduces', () =
     expect(e.multiDimRtlEvidence.runs).toHaveLength(0)
   })
 
-  it('P5-hw-evidence-reproduces: reproduce passes at v0.27.0', () => {
+  it('P5-hw-evidence-reproduces: reproduce passes at v0.28.0', () => {
     const e = buildHardwareEvidence(FAST)
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)

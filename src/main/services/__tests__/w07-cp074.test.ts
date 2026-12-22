@@ -5,8 +5,8 @@
  * P2 (overlap > 0 for multi-run): when toolchain present and n_runs > 1, overlapCycles > 0.
  * P3 (SW/RTL overlap agreement): RTL overlapCycles matches SW totalParallelLoadCycles.
  * P4 (fingerprint binding): changing overlapCycles changes hardware fingerprint.
- * P5 (version is 0.27.0): HARDWARE_HARNESS_VERSION bumped.
- * P6 (HardwareEvidence reproduces at v0.27.0): reproduce passes.
+ * P5 (version is 0.28.0): HARDWARE_HARNESS_VERSION bumped.
+ * P6 (HardwareEvidence reproduces at v0.28.0): reproduce passes.
  */
 
 import {
@@ -178,21 +178,21 @@ describe('CP-074 P4 — fingerprint binding for overlapCycles', () => {
 
 // ── P5: version bump ──────────────────────────────────────────────────────────
 
-describe('CP-074 P5 — version is 0.27.0', () => {
-  it('P5-version-is-0.27.0: HARDWARE_HARNESS_VERSION is exactly 0.27.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.27.0')
+describe('CP-074 P5 — version is 0.28.0', () => {
+  it('P5-version-is-0.28.0: HARDWARE_HARNESS_VERSION is exactly 0.28.0', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.28.0')
   })
 
-  it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.27.0', () => {
+  it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.28.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.27.0')
+    expect(e.harnessVersion).toBe('0.28.0')
   })
 })
 
-// ── P6: HardwareEvidence reproduces at v0.27.0 ───────────────────────────────
+// ── P6: HardwareEvidence reproduces at v0.28.0 ───────────────────────────────
 
-describe('CP-074 P6 — HardwareEvidence reproduces at v0.27.0', () => {
-  it('P6-hw-evidence-reproduces: reproduce passes at v0.27.0', () => {
+describe('CP-074 P6 — HardwareEvidence reproduces at v0.28.0', () => {
+  it('P6-hw-evidence-reproduces: reproduce passes at v0.28.0', () => {
     const e = buildHardwareEvidence(FAST)
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)
