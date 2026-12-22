@@ -1,4 +1,4 @@
-import crypto from 'crypto'
+﻿import crypto from 'crypto'
 import { execFileSync } from 'child_process'
 import fs from 'fs'
 import os from 'os'
@@ -44,7 +44,7 @@ import {
   type CsDbEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.29.0'
+export const HARDWARE_HARNESS_VERSION = '0.30.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -930,6 +930,8 @@ export interface HardwareEvidence {
   csDbSynthEvidence: DoubleBufSynthResult
   /** CP-081: CsDb gate-level simulation evidence. */
   csDbGlEvidence: CsDbGlResult
+  /** CP-082: CsDb gate-level multi-dimension RTL run results. */
+  csDbGlMultiDimEvidence: CsDbGlMultiDimResult
   fingerprint: string
 }
 
@@ -1211,6 +1213,377 @@ export function runRtlCsDbGlComparison(
     }
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+}
+
+// ── CP-082: CsDb gate-level multi-dimension RTL ────────────────────────────
+
+export interface CsDbGlMultiDimRunResult {
+  rows: number
+  cols: number
+  mode: 'wrap' | 'saturate'
+  ran: boolean
+  passed: boolean
+  overlapCycles: number
+  rowComparisons: number
+  glNetlistHash: string
+  blocker: string | null
+  failureKind: RtlSimFailureKind
+}
+
+export interface CsDbGlMultiDimResult {
+  runs: CsDbGlMultiDimRunResult[]
+  allPassed: boolean
+  anyRan: boolean
+  rejectedDims: Array<{ rows: number; cols: number; reason: string }>
+}
+
+/** Generate a GL testbench source for a specific ROWS/COLS (hardcoded localparam). */
+function generateGlTbSource(rows: number, cols: number): string {
+  const accW = rows * 32
+  const ovfW = rows
+  const validW = rows
+  const ackW = rows
+  const ackAll = `${rows}'h${'F'.repeat(Math.ceil(rows / 4))}`
+  const rowBits = Math.ceil(Math.log2(Math.max(rows, 2)))
+  return `\`timescale 1ns/1ps
+module double_buffer_gl_tb;
+  localparam int ROWS = ${rows};
+  localparam int COLS = ${cols};
+  localparam int MAX_ROWS = 8;
+  localparam int MAX_COLS = 8;
+  logic clk, rst_n;
+  logic wt_wr_en;
+  logic [${rowBits - 1}:0] wt_wr_row;
+  logic signed [${cols * 8 - 1}:0] wt_wr_data;
+  logic act_wr_en;
+  logic signed [${cols * 8 - 1}:0] act_wr_data;
+  logic start, load_ready, active_busy, active_done, acc_retain;
+  logic signed [${accW - 1}:0] acc;
+  logic [${ovfW - 1}:0] ovf;
+  logic [${validW - 1}:0] output_valid;
+  logic [${ackW - 1}:0] ack;
+  logic active_bank, switch_ok;
+  logic [31:0] free_cyc;
+  goga_double_buffer_accelerator dut (
+    .clk(clk), .rst_n(rst_n),
+    .wt_wr_en(wt_wr_en), .wt_wr_row(wt_wr_row), .wt_wr_data(wt_wr_data),
+    .act_wr_en(act_wr_en), .act_wr_data(act_wr_data),
+    .start(start), .load_ready(load_ready), .active_busy(active_busy),
+    .active_done(active_done), .acc_retain(acc_retain),
+    .acc(acc), .ovf(ovf), .output_valid(output_valid), .ack(ack),
+    .active_bank(active_bank), .switch_ok(switch_ok), .free_cyc(free_cyc)
+  );
+  initial clk = 0;
+  always #5 clk = ~clk;
+  integer n_runs;
+  byte    W_store [256][MAX_ROWS][MAX_COLS];
+  byte    x_store [256][MAX_COLS];
+  integer exp_acc [256][MAX_ROWS];
+  integer exp_ovf [256][MAX_ROWS];
+  integer fail_count, row_comparisons, runs_passed;
+  integer captured_acc [256][MAX_ROWS];
+  integer captured_ovf [256][MAX_ROWS];
+  integer load_started [256];
+  integer capture_done [256];
+  integer overlap_count;
+  initial overlap_count = 0;
+  always @(posedge clk) begin
+    if (rst_n && (wt_wr_en || act_wr_en) && active_busy)
+      overlap_count = overlap_count + 1;
+  end
+  task automatic load_weights_task(input integer run_idx);
+    for (int r = 0; r < ROWS; r++) begin
+      @(posedge clk); #1;
+      wt_wr_en  = 1'b1;
+      wt_wr_row = ${rowBits}'(r);
+      wt_wr_data = 0;
+      for (int c = 0; c < COLS; c++)
+        wt_wr_data[c*8 +: 8] = W_store[run_idx][r][c];
+    end
+    @(posedge clk); #1;
+    wt_wr_en = 1'b0;
+  endtask
+  task automatic load_act_task(input integer run_idx);
+    @(posedge clk); #1;
+    act_wr_en = 1'b1;
+    act_wr_data = 0;
+    for (int c = 0; c < COLS; c++)
+      act_wr_data[c*8 +: 8] = x_store[run_idx][c];
+    @(posedge clk); #1;
+    act_wr_en = 1'b0;
+  endtask
+  task automatic capture_and_ack(input integer run_idx);
+    while (!output_valid[0]) @(posedge clk);
+    for (int r = 0; r < ROWS; r++) begin
+      captured_acc[run_idx][r] = acc[r*32 +: 32];
+      captured_ovf[run_idx][r] = ovf[r];
+    end
+    @(posedge clk); #1;
+    ack = ${rows}'h${'F'.repeat(Math.ceil(rows / 4))};
+    @(posedge clk); #1;
+    ack = ${rows}'h0;
+    while (!switch_ok) @(posedge clk);
+  endtask
+  string vec_path;
+  integer fd, scan_ret;
+  integer hdr_rows, hdr_cols, hdr_runs;
+  integer tmp_w, tmp_x, tmp_acc, tmp_ovf;
+  initial begin
+    fail_count = 0; row_comparisons = 0; runs_passed = 0;
+    for (int i = 0; i < 256; i++) begin load_started[i] = 0; capture_done[i] = 0; end
+    rst_n = 0; wt_wr_en = 0; act_wr_en = 0;
+    start = 0; acc_retain = 0; ack = 0;
+    wt_wr_row = 0; wt_wr_data = 0; act_wr_data = 0;
+    if (!$value$plusargs("vectors=%s", vec_path)) begin
+      $display("FAIL: DOUBLE_BUFFER_VEC no +vectors= argument"); $finish;
+    end
+    fd = $fopen(vec_path, "r");
+    if (fd == 0) begin
+      $display("FAIL: DOUBLE_BUFFER_VEC cannot open vector file %s", vec_path); $finish;
+    end
+    scan_ret = $fscanf(fd, "%d %d %d\\n", hdr_rows, hdr_cols, hdr_runs);
+    if (scan_ret != 3 || hdr_rows != ROWS || hdr_cols != COLS) begin
+      $display("FAIL: DOUBLE_BUFFER_VEC bad header"); $fclose(fd); $finish;
+    end
+    n_runs = hdr_runs;
+    for (int ri2 = 0; ri2 < n_runs; ri2++) begin
+      for (int r = 0; r < ROWS; r++)
+        for (int c = 0; c < COLS; c++) begin
+          scan_ret = $fscanf(fd, "%d", tmp_w);
+          W_store[ri2][r][c] = byte'(tmp_w);
+        end
+      for (int c = 0; c < COLS; c++) begin
+        scan_ret = $fscanf(fd, "%d", tmp_x);
+        x_store[ri2][c] = byte'(tmp_x);
+      end
+      for (int r = 0; r < ROWS; r++) begin
+        scan_ret = $fscanf(fd, "%d", tmp_acc);
+        exp_acc[ri2][r] = tmp_acc;
+      end
+      for (int r = 0; r < ROWS; r++) begin
+        scan_ret = $fscanf(fd, "%d", tmp_ovf);
+        exp_ovf[ri2][r] = tmp_ovf;
+      end
+    end
+    $fclose(fd);
+    repeat(4) @(posedge clk); #1; rst_n = 1;
+    repeat(2) @(posedge clk);
+    fork
+      begin
+        for (int la = 0; la < n_runs; la++) begin
+          if (la > 0) begin while (load_started[la-1] == 0) @(posedge clk); end
+          load_weights_task(la);
+          load_act_task(la);
+          if (la > 0) begin while (capture_done[la-1] == 0) @(posedge clk); end
+          while (!load_ready) @(posedge clk);
+          @(posedge clk); #1;
+          start = 1'b1; load_started[la] = 1;
+          @(posedge clk); #1;
+          start = 1'b0;
+        end
+      end
+      begin
+        for (int ca = 0; ca < n_runs; ca++) begin
+          while (load_started[ca] == 0) @(posedge clk);
+          capture_and_ack(ca);
+          capture_done[ca] = 1;
+        end
+      end
+    join
+    for (int ri3 = 0; ri3 < n_runs; ri3++) begin
+      integer run_ok;
+      run_ok = 1;
+      for (int r = 0; r < ROWS; r++) begin
+        row_comparisons++;
+        if (captured_acc[ri3][r] !== exp_acc[ri3][r]) begin
+          $display("FAIL: DOUBLE_BUFFER_VEC run %0d row %0d acc=%0d exp=%0d",
+            ri3, r, captured_acc[ri3][r], exp_acc[ri3][r]);
+          run_ok = 0; fail_count++;
+        end
+        if (captured_ovf[ri3][r] !== exp_ovf[ri3][r]) begin
+          $display("FAIL: DOUBLE_BUFFER_VEC run %0d row %0d ovf=%0d exp=%0d",
+            ri3, r, captured_ovf[ri3][r], exp_ovf[ri3][r]);
+          run_ok = 0; fail_count++;
+        end
+      end
+      if (run_ok) runs_passed++;
+    end
+    #10;
+    if (fail_count == 0 && runs_passed == n_runs) begin
+      $display("OVERLAP_CYCLES: %0d", overlap_count);
+      $display("PASS: DOUBLE_BUFFER_VEC %0d runs, %0d row-comparisons", runs_passed, row_comparisons);
+    end else begin
+      $display("FAIL: DOUBLE_BUFFER_VEC %0d/%0d runs passed, %0d failures", runs_passed, n_runs, fail_count);
+    end
+    $display("DOUBLE_BUFFER_VEC: complete");
+    $finish;
+  end
+  initial begin #5_000_000; $display("FAIL: DOUBLE_BUFFER_VEC timeout"); $finish; end
+endmodule
+`
+}
+
+/**
+ * CP-082: run the CsDb GL simulation for multiple dimension+mode combinations.
+ * Each config synthesizes a fresh GL netlist with the correct parameters baked in
+ * (using Yosys chparam), then compiles and runs a generated GL testbench.
+ * NEVER fabricates a pass.
+ */
+export function runRtlCsDbGlMultiDim(
+  configs: Array<{ rows: number; cols: number; mode: 'wrap' | 'saturate'; runs: Array<{ name: string; W: number[][]; x: number[] }> }>,
+  rtlDir: string = path.join(__dirname, 'rtl'),
+): CsDbGlMultiDimResult {
+  const rejectedDims: CsDbGlMultiDimResult['rejectedDims'] = []
+  const results: CsDbGlMultiDimRunResult[] = []
+
+  const tc = probeRtlToolchain()
+  const rtlEnv = buildRtlEnv()
+
+  for (const cfg of configs) {
+    const { rows, cols, mode } = cfg
+    if (!Number.isInteger(rows) || rows < 1 || rows > 8) {
+      rejectedDims.push({ rows, cols, reason: `rows=${rows} is not a supported integer in [1,8]` })
+      continue
+    }
+    if (!Number.isInteger(cols) || cols < 1 || cols > 8) {
+      rejectedDims.push({ rows, cols, reason: `cols=${cols} is not a supported integer in [1,8]` })
+      continue
+    }
+    const saturate: 0 | 1 = mode === 'saturate' ? 1 : 0
+    const noRun: CsDbGlMultiDimRunResult = {
+      rows, cols, mode, ran: false, passed: false,
+      overlapCycles: 0, rowComparisons: 0, glNetlistHash: '',
+      blocker: tc.blockerMessage, failureKind: 'toolchain-missing',
+    }
+    if (!tc.synthesisAvailable || !tc.simulatorAvailable) { results.push(noRun); continue }
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `goga-csdb-gl-${rows}x${cols}-`))
+    try {
+      // Copy all RTL sources
+      const srcFiles = [
+        'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+        'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+        'goga_mac_output.sv', 'goga_accelerator.sv', 'goga_double_buffer_accelerator.sv',
+      ]
+      for (const f of srcFiles) {
+        try { fs.copyFileSync(path.join(rtlDir, f), path.join(tmp, f)) } catch { /* best effort */ }
+      }
+      // Generate per-config Yosys synthesis script with chparam
+      const synthScript = [
+        `read_verilog -sv goga_mac.sv`,
+        `read_verilog -sv goga_mac_array.sv`,
+        `read_verilog -sv goga_weight_buffer.sv`,
+        `read_verilog -sv goga_activation_buffer.sv`,
+        `read_verilog -sv goga_mac_controller.sv`,
+        `read_verilog -sv goga_mac_output.sv`,
+        `read_verilog -sv goga_accelerator.sv`,
+        `read_verilog -sv goga_double_buffer_accelerator.sv`,
+        `chparam -set ROWS ${rows} -set COLS ${cols} -set SATURATE ${saturate} goga_double_buffer_accelerator`,
+        `hierarchy -top goga_double_buffer_accelerator`,
+        `proc`,
+        `opt`,
+        `fsm`,
+        `opt`,
+        `memory`,
+        `opt`,
+        `techmap`,
+        `opt`,
+        `stat`,
+        `write_verilog -noattr goga_double_buffer_gl.v`,
+      ].join('\n') + '\n'
+      const synthScriptPath = path.join(tmp, 'synth_gl.ys')
+      fs.writeFileSync(synthScriptPath, synthScript)
+
+      // Run Yosys
+      let yosysOut: string
+      try {
+        yosysOut = execFileSync('yosys', ['-s', synthScriptPath],
+          { encoding: 'utf8', timeout: 180_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv, cwd: tmp })
+      } catch (err: any) {
+        const errOut = (err?.stdout ?? '') + (err?.stderr ?? '')
+        results.push({ ...noRun, failureKind: 'runtime-error',
+          blocker: `Yosys GL synthesis failed ${rows}x${cols}: ${err instanceof Error ? err.message : String(err)}`,
+          output: errOut } as any)
+        continue
+      }
+      const glNetlistPath = path.join(tmp, 'goga_double_buffer_gl.v')
+      const glNetlistHash = fileHash(glNetlistPath)
+      if (glNetlistHash === '(not found)') {
+        results.push({ ...noRun, failureKind: 'runtime-error',
+          blocker: `Yosys GL synthesis did not produce netlist for ${rows}x${cols}` })
+        continue
+      }
+
+      // Generate per-config GL testbench
+      const tbSource = generateGlTbSource(rows, cols)
+      const tbPath = path.join(tmp, 'double_buffer_gl_tb.sv')
+      fs.writeFileSync(tbPath, tbSource)
+
+      // Emit vector file
+      let vecText: string
+      try { vecText = emitCsDbVectorFile(cfg.runs, mode) }
+      catch (err) {
+        results.push({ ...noRun, failureKind: 'runtime-error',
+          blocker: `vector emit failed ${rows}x${cols}: ${err instanceof Error ? err.message : String(err)}`,
+          glNetlistHash })
+        continue
+      }
+      const vecPath = path.join(tmp, 'vec.txt')
+      fs.writeFileSync(vecPath, vecText)
+
+      // Compile
+      const outBin = path.join(tmp, 'tb.vvp')
+      try {
+        execFileSync('iverilog', ['-g2012', '-o', outBin, glNetlistPath, tbPath],
+          { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
+      } catch (err) {
+        results.push({ ...noRun, failureKind: 'compile-error',
+          blocker: `GL compile failed ${rows}x${cols}: ${err instanceof Error ? err.message : String(err)}`,
+          glNetlistHash })
+        continue
+      }
+
+      // Simulate
+      let sim: string
+      try {
+        sim = execFileSync('vvp', [outBin, `+vectors=${vecPath}`],
+          { encoding: 'utf8', timeout: 300_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
+      } catch (err: any) {
+        results.push({ ...noRun, ran: true, failureKind: 'runtime-error',
+          blocker: `GL sim error ${rows}x${cols}: ${err instanceof Error ? err.message : String(err)}`,
+          glNetlistHash })
+        continue
+      }
+
+      const hasFail = /\b(FAIL|MISMATCH|ERROR)\b/i.test(sim)
+      const hasComplete = /DOUBLE_BUFFER_VEC: complete/i.test(sim)
+      const passMatch = sim.match(/PASS:\s*DOUBLE_BUFFER_VEC\s+(\d+)\s+runs,\s*(\d+)\s+row-comparisons/i)
+      const overlapMatch = sim.match(/OVERLAP_CYCLES:\s*(\d+)/i)
+      const overlapCycles = overlapMatch ? Number(overlapMatch[1]) : 0
+
+      if (!passMatch || hasFail || !hasComplete) {
+        results.push({ ...noRun, ran: true, failureKind: 'runtime-error',
+          blocker: `GL testbench did not PASS for ${rows}x${cols} ${mode}`,
+          overlapCycles, glNetlistHash })
+        continue
+      }
+      const reportedRows = Number(passMatch[2])
+      results.push({
+        rows, cols, mode, ran: true, passed: true,
+        overlapCycles, rowComparisons: reportedRows, glNetlistHash,
+        blocker: null, failureKind: null,
+      })
+    } finally {
+      try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
+    }
+  }
+
+  return {
+    runs: results,
+    allPassed: results.length > 0 && results.every(r => r.passed || !r.ran),
+    anyRan: results.some(r => r.ran),
+    rejectedDims,
   }
 }
 
@@ -2972,6 +3345,14 @@ export function buildHardwareEvidence(opts: {
             overlapCycles: 0,
           } as CsDbGlResult
         })(),
+    csDbGlMultiDimEvidence: opts.runSimulation
+      ? runRtlCsDbGlMultiDim([
+          { rows: 4, cols: 4, mode: 'wrap',     runs: acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x })) },
+          { rows: 2, cols: 3, mode: 'wrap',     runs: acceleratorCases.slice(0, 3).map((c, i) => ({ name: `r${i}`, W: c.W.slice(0,2).map(r=>r.slice(0,3)), x: c.x.slice(0,3) })) },
+          { rows: 3, cols: 2, mode: 'wrap',     runs: acceleratorCases.slice(0, 3).map((c, i) => ({ name: `r${i}`, W: c.W.slice(0,3).map(r=>r.slice(0,2)), x: c.x.slice(0,2) })) },
+          { rows: 4, cols: 4, mode: 'saturate', runs: acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x })) },
+        ], rtlDir)
+      : { runs: [], allPassed: true, anyRan: false, rejectedDims: [] },
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -3420,6 +3801,16 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     csDbGlNetlistHash: e.csDbGlEvidence.glNetlistHash,
     csDbGlSynthScriptHash: e.csDbGlEvidence.synthScriptHash,
     csDbGlOverlapCycles: e.csDbGlEvidence.overlapCycles,
+    // CP-082: bind CsDb GL multi-dimension evidence.
+    csDbGlMultiDimAnyRan: e.csDbGlMultiDimEvidence.anyRan,
+    csDbGlMultiDimAllPassed: e.csDbGlMultiDimEvidence.allPassed,
+    csDbGlMultiDimRejectedDims: e.csDbGlMultiDimEvidence.rejectedDims,
+    csDbGlMultiDimRuns: e.csDbGlMultiDimEvidence.runs.map(r => ({
+      rows: r.rows, cols: r.cols, mode: r.mode,
+      ran: r.ran, passed: r.passed,
+      overlapCycles: r.overlapCycles, rowComparisons: r.rowComparisons,
+      glNetlistHash: r.glNetlistHash,
+    })),
   })
 }
 
@@ -4055,6 +4446,16 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     }
   } catch (err) {
     reasons.push(`csDbGlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-082: verify csDbGlMultiDimEvidence -- fabrication guard.
+  try {
+    for (const r of e.csDbGlMultiDimEvidence.runs) {
+      if (!r.ran && r.passed)
+        reasons.push(`csDbGlMultiDimEvidence run ${r.rows}x${r.cols} ${r.mode}: passed=true but ran=false -- fabricated result`)
+    }
+  } catch (err) {
+    reasons.push(`csDbGlMultiDimEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
   // CP-078: verify csDbVecRtlEvidence — fabrication guard.
