@@ -112,12 +112,12 @@ describe('CP-068: RTL tile-dispatch v2 testbench evidence', () => {
   })
 
   it('P11-version-is-0.17.1: HARDWARE_HARNESS_VERSION is exactly 0.17.1', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.30.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.31.0')
   })
 
   it('P12-hw-evidence-reproduces: hw evidence reproduces at v0.17.1', () => {
     const e = buildHardwareEvidence({ runSimulation: false })
-    expect(e.harnessVersion).toBe('0.30.0')
+    expect(e.harnessVersion).toBe('0.31.0')
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)
     expect(r.reasons).toHaveLength(0)

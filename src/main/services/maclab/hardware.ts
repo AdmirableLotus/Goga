@@ -44,7 +44,7 @@ import {
   type CsDbEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.30.0'
+export const HARDWARE_HARNESS_VERSION = '0.31.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -932,6 +932,8 @@ export interface HardwareEvidence {
   csDbGlEvidence: CsDbGlResult
   /** CP-082: CsDb gate-level multi-dimension RTL run results. */
   csDbGlMultiDimEvidence: CsDbGlMultiDimResult
+  /** CP-083: CsDb gate-level synthesis cell-count evidence (per-config). */
+  csDbGlSynthEvidence: CsDbGlSynthResult
   fingerprint: string
 }
 
@@ -1572,6 +1574,142 @@ export function runRtlCsDbGlMultiDim(
       results.push({
         rows, cols, mode, ran: true, passed: true,
         overlapCycles, rowComparisons: reportedRows, glNetlistHash,
+        blocker: null, failureKind: null,
+      })
+    } finally {
+      try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
+    }
+  }
+
+  return {
+    runs: results,
+    allPassed: results.length > 0 && results.every(r => r.passed || !r.ran),
+    anyRan: results.some(r => r.ran),
+    rejectedDims,
+  }
+}
+
+// ── CP-083: CsDb gate-level synthesis cell-count evidence ──────────────────
+
+export interface CsDbGlSynthRunResult {
+  rows: number
+  cols: number
+  mode: 'wrap' | 'saturate'
+  ran: boolean
+  passed: boolean
+  totalCells: number
+  glNetlistHash: string
+  checkPassed: boolean
+  blocker: string | null
+  failureKind: RtlSimFailureKind
+}
+
+export interface CsDbGlSynthResult {
+  runs: CsDbGlSynthRunResult[]
+  allPassed: boolean
+  anyRan: boolean
+  rejectedDims: Array<{ rows: number; cols: number; reason: string }>
+}
+
+/**
+ * CP-083: synthesize goga_double_buffer_accelerator for multiple dimension+mode configs
+ * using per-config Yosys scripts (chparam before hierarchy), record cell counts and
+ * netlist hashes. Does NOT run simulation — synthesis only.
+ * NEVER fabricates a pass.
+ */
+export function runRtlCsDbGlSynth(
+  configs: Array<{ rows: number; cols: number; mode: 'wrap' | 'saturate' }>,
+  rtlDir: string = path.join(__dirname, 'rtl'),
+): CsDbGlSynthResult {
+  const rejectedDims: CsDbGlSynthResult['rejectedDims'] = []
+  const results: CsDbGlSynthRunResult[] = []
+
+  const tc = probeRtlToolchain()
+  const rtlEnv = buildRtlEnv()
+
+  for (const cfg of configs) {
+    const { rows, cols, mode } = cfg
+    if (!Number.isInteger(rows) || rows < 1 || rows > 8) {
+      rejectedDims.push({ rows, cols, reason: `rows=${rows} is not a supported integer in [1,8]` })
+      continue
+    }
+    if (!Number.isInteger(cols) || cols < 1 || cols > 8) {
+      rejectedDims.push({ rows, cols, reason: `cols=${cols} is not a supported integer in [1,8]` })
+      continue
+    }
+    const saturate: 0 | 1 = mode === 'saturate' ? 1 : 0
+    const noRun: CsDbGlSynthRunResult = {
+      rows, cols, mode, ran: false, passed: false,
+      totalCells: 0, glNetlistHash: '', checkPassed: false,
+      blocker: tc.blockerMessage, failureKind: 'toolchain-missing',
+    }
+    if (!tc.synthesisAvailable) { results.push(noRun); continue }
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `goga-csdb-glsynth-${rows}x${cols}-`))
+    try {
+      const srcFiles = [
+        'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+        'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+        'goga_mac_output.sv', 'goga_accelerator.sv', 'goga_double_buffer_accelerator.sv',
+      ]
+      for (const f of srcFiles) {
+        try { fs.copyFileSync(path.join(rtlDir, f), path.join(tmp, f)) } catch { /* best effort */ }
+      }
+      const synthScript = [
+        `read_verilog -sv goga_mac.sv`,
+        `read_verilog -sv goga_mac_array.sv`,
+        `read_verilog -sv goga_weight_buffer.sv`,
+        `read_verilog -sv goga_activation_buffer.sv`,
+        `read_verilog -sv goga_mac_controller.sv`,
+        `read_verilog -sv goga_mac_output.sv`,
+        `read_verilog -sv goga_accelerator.sv`,
+        `read_verilog -sv goga_double_buffer_accelerator.sv`,
+        `chparam -set ROWS ${rows} -set COLS ${cols} -set SATURATE ${saturate} goga_double_buffer_accelerator`,
+        `hierarchy -top goga_double_buffer_accelerator`,
+        `proc`,
+        `opt`,
+        `fsm`,
+        `opt`,
+        `memory`,
+        `opt`,
+        `techmap`,
+        `opt`,
+        `stat`,
+        `write_verilog -noattr goga_double_buffer_gl.v`,
+      ].join('\n') + '\n'
+      const synthScriptPath = path.join(tmp, 'synth_gl.ys')
+      fs.writeFileSync(synthScriptPath, synthScript)
+
+      let yosysOut: string
+      try {
+        yosysOut = execFileSync('yosys', ['-s', synthScriptPath],
+          { encoding: 'utf8', timeout: 180_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv, cwd: tmp })
+      } catch (err: any) {
+        const errOut = (err?.stdout ?? '') + (err?.stderr ?? '')
+        results.push({ ...noRun, failureKind: 'runtime-error',
+          blocker: `Yosys GL synth failed ${rows}x${cols}: ${err instanceof Error ? err.message : String(err)}` } as CsDbGlSynthRunResult)
+        continue
+      }
+      const glNetlistPath = path.join(tmp, 'goga_double_buffer_gl.v')
+      const glNetlistHash = fileHash(glNetlistPath)
+      if (glNetlistHash === '(not found)') {
+        results.push({ ...noRun, failureKind: 'runtime-error',
+          blocker: `Yosys GL synth did not produce netlist for ${rows}x${cols}` })
+        continue
+      }
+      const hasFail = /\b(error|assert)\b/i.test(yosysOut)
+      const cellMatches = [...yosysOut.matchAll(/(\d+)\s+cells/gi)]
+      const totalCells = cellMatches.length > 0 ? Number(cellMatches[cellMatches.length - 1][1]) : 0
+      const checkPassed = extractCheckPassed(yosysOut)
+      if (hasFail || totalCells === 0) {
+        results.push({ ...noRun, ran: true, failureKind: 'runtime-error',
+          blocker: `Yosys GL synth reported errors or zero cells for ${rows}x${cols}`,
+          totalCells, glNetlistHash, checkPassed })
+        continue
+      }
+      results.push({
+        rows, cols, mode, ran: true, passed: true,
+        totalCells, glNetlistHash, checkPassed,
         blocker: null, failureKind: null,
       })
     } finally {
@@ -3353,6 +3491,14 @@ export function buildHardwareEvidence(opts: {
           { rows: 4, cols: 4, mode: 'saturate', runs: acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x })) },
         ], rtlDir)
       : { runs: [], allPassed: true, anyRan: false, rejectedDims: [] },
+    csDbGlSynthEvidence: opts.runSimulation
+      ? runRtlCsDbGlSynth([
+          { rows: 4, cols: 4, mode: 'wrap' },
+          { rows: 2, cols: 3, mode: 'wrap' },
+          { rows: 3, cols: 2, mode: 'wrap' },
+          { rows: 4, cols: 4, mode: 'saturate' },
+        ], rtlDir)
+      : { runs: [], allPassed: true, anyRan: false, rejectedDims: [] },
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -3810,6 +3956,15 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
       ran: r.ran, passed: r.passed,
       overlapCycles: r.overlapCycles, rowComparisons: r.rowComparisons,
       glNetlistHash: r.glNetlistHash,
+    })),
+    // CP-083: bind CsDb GL synthesis evidence.
+    csDbGlSynthAnyRan: e.csDbGlSynthEvidence.anyRan,
+    csDbGlSynthAllPassed: e.csDbGlSynthEvidence.allPassed,
+    csDbGlSynthRejectedDims: e.csDbGlSynthEvidence.rejectedDims,
+    csDbGlSynthRuns: e.csDbGlSynthEvidence.runs.map(r => ({
+      rows: r.rows, cols: r.cols, mode: r.mode,
+      ran: r.ran, passed: r.passed,
+      totalCells: r.totalCells, glNetlistHash: r.glNetlistHash, checkPassed: r.checkPassed,
     })),
   })
 }
@@ -4456,6 +4611,16 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     }
   } catch (err) {
     reasons.push(`csDbGlMultiDimEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-083: verify csDbGlSynthEvidence -- fabrication guard.
+  try {
+    for (const r of e.csDbGlSynthEvidence.runs) {
+      if (!r.ran && r.passed)
+        reasons.push(`csDbGlSynthEvidence run ${r.rows}x${r.cols} ${r.mode}: passed=true but ran=false -- fabricated result`)
+    }
+  } catch (err) {
+    reasons.push(`csDbGlSynthEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
   // CP-078: verify csDbVecRtlEvidence — fabrication guard.

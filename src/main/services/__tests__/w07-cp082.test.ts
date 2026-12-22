@@ -5,7 +5,7 @@
  * P2 — GL multi-dim execution (toolchain-gated): passes when Yosys+iverilog present.
  * P3 — csDbGlMultiDimEvidence wired into HardwareEvidence: fingerprint binding.
  * P4 — Tamper detection: altering csDbGlMultiDimEvidence breaks reproduce.
- * P5 — Version is 0.30.0.
+ * P5 — Version is 0.31.0.
  */
 
 import {
@@ -203,7 +203,7 @@ describe('CP-082 P3 — csDbGlMultiDimEvidence in HardwareEvidence', () => {
     expect(computeHardwareFingerprint(e)).not.toBe(computeHardwareFingerprint(e2))
   })
 
-  it('P3-hw-evidence-reproduces: reproduceHardwareEvidence passes at v0.30.0', () => {
+  it('P3-hw-evidence-reproduces: reproduceHardwareEvidence passes at v0.31.0', () => {
     const e = buildHardwareEvidence(FAST)
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)
@@ -261,16 +261,16 @@ describe('CP-082 P4 — tamper detection', () => {
   })
 })
 
-// ── P5: Version is 0.30.0 ────────────────────────────────────────────────────
+// ── P5: Version is 0.31.0 ────────────────────────────────────────────────────
 
-describe('CP-082 P5 — version is 0.30.0', () => {
-  it('P5-version-is-0.30.0: HARDWARE_HARNESS_VERSION is exactly 0.30.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.30.0')
+describe('CP-082 P5 — version is 0.31.0', () => {
+  it('P5-version-is-0.31.0: HARDWARE_HARNESS_VERSION is exactly 0.31.0', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.31.0')
   })
 
-  it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.30.0', () => {
+  it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.31.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.30.0')
+    expect(e.harnessVersion).toBe('0.31.0')
   })
 
   it('P5-fingerprint-self-consistent: recomputed fingerprint matches stored', () => {
@@ -278,7 +278,7 @@ describe('CP-082 P5 — version is 0.30.0', () => {
     expect(computeHardwareFingerprint(e)).toBe(e.fingerprint)
   })
 
-  it('P5-hw-evidence-reproduces: reproduce passes at v0.30.0', () => {
+  it('P5-hw-evidence-reproduces: reproduce passes at v0.31.0', () => {
     const e = buildHardwareEvidence(FAST)
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)
