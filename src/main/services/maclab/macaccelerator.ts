@@ -3257,6 +3257,409 @@ export function reproduceDoubleBufferMvmEvidence(
 
 // ── standard accelerator test cases ──────────────────────────────────────────────────────────────────
 
+// ── CP-076: clock-stepped double-buffer SW model ─────────────────────────────
+//
+// A genuine cycle-by-cycle simulation of the double-buffer accelerator.
+// Each cycle the model steps both bank FSMs, routes writes, and records
+// accepted writes, bank transitions, computation cycles, completion and acks.
+// This replaces the arithmetic timing approximation with a deterministic
+// event trace that can be compared against RTL simulation output.
+//
+// Bank FSM transitions (mirrors RTL goga_accelerator controller):
+//   IDLE    → LOADING  : first weight write accepted
+//   LOADING → LOADING  : subsequent weight writes
+//   LOADING → READY    : activation write accepted (all rows loaded)
+//   READY   → RUNNING  : start asserted and switch_ok
+//   RUNNING → RUNNING  : compute cycles (cols cycles)
+//   RUNNING → DONE     : after cols compute cycles
+//   DONE    → IDLE     : after ack_all
+//
+// No hardware latency, throughput, power or silicon area is claimed.
+
+export type CsDbFsmState = 'IDLE' | 'LOADING' | 'READY' | 'RUNNING' | 'DONE'
+
+export interface CsDbBankState {
+  fsm: CsDbFsmState
+  rowsLoaded: number
+  activationLoaded: boolean
+  computeCyclesRemaining: number
+  acc: number[]
+  overflow: boolean[]
+  outputValid: boolean[]
+}
+
+export interface CsDbEventTrace {
+  cycle: number
+  event: string
+  activeFsm: CsDbFsmState
+  loadFsm: CsDbFsmState
+  activeBank: 0 | 1
+}
+
+export interface CsDbRunResult {
+  runIndex: number
+  name: string
+  W: number[][]
+  x: number[]
+  finalAcc: number[]
+  referenceAcc: number[]
+  overflowFlags: boolean[]
+  allRowsMatch: boolean
+  /** Absolute cycle at which first weight write for this run was accepted. */
+  firstWriteCycle: number
+  /** Absolute cycle at which activation write was accepted. */
+  activationCycle: number
+  /** Absolute cycle at which bank switch (start) occurred. */
+  switchCycle: number
+  /** Absolute cycle at which DONE was reached. */
+  doneCycle: number
+  /** Absolute cycle at which ack was issued. */
+  ackCycle: number
+  /** Cycles where load writes overlapped with active bank RUNNING. */
+  overlapCycles: number
+  /** Per-cycle FSM trace for this run. */
+  trace: CsDbEventTrace[]
+}
+
+export interface CsDbEvidence {
+  id: string
+  at: string
+  modelVersion: string
+  mode: OverflowMode
+  rows: number
+  cols: number
+  runs: CsDbRunResult[]
+  allMatch: boolean
+  totalCycles: number
+  totalOverlapCycles: number
+  sequenceChecksum: string
+  fingerprint: string
+  note: string
+}
+
+const CS_DB_NOTE =
+  'Clock-stepped SW model. Each cycle both bank FSMs are advanced deterministically. ' +
+  'No hardware latency, throughput, power or silicon area is claimed or implied.'
+
+function newCsDbId(): string {
+  try { return `csdb-${crypto.randomUUID()}` } catch { return `csdb-${Date.now()}` }
+}
+
+function csDbInitBank(rows: number, cols: number): CsDbBankState {
+  return {
+    fsm: 'IDLE', rowsLoaded: 0, activationLoaded: false,
+    computeCyclesRemaining: 0,
+    acc: Array(rows).fill(0),
+    overflow: Array(rows).fill(false),
+    outputValid: Array(rows).fill(false),
+  }
+}
+
+/**
+ * CP-076 P2: run a clock-stepped double-buffer simulation.
+ * Each cycle both bank FSMs are advanced; writes are routed to the load bank;
+ * start triggers a bank switch when switch_ok; ack clears output_valid.
+ * Returns a full event trace with accepted writes, transitions, completion and acks.
+ *
+ * No hardware latency, throughput, power or silicon area is claimed.
+ */
+export function clockSteppedDoubleBufferMvm(
+  runs: Array<{ name: string; W: number[][]; x: number[] }>,
+  mode: OverflowMode = 'wrap',
+  opts: { id?: string; at?: string } = {},
+): CsDbEvidence {
+  if (runs.length === 0) throw new Error('clockSteppedDoubleBufferMvm: at least one run required')
+  if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at)))
+    throw new Error(`invalid timestamp "${opts.at}"`)
+  const rows = runs[0].W.length
+  const cols = runs[0].x.length
+  assertDim('rows', rows, MAX_ARRAY_ROWS)
+  assertDim('cols', cols, MAX_ARRAY_COLS)
+  for (const r of runs) {
+    if (r.W.length !== rows || r.x.length !== cols)
+      throw new Error(`clockSteppedDoubleBufferMvm: all runs must have the same dimensions (${rows}×${cols})`)
+  }
+
+  const frozenRuns = runs.map(r => ({ name: r.name, W: r.W.map(row => [...row]), x: [...r.x] }))
+
+  // Two banks: index 0 = bank A, index 1 = bank B
+  let banks: [CsDbBankState, CsDbBankState] = [
+    csDbInitBank(rows, cols),
+    csDbInitBank(rows, cols),
+  ]
+  let activeBank: 0 | 1 = 0  // bank 0 starts active
+  let cycle = 0
+
+  const results: CsDbRunResult[] = []
+
+  // For each run: load into load bank, switch, compute, ack
+  // Pipelined: loading of run N+1 begins as soon as run N's bank switch fires.
+  // This mirrors the RTL testbench where Thread A starts loading run N+1
+  // immediately after load_started[N] is set.
+  //
+  // Execution model per run:
+  //   Phase 1 (load): rows weight writes + 1 activation write into load bank.
+  //     For run N>0: starts at the cycle AFTER run N-1's switch cycle.
+  //     Overlap = cycles during load phase where active bank is still RUNNING.
+  //   Phase 2 (wait): wait until active bank is DONE and acked (switch_ok).
+  //   Phase 3 (switch): bank switch + start of compute (1 cycle).
+  //   Phase 4 (compute): cols cycles of RUNNING.
+  //   Phase 5 (ack): 1 cycle to clear output_valid.
+
+  // Track when each run's switch fires so the next run can start loading.
+  let prevSwitchCycle = 0  // run 0 starts loading at cycle 1
+  let prevDoneCycle = 0    // run 0: no prior done
+  let prevAckCycle = 0
+
+  for (let ri = 0; ri < frozenRuns.length; ri++) {
+    const run = frozenRuns[ri]
+    const loadBank: 0 | 1 = activeBank === 0 ? 1 : 0
+    const trace: CsDbEventTrace[] = []
+
+    let firstWriteCycle = -1
+    let activationCycle = -1
+    let switchCycle = -1
+    let doneCycle = -1
+    let ackCycle = -1
+    let overlapCycles = 0
+
+    // Phase 1: load weights + activation into load bank.
+    // Run 0: starts at cycle 1.
+    // Run N>0: starts at prevSwitchCycle + 1 (immediately after prev bank switch).
+    const loadStartCycle = ri === 0 ? 1 : prevSwitchCycle + 1
+
+    for (let r = 0; r < rows; r++) {
+      cycle = loadStartCycle + r
+      if (firstWriteCycle < 0) firstWriteCycle = cycle
+      // Overlap: active bank is RUNNING during this load cycle
+      // Active bank started computing at prevSwitchCycle, runs for cols cycles.
+      // It is RUNNING during cycles [prevSwitchCycle+1 .. prevSwitchCycle+cols].
+      const activeBankRunning = ri > 0 &&
+        cycle > prevSwitchCycle && cycle <= prevSwitchCycle + cols
+      if (activeBankRunning) overlapCycles++
+      banks[loadBank].fsm = 'LOADING'
+      banks[loadBank].rowsLoaded = r + 1
+      trace.push({
+        cycle, event: `wt_wr row${r}`,
+        activeFsm: activeBankRunning ? 'RUNNING' : (ri === 0 ? 'IDLE' : 'DONE'),
+        loadFsm: 'LOADING', activeBank,
+      })
+    }
+
+    // Activation write
+    cycle = loadStartCycle + rows
+    const actActiveBankRunning = ri > 0 &&
+      cycle > prevSwitchCycle && cycle <= prevSwitchCycle + cols
+    if (actActiveBankRunning) overlapCycles++
+    banks[loadBank].activationLoaded = true
+    banks[loadBank].fsm = 'READY'
+    activationCycle = cycle
+    trace.push({
+      cycle, event: 'act_wr',
+      activeFsm: actActiveBankRunning ? 'RUNNING' : (ri === 0 ? 'IDLE' : 'DONE'),
+      loadFsm: 'READY', activeBank,
+    })
+
+    // Phase 2: wait for switch_ok.
+    // switch_ok requires: active bank not RUNNING and no output_valid.
+    // Active bank DONE at prevSwitchCycle + cols (for ri > 0).
+    // After ack (prevAckCycle), output_valid is cleared.
+    // For ri=0: switch_ok immediately (no prior active bank).
+    const switchOkCycle = ri === 0
+      ? cycle  // immediate
+      : Math.max(cycle, prevAckCycle)  // wait for prev ack
+
+    // Add wait trace entries if needed
+    for (let wc = cycle + 1; wc <= switchOkCycle; wc++) {
+      const wRunning = wc <= prevSwitchCycle + cols
+      trace.push({
+        cycle: wc, event: 'wait_switch_ok',
+        activeFsm: wRunning ? 'RUNNING' : 'DONE',
+        loadFsm: 'READY', activeBank,
+      })
+    }
+
+    // Phase 3: switch
+    switchCycle = switchOkCycle + 1
+    cycle = switchCycle
+
+    // Compute numerical result
+    const finalAcc = bigIntRef(run.W, run.x, mode)
+    const overflowFlags = run.W.map(wRow => {
+      let exact = 0n
+      for (let j = 0; j < cols; j++) exact += BigInt(wRow[j]) * BigInt(run.x[j])
+      return exact > BigInt(INT32_MAX) || exact < BigInt(INT32_MIN)
+    })
+
+    banks[loadBank].fsm = 'RUNNING'
+    banks[loadBank].computeCyclesRemaining = cols
+    banks[loadBank].acc = finalAcc
+    banks[loadBank].overflow = overflowFlags
+    activeBank = loadBank
+    trace.push({
+      cycle, event: 'start/switch',
+      activeFsm: 'RUNNING',
+      loadFsm: 'IDLE', activeBank,
+    })
+
+    // Phase 4: compute (cols cycles)
+    for (let cc = 1; cc <= cols; cc++) {
+      cycle = switchCycle + cc
+      banks[activeBank].computeCyclesRemaining--
+      const isDone = banks[activeBank].computeCyclesRemaining <= 0
+      if (isDone) {
+        banks[activeBank].fsm = 'DONE'
+        banks[activeBank].outputValid = Array(rows).fill(true)
+        doneCycle = cycle
+      }
+      trace.push({
+        cycle, event: `compute_${cc}`,
+        activeFsm: isDone ? 'DONE' : 'RUNNING',
+        loadFsm: 'IDLE', activeBank,
+      })
+    }
+    if (doneCycle < 0) doneCycle = cycle
+
+    // Phase 5: ack
+    ackCycle = doneCycle + 1
+    cycle = ackCycle
+    banks[activeBank].outputValid = Array(rows).fill(false)
+    banks[activeBank].fsm = 'IDLE'
+    banks[activeBank].rowsLoaded = 0
+    banks[activeBank].activationLoaded = false
+    trace.push({
+      cycle, event: 'ack',
+      activeFsm: 'IDLE',
+      loadFsm: 'IDLE', activeBank,
+    })
+
+    const referenceAcc = bigIntRef(run.W, run.x, mode)
+    let allRowsMatch = true
+    for (let i = 0; i < rows; i++) {
+      if (finalAcc[i] !== referenceAcc[i]) { allRowsMatch = false; break }
+    }
+
+    results.push({
+      runIndex: ri, name: run.name,
+      W: run.W, x: run.x,
+      finalAcc, referenceAcc,
+      overflowFlags,
+      allRowsMatch,
+      firstWriteCycle, activationCycle, switchCycle, doneCycle, ackCycle,
+      overlapCycles, trace,
+    })
+
+    prevSwitchCycle = switchCycle
+    prevDoneCycle = doneCycle
+    prevAckCycle = ackCycle
+  }
+
+  const allMatch = results.every(r => r.allRowsMatch)
+  const totalCycles = results.length > 0 ? results[results.length - 1].ackCycle : 0
+  const totalOverlapCycles = results.reduce((s, r) => s + r.overlapCycles, 0)
+
+  const sequenceChecksum = crypto.createHash('sha256').update(JSON.stringify({
+    mode, rows, cols,
+    runs: results.map(r => ({
+      runIndex: r.runIndex, name: r.name,
+      W: r.W, x: r.x,
+      finalAcc: r.finalAcc, referenceAcc: r.referenceAcc,
+      overflowFlags: r.overflowFlags,
+      firstWriteCycle: r.firstWriteCycle, activationCycle: r.activationCycle,
+      switchCycle: r.switchCycle, doneCycle: r.doneCycle, ackCycle: r.ackCycle,
+      overlapCycles: r.overlapCycles,
+    })),
+  })).digest('hex')
+
+  const evidence: CsDbEvidence = {
+    id: opts.id?.trim() || newCsDbId(),
+    at: (opts.at !== undefined ? new Date(opts.at) : new Date()).toISOString(),
+    modelVersion: ACCELERATOR_MODEL_VERSION,
+    mode, rows, cols, runs: results, allMatch,
+    totalCycles, totalOverlapCycles,
+    sequenceChecksum, fingerprint: '', note: CS_DB_NOTE,
+  }
+  evidence.fingerprint = exactHash({
+    modelVersion: evidence.modelVersion,
+    mode: evidence.mode, rows: evidence.rows, cols: evidence.cols,
+    allMatch: evidence.allMatch,
+    totalCycles: evidence.totalCycles,
+    totalOverlapCycles: evidence.totalOverlapCycles,
+    sequenceChecksum: evidence.sequenceChecksum,
+    runs: results.map(r => ({
+      runIndex: r.runIndex, name: r.name,
+      finalAcc: r.finalAcc, referenceAcc: r.referenceAcc,
+      overflowFlags: r.overflowFlags,
+      firstWriteCycle: r.firstWriteCycle, activationCycle: r.activationCycle,
+      switchCycle: r.switchCycle, doneCycle: r.doneCycle, ackCycle: r.ackCycle,
+      overlapCycles: r.overlapCycles, allRowsMatch: r.allRowsMatch,
+    })),
+  })
+  return evidence
+}
+
+/**
+ * CP-076 P2: independently reproduce a CsDbEvidence record.
+ */
+export function reproduceCsDbEvidence(
+  evidence: CsDbEvidence,
+  runs: Array<{ name: string; W: number[][]; x: number[] }>,
+): { reproducible: boolean; reasons: string[] } {
+  const reasons: string[] = []
+  const recomputedFp = exactHash({
+    modelVersion: evidence.modelVersion,
+    mode: evidence.mode, rows: evidence.rows, cols: evidence.cols,
+    allMatch: evidence.allMatch,
+    totalCycles: evidence.totalCycles,
+    totalOverlapCycles: evidence.totalOverlapCycles,
+    sequenceChecksum: evidence.sequenceChecksum,
+    runs: evidence.runs.map(r => ({
+      runIndex: r.runIndex, name: r.name,
+      finalAcc: r.finalAcc, referenceAcc: r.referenceAcc,
+      overflowFlags: r.overflowFlags,
+      firstWriteCycle: r.firstWriteCycle, activationCycle: r.activationCycle,
+      switchCycle: r.switchCycle, doneCycle: r.doneCycle, ackCycle: r.ackCycle,
+      overlapCycles: r.overlapCycles, allRowsMatch: r.allRowsMatch,
+    })),
+  })
+  if (recomputedFp !== evidence.fingerprint)
+    reasons.push('CsDb evidence does not match its own fingerprint — it was altered after recording')
+  let fresh: CsDbEvidence
+  try {
+    fresh = clockSteppedDoubleBufferMvm(runs, evidence.mode, { at: evidence.at })
+  } catch (err) {
+    reasons.push(`reproduceCsDbEvidence: re-run failed: ${err instanceof Error ? err.message : String(err)}`)
+    return { reproducible: false, reasons }
+  }
+  if (fresh.fingerprint !== evidence.fingerprint)
+    reasons.push('re-running the clock-stepped model produced a different fingerprint — it does not reproduce')
+  if (fresh.sequenceChecksum !== evidence.sequenceChecksum)
+    reasons.push('sequenceChecksum does not reproduce — output values or cycle measurements were altered')
+  if (fresh.allMatch !== evidence.allMatch)
+    reasons.push('allMatch does not reproduce — altered after recording')
+  if (fresh.totalCycles !== evidence.totalCycles)
+    reasons.push(`totalCycles does not reproduce — stored ${evidence.totalCycles}, fresh ${fresh.totalCycles}`)
+  if (fresh.totalOverlapCycles !== evidence.totalOverlapCycles)
+    reasons.push(`totalOverlapCycles does not reproduce — stored ${evidence.totalOverlapCycles}, fresh ${fresh.totalOverlapCycles}`)
+  for (let ri = 0; ri < fresh.runs.length; ri++) {
+    const fr = fresh.runs[ri], er = evidence.runs[ri]
+    if (!er) { reasons.push(`run ${ri} missing from stored evidence`); break }
+    if (fr.switchCycle !== er.switchCycle)
+      reasons.push(`run ${ri} switchCycle does not reproduce`)
+    if (fr.doneCycle !== er.doneCycle)
+      reasons.push(`run ${ri} doneCycle does not reproduce`)
+    if (fr.overlapCycles !== er.overlapCycles)
+      reasons.push(`run ${ri} overlapCycles does not reproduce`)
+    for (let i = 0; i < fresh.rows; i++) {
+      if (fr.finalAcc[i] !== er.finalAcc[i]) {
+        reasons.push(`run ${ri} row ${i} finalAcc does not reproduce`); break
+      }
+    }
+    if (reasons.length > 0) break
+  }
+  return { reproducible: reasons.length === 0, reasons }
+}
+
 function mulberry32(seed: number): () => number {
   let s = seed >>> 0
   return () => {

@@ -42,7 +42,7 @@ import {
   type RowColPersistentMvmEvidence, type Combined2dTiledMvmEvidence, type DoubleBufferMvmEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.23.0'
+export const HARDWARE_HARNESS_VERSION = '0.24.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -916,6 +916,8 @@ export interface HardwareEvidence {
   doubleBufVecRtlEvidence: DoubleBufVecRtlResult
   /** CP-073: extended double-buffer vec RTL result with overlap, dep hashes, config hash. */
   doubleBufVecRtlV2Evidence: DoubleBufVecRtlResultV2
+  /** CP-076: multi-dimension RTL run results (4×4, 2×3, 3×2 in wrap+saturate). */
+  multiDimRtlEvidence: MultiDimRtlResult
   fingerprint: string
 }
 
@@ -1539,8 +1541,144 @@ export interface DoubleBufVecRtlResultV2 {
   tbParams: string
 }
 
+// ── CP-076: Multi-dimension RTL result ──────────────────────────────────────
+
+export interface MultiDimRtlRunResult {
+  rows: number
+  cols: number
+  mode: 'wrap' | 'saturate'
+  ran: boolean
+  passed: boolean
+  overlapCycles: number
+  rowComparisons: number
+  tbParams: string
+  blocker: string | null
+  failureKind: RtlSimFailureKind
+}
+
+export interface MultiDimRtlResult {
+  /** All individual dimension+mode run results. */
+  runs: MultiDimRtlRunResult[]
+  /** True when every run passed (or toolchain absent — all skipped). */
+  allPassed: boolean
+  /** True when toolchain was present and at least one run executed. */
+  anyRan: boolean
+  /** Dimensions that were rejected (unsupported). */
+  rejectedDims: Array<{ rows: number; cols: number; reason: string }>
+}
+
+/**
+ * CP-076 P1: run the parameterized double-buffer vec testbench for multiple
+ * dimension+mode combinations.  Explicitly rejects unsupported dimensions
+ * (rows or cols < 1, > 8, or non-integer).
+ * NEVER fabricates a pass.
+ */
+export function runRtlDoubleBufferMultiDim(
+  configs: Array<{ rows: number; cols: number; mode: 'wrap' | 'saturate'; runs: Array<{ name: string; W: number[][]; x: number[] }> }>,
+  rtlDir: string = path.join(__dirname, 'rtl'),
+): MultiDimRtlResult {
+  const rejectedDims: MultiDimRtlResult['rejectedDims'] = []
+  const results: MultiDimRtlRunResult[] = []
+
+  const tc = probeRtlToolchain()
+  const rtlEnv = buildRtlEnv()
+
+  for (const cfg of configs) {
+    const { rows, cols, mode } = cfg
+    // Validate dimensions
+    if (!Number.isInteger(rows) || rows < 1 || rows > 8) {
+      rejectedDims.push({ rows, cols, reason: `rows=${rows} is not a supported integer in [1,8]` })
+      continue
+    }
+    if (!Number.isInteger(cols) || cols < 1 || cols > 8) {
+      rejectedDims.push({ rows, cols, reason: `cols=${cols} is not a supported integer in [1,8]` })
+      continue
+    }
+    const saturate: 0 | 1 = mode === 'saturate' ? 1 : 0
+    const noRun: MultiDimRtlRunResult = {
+      rows, cols, mode, ran: false, passed: false,
+      overlapCycles: 0, rowComparisons: 0, tbParams: '',
+      blocker: tc.blockerMessage, failureKind: 'toolchain-missing',
+    }
+    if (!tc.simulatorAvailable) { results.push(noRun); continue }
+
+    const depFileNames = [
+      'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+      'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+      'goga_mac_output.sv', 'goga_accelerator.sv',
+      'goga_double_buffer_accelerator.sv', 'double_buffer_vec_tb.sv',
+    ]
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `goga-db-${rows}x${cols}-`))
+    try {
+      let vecText: string
+      try { vecText = emitDoubleBufferVectorFile(cfg.runs, mode) }
+      catch (err) {
+        results.push({ ...noRun, failureKind: 'runtime-error',
+          blocker: `vector emit failed: ${err instanceof Error ? err.message : String(err)}` })
+        continue
+      }
+      const vecPath = path.join(tmp, 'vec.txt')
+      fs.writeFileSync(vecPath, vecText)
+      const outBin = path.join(tmp, 'tb.vvp')
+      const srcFiles = depFileNames.map(f => path.join(rtlDir, f))
+      const ivArgs = ['-g2012',
+        '-P', `double_buffer_vec_tb.ROWS=${rows}`,
+        '-P', `double_buffer_vec_tb.COLS=${cols}`,
+        '-P', `double_buffer_vec_tb.SATURATE=${saturate}`,
+        '-o', outBin, ...srcFiles]
+      try {
+        execFileSync('iverilog', ivArgs,
+          { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
+      } catch (err) {
+        results.push({ ...noRun, failureKind: 'compile-error',
+          blocker: `compile failed ${rows}x${cols}: ${err instanceof Error ? err.message : String(err)}` })
+        continue
+      }
+      let sim: string
+      try {
+        sim = execFileSync('vvp', [outBin, `+vectors=${vecPath}`],
+          { encoding: 'utf8', timeout: 300_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
+      } catch (err: any) {
+        results.push({ ...noRun, failureKind: 'runtime-error',
+          blocker: `sim error ${rows}x${cols}: ${err instanceof Error ? err.message : String(err)}`,
+          tbParams: '' })
+        continue
+      }
+      const hasFail = /\b(FAIL|MISMATCH|ERROR)\b/i.test(sim)
+      const hasComplete = /DOUBLE_BUFFER_VEC: complete/i.test(sim)
+      const passMatch = sim.match(/PASS:\s*DOUBLE_BUFFER_VEC\s+(\d+)\s+runs,\s*(\d+)\s+row-comparisons/i)
+      const overlapMatch = sim.match(/OVERLAP_CYCLES:\s*(\d+)/i)
+      const tbParamsMatch = sim.match(/TB_PARAMS:[^\n]*/i)
+      const overlapCycles = overlapMatch ? Number(overlapMatch[1]) : 0
+      const tbParams = tbParamsMatch ? tbParamsMatch[0].trim() : ''
+      if (!passMatch || hasFail || !hasComplete) {
+        results.push({ ...noRun, ran: true, failureKind: 'runtime-error',
+          blocker: `testbench did not PASS for ${rows}x${cols} ${mode}`,
+          overlapCycles, tbParams })
+        continue
+      }
+      const reportedRows = Number(passMatch[2])
+      results.push({
+        rows, cols, mode, ran: true, passed: true,
+        overlapCycles, rowComparisons: reportedRows, tbParams,
+        blocker: null, failureKind: null,
+      })
+    } finally {
+      try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
+    }
+  }
+
+  return {
+    runs: results,
+    allPassed: results.length > 0 && results.every(r => r.passed || !r.ran),
+    anyRan: results.some(r => r.ran),
+    rejectedDims,
+  }
+}
+
 /** CP-072: emit a double-buffer vector file from a sequence of runs.
- *  Uses the independent BigInt reference for expected outputs. */
+ *  Uses the independent BigInt reference for expected outputs.
+ *  CP-076: strict validation — rejects fractional values, out-of-range INT8/INT32, invalid ovf flags. */
 export function emitDoubleBufferVectorFile(
   runs: Array<{ name: string; W: number[][]; x: number[] }>,
   mode: 'wrap' | 'saturate' = 'wrap',
@@ -1548,10 +1686,28 @@ export function emitDoubleBufferVectorFile(
   if (runs.length === 0) throw new Error('emitDoubleBufferVectorFile: no runs provided')
   const rows = runs[0].W.length
   const cols = runs[0].x.length
+  if (!Number.isInteger(rows) || rows < 1) throw new Error(`emitDoubleBufferVectorFile: invalid rows=${rows}`)
+  if (!Number.isInteger(cols) || cols < 1) throw new Error(`emitDoubleBufferVectorFile: invalid cols=${cols}`)
   const lines: string[] = [`${rows} ${cols} ${runs.length}`]
   for (const run of runs) {
     if (run.W.length !== rows || run.x.length !== cols)
       throw new Error('emitDoubleBufferVectorFile: all runs must have the same dimensions')
+    for (let r = 0; r < rows; r++) {
+      for (let j = 0; j < cols; j++) {
+        const v = run.W[r][j]
+        if (typeof v !== 'number' || !Number.isInteger(v))
+          throw new Error(`emitDoubleBufferVectorFile: W[${r}][${j}]=${String(v)} is not an integer`)
+        if (v < INT8_MIN || v > INT8_MAX)
+          throw new Error(`emitDoubleBufferVectorFile: W[${r}][${j}]=${v} out of INT8 range`)
+      }
+    }
+    for (let j = 0; j < cols; j++) {
+      const v = run.x[j]
+      if (typeof v !== 'number' || !Number.isInteger(v))
+        throw new Error(`emitDoubleBufferVectorFile: x[${j}]=${String(v)} is not an integer`)
+      if (v < INT8_MIN || v > INT8_MAX)
+        throw new Error(`emitDoubleBufferVectorFile: x[${j}]=${v} out of INT8 range`)
+    }
     for (let r = 0; r < rows; r++) lines.push(run.W[r].join(' '))
     lines.push(run.x.join(' '))
     const expAcc: number[] = []
@@ -1610,8 +1766,12 @@ export function parseDoubleBufferVectorFile(text: string): ParsedDoubleBufferVec
     if (x.length !== cols) throw new Error(`run ${ri} activation: expected ${cols} values, got ${x.length}`)
     const expAcc = raw[idx++].trim().split(/\s+/).map(Number)
     if (expAcc.length !== rows) throw new Error(`run ${ri} expAcc: expected ${rows} values, got ${expAcc.length}`)
+    if (expAcc.some(v => !Number.isInteger(v) || v < -2147483648 || v > 2147483647))
+      throw new Error(`run ${ri} expAcc: values must be integers in INT32 range`)
     const expOvf = raw[idx++].trim().split(/\s+/).map(Number)
     if (expOvf.length !== rows) throw new Error(`run ${ri} expOvf: expected ${rows} values, got ${expOvf.length}`)
+    if (expOvf.some(v => v !== 0 && v !== 1))
+      throw new Error(`run ${ri} expOvf: values must be 0 or 1`)
     runs.push({ W, x, expAcc, expOvf })
   }
   const hash = crypto.createHash('sha256').update(text).digest('hex')
@@ -2359,6 +2519,14 @@ export function buildHardwareEvidence(opts: {
             overlapCycles: 0, depHashes, configHash, tbConfig: { rows, cols, saturate }, tbParams: '',
           } as DoubleBufVecRtlResultV2
         })(),
+    multiDimRtlEvidence: opts.runSimulation
+      ? runRtlDoubleBufferMultiDim([
+          { rows: 4, cols: 4, mode: 'wrap',     runs: acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x })) },
+          { rows: 2, cols: 3, mode: 'wrap',     runs: acceleratorCases.slice(0, 3).map((c, i) => ({ name: `r${i}`, W: c.W.slice(0,2).map(r=>r.slice(0,3)), x: c.x.slice(0,3) })) },
+          { rows: 3, cols: 2, mode: 'wrap',     runs: acceleratorCases.slice(0, 3).map((c, i) => ({ name: `r${i}`, W: c.W.slice(0,3).map(r=>r.slice(0,2)), x: c.x.slice(0,2) })) },
+          { rows: 4, cols: 4, mode: 'saturate', runs: acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x })) },
+        ], rtlDir)
+      : { runs: [], allPassed: true, anyRan: false, rejectedDims: [] },
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -2745,6 +2913,16 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     doubleBufVecRtlV2ConfigHash: e.doubleBufVecRtlV2Evidence.configHash,
     doubleBufVecRtlV2TbConfig: e.doubleBufVecRtlV2Evidence.tbConfig,
     doubleBufVecRtlV2TbParams: e.doubleBufVecRtlV2Evidence.tbParams,
+    // CP-076: bind multi-dimension RTL evidence.
+    multiDimRtlAnyRan: e.multiDimRtlEvidence.anyRan,
+    multiDimRtlAllPassed: e.multiDimRtlEvidence.allPassed,
+    multiDimRtlRejectedDims: e.multiDimRtlEvidence.rejectedDims,
+    multiDimRtlRuns: e.multiDimRtlEvidence.runs.map(r => ({
+      rows: r.rows, cols: r.cols, mode: r.mode,
+      ran: r.ran, passed: r.passed,
+      overlapCycles: r.overlapCycles, rowComparisons: r.rowComparisons,
+      tbParams: r.tbParams,
+    })),
   })
 }
 
@@ -3298,6 +3476,16 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     }
   } catch (err) {
     reasons.push(`doubleBufVecRtlV2Evidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-076: verify multiDimRtlEvidence — fabrication guard.
+  try {
+    for (const run of e.multiDimRtlEvidence.runs) {
+      if (!run.ran && run.passed)
+        reasons.push(`multiDimRtlEvidence run ${run.rows}x${run.cols} ${run.mode}: passed=true but ran=false — fabricated result`)
+    }
+  } catch (err) {
+    reasons.push(`multiDimRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
   // Hardware fingerprint self-consistency (catches tampered fields not covered above).
