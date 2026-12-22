@@ -6,7 +6,7 @@
  * P3 (cycle trace): each step carries a cycleTrace with FSM state per cycle.
  * P4 (overlap correctness): parallelLoadCycles derived from stepped FSM overlap, > 0 for multi-run.
  * P5 (V2 RTL runner): runRtlDoubleBufferVectorComparisonV2 shape, depHashes, configHash, no fabrication.
- * P6 (HardwareEvidence v2 field): doubleBufVecRtlV2Evidence wired, fingerprint bound, reproduces at v0.21.0.
+ * P6 (HardwareEvidence v2 field): doubleBufVecRtlV2Evidence wired, fingerprint bound, reproduces at v0.22.0.
  */
 
 import crypto from 'crypto'
@@ -350,9 +350,9 @@ describe('CP-073 P5 — V2 RTL runner shape and guards', () => {
 
 // ── P6: HardwareEvidence v2 field ─────────────────────────────────────────────
 
-describe('CP-073 P6 — HardwareEvidence v0.21.0 and doubleBufVecRtlV2Evidence', () => {
-  it('P6-version-is-0.21.0: HARDWARE_HARNESS_VERSION is exactly 0.21.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.21.0')
+describe('CP-073 P6 — HardwareEvidence v0.22.0 and doubleBufVecRtlV2Evidence', () => {
+  it('P6-version-is-0.22.0: HARDWARE_HARNESS_VERSION is exactly 0.22.0', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.22.0')
   })
 
   it('P6-hw-evidence-has-v2-field: HardwareEvidence has doubleBufVecRtlV2Evidence', () => {
@@ -404,9 +404,9 @@ describe('CP-073 P6 — HardwareEvidence v0.21.0 and doubleBufVecRtlV2Evidence',
     expect(computeHardwareFingerprint(e1)).not.toBe(computeHardwareFingerprint(e2))
   })
 
-  it('P6-hw-evidence-reproduces: hw evidence reproduces at v0.21.0', () => {
+  it('P6-hw-evidence-reproduces: hw evidence reproduces at v0.22.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.21.0')
+    expect(e.harnessVersion).toBe('0.22.0')
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)
     expect(r.reasons).toHaveLength(0)

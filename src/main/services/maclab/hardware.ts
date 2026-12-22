@@ -42,7 +42,7 @@ import {
   type RowColPersistentMvmEvidence, type Combined2dTiledMvmEvidence, type DoubleBufferMvmEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.21.0'
+export const HARDWARE_HARNESS_VERSION = '0.22.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
