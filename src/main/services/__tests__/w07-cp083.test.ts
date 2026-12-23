@@ -5,7 +5,7 @@
  * P2 — GL synth execution (toolchain-gated): passes when Yosys present.
  * P3 — csDbGlSynthEvidence wired into HardwareEvidence: fingerprint binding.
  * P4 — Tamper detection: altering csDbGlSynthEvidence breaks reproduce.
- * P5 — Version is 0.31.0.
+ * P5 — Version is 0.32.0.
  */
 
 import {
@@ -50,7 +50,8 @@ describe('CP-083 P1 — csDbGlSynthEvidence structure', () => {
 
   it('P1-allPassed-true-when-empty: allPassed=true when runs is empty (vacuous)', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.csDbGlSynthEvidence.allPassed).toBe(true)
+    // CP-084 P1: allPassed is false when no runs executed (no vacuous truth)
+    expect(e.csDbGlSynthEvidence.allPassed).toBe(false)
   })
 
   it('P1-anyRan-false-without-runSimulation: anyRan=false without runSimulation', () => {
@@ -174,7 +175,8 @@ describe('CP-083 P3 — csDbGlSynthEvidence in HardwareEvidence', () => {
 
   it('P3-allPassed-changes-fingerprint: changing allPassed changes hw fingerprint', () => {
     const e = buildHardwareEvidence(FAST)
-    const e2 = { ...e, csDbGlSynthEvidence: { ...e.csDbGlSynthEvidence, allPassed: false } }
+    // not-run stub has allPassed=false; flip to true to test fingerprint sensitivity
+    const e2 = { ...e, csDbGlSynthEvidence: { ...e.csDbGlSynthEvidence, allPassed: true } }
     expect(computeHardwareFingerprint(e)).not.toBe(computeHardwareFingerprint(e2))
   })
 
@@ -198,7 +200,7 @@ describe('CP-083 P3 — csDbGlSynthEvidence in HardwareEvidence', () => {
     expect(computeHardwareFingerprint(e)).not.toBe(computeHardwareFingerprint(e2))
   })
 
-  it('P3-hw-evidence-reproduces: reproduceHardwareEvidence passes at v0.31.0', () => {
+  it('P3-hw-evidence-reproduces: reproduceHardwareEvidence passes at v0.32.0', () => {
     const e = buildHardwareEvidence(FAST)
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)
@@ -226,7 +228,8 @@ describe('CP-083 P4 — tamper detection', () => {
 
   it('P4-tamper-allPassed-changes-fingerprint: altering allPassed changes fingerprint', () => {
     const e = buildHardwareEvidence(FAST)
-    const tampered = { ...e, csDbGlSynthEvidence: { ...e.csDbGlSynthEvidence, allPassed: false } }
+    // not-run stub has allPassed=false; flip to true to test fingerprint sensitivity
+    const tampered = { ...e, csDbGlSynthEvidence: { ...e.csDbGlSynthEvidence, allPassed: true } }
     expect(computeHardwareFingerprint(e)).not.toBe(computeHardwareFingerprint(tampered))
   })
 
@@ -263,16 +266,16 @@ describe('CP-083 P4 — tamper detection', () => {
   })
 })
 
-// ── P5: Version is 0.31.0 ────────────────────────────────────────────────────
+// ── P5: Version is 0.32.0 ────────────────────────────────────────────────────
 
-describe('CP-083 P5 — version is 0.31.0', () => {
-  it('P5-version-is-0.31.0: HARDWARE_HARNESS_VERSION is exactly 0.31.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.31.0')
+describe('CP-083 P5 — version is 0.32.0', () => {
+  it('P5-version-is-0.32.0: HARDWARE_HARNESS_VERSION is exactly 0.32.0', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.32.0')
   })
 
-  it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.31.0', () => {
+  it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.32.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.31.0')
+    expect(e.harnessVersion).toBe('0.32.0')
   })
 
   it('P5-fingerprint-self-consistent: recomputed fingerprint matches stored', () => {
@@ -280,7 +283,7 @@ describe('CP-083 P5 — version is 0.31.0', () => {
     expect(computeHardwareFingerprint(e)).toBe(e.fingerprint)
   })
 
-  it('P5-hw-evidence-reproduces: reproduce passes at v0.31.0', () => {
+  it('P5-hw-evidence-reproduces: reproduce passes at v0.32.0', () => {
     const e = buildHardwareEvidence(FAST)
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)

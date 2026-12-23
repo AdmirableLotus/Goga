@@ -5,8 +5,8 @@
  * P2 (tbParams field): DoubleBufVecRtlResultV2 has tbParams string field.
  * P3 (params match config): tbParams reflects the rows/cols/saturate used.
  * P4 (fingerprint binding): changing tbParams changes hardware fingerprint.
- * P5 (version is 0.31.0): HARDWARE_HARNESS_VERSION bumped.
- * P6 (HardwareEvidence reproduces at v0.31.0): reproduce passes.
+ * P5 (version is 0.32.0): HARDWARE_HARNESS_VERSION bumped.
+ * P6 (HardwareEvidence reproduces at v0.32.0): reproduce passes.
  */
 
 import {
@@ -209,21 +209,21 @@ describe('CP-075 P4 — fingerprint binding for tbParams', () => {
 
 // ── P5: version bump ──────────────────────────────────────────────────────────
 
-describe('CP-075 P5 — version is 0.31.0', () => {
-  it('P5-version-is-0.31.0: HARDWARE_HARNESS_VERSION is exactly 0.31.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.31.0')
+describe('CP-075 P5 — version is 0.32.0', () => {
+  it('P5-version-is-0.32.0: HARDWARE_HARNESS_VERSION is exactly 0.32.0', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.32.0')
   })
 
-  it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.31.0', () => {
+  it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.32.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.31.0')
+    expect(e.harnessVersion).toBe('0.32.0')
   })
 })
 
-// ── P6: HardwareEvidence reproduces at v0.31.0 ───────────────────────────────
+// ── P6: HardwareEvidence reproduces at v0.32.0 ───────────────────────────────
 
-describe('CP-075 P6 — HardwareEvidence reproduces at v0.31.0', () => {
-  it('P6-hw-evidence-reproduces: reproduce passes at v0.31.0', () => {
+describe('CP-075 P6 — HardwareEvidence reproduces at v0.32.0', () => {
+  it('P6-hw-evidence-reproduces: reproduce passes at v0.32.0', () => {
     const e = buildHardwareEvidence(FAST)
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)

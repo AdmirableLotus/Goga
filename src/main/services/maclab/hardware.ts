@@ -44,7 +44,7 @@ import {
   type CsDbEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.31.0'
+export const HARDWARE_HARNESS_VERSION = '0.32.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -1581,15 +1581,19 @@ export function runRtlCsDbGlMultiDim(
     }
   }
 
+  const ranMD = results.filter(r => r.ran)
   return {
     runs: results,
-    allPassed: results.length > 0 && results.every(r => r.passed || !r.ran),
-    anyRan: results.some(r => r.ran),
+    allPassed: ranMD.length > 0 && ranMD.every(r => r.passed),
+    anyRan: ranMD.length > 0,
     rejectedDims,
   }
 }
 
-// ── CP-083: CsDb gate-level synthesis cell-count evidence ──────────────────
+// ── CP-083/CP-084: CsDb gate-level synthesis cell-count evidence ──────────────────
+
+/** CP-084 P1: strict synthesis acceptance status. */
+export type SynthStatus = 'NOT_REQUESTED' | 'BLOCKED' | 'FAILED' | 'VERIFIED'
 
 export interface CsDbGlSynthRunResult {
   rows: number
@@ -1602,20 +1606,36 @@ export interface CsDbGlSynthRunResult {
   checkPassed: boolean
   blocker: string | null
   failureKind: RtlSimFailureKind
+  /** CP-084 P1: strict status — never vacuously VERIFIED when toolchain absent. */
+  synthStatus: SynthStatus
+  /** CP-084 P3: SHA-256 of each RTL source file used for this synthesis run. */
+  sourceHashes: Record<string, string>
+  /** CP-084 P3: full synthesis script content used for this run. */
+  synthScript: string
+  /** CP-084 P3: synthesis parameters (ROWS, COLS, SATURATE). */
+  synthParams: Record<string, number>
+  /** CP-084 P3: Yosys version string. */
+  yosysVersion: string
+  /** CP-084 P3: raw Yosys exit code (0 = success, -1 = not run). */
+  exitCode: number
+  /** CP-084 P3: full Yosys stdout/stderr log. */
+  synthLog: string
 }
 
 export interface CsDbGlSynthResult {
   runs: CsDbGlSynthRunResult[]
+  /** CP-084 P1: true only when at least one run executed AND every executed run passed. */
   allPassed: boolean
   anyRan: boolean
   rejectedDims: Array<{ rows: number; cols: number; reason: string }>
 }
 
 /**
- * CP-083: synthesize goga_double_buffer_accelerator for multiple dimension+mode configs
- * using per-config Yosys scripts (chparam before hierarchy), record cell counts and
- * netlist hashes. Does NOT run simulation — synthesis only.
- * NEVER fabricates a pass.
+ * CP-083/CP-084: synthesize goga_double_buffer_accelerator for multiple dimension+mode configs.
+ * CP-084 P1: rejects duplicate configs and invalid modes; allPassed true only when >=1 ran AND all passed.
+ * CP-084 P2: supports full 6-config matrix.
+ * CP-084 P3: records source hashes, script content, params, tool versions, exit codes, logs.
+ * Does NOT run simulation — synthesis only. NEVER fabricates a pass.
  */
 export function runRtlCsDbGlSynth(
   configs: Array<{ rows: number; cols: number; mode: 'wrap' | 'saturate' }>,
@@ -1623,12 +1643,21 @@ export function runRtlCsDbGlSynth(
 ): CsDbGlSynthResult {
   const rejectedDims: CsDbGlSynthResult['rejectedDims'] = []
   const results: CsDbGlSynthRunResult[] = []
-
   const tc = probeRtlToolchain()
   const rtlEnv = buildRtlEnv()
+  const seen = new Set<string>()
+  const srcFileNames = [
+    'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
+    'goga_activation_buffer.sv', 'goga_mac_controller.sv',
+    'goga_mac_output.sv', 'goga_accelerator.sv', 'goga_double_buffer_accelerator.sv',
+  ]
 
   for (const cfg of configs) {
     const { rows, cols, mode } = cfg
+    if (mode !== 'wrap' && mode !== 'saturate') {
+      rejectedDims.push({ rows, cols, reason: `mode="${String(mode)}" is not 'wrap' or 'saturate'` })
+      continue
+    }
     if (!Number.isInteger(rows) || rows < 1 || rows > 8) {
       rejectedDims.push({ rows, cols, reason: `rows=${rows} is not a supported integer in [1,8]` })
       continue
@@ -1637,22 +1666,28 @@ export function runRtlCsDbGlSynth(
       rejectedDims.push({ rows, cols, reason: `cols=${cols} is not a supported integer in [1,8]` })
       continue
     }
+    const key = `${rows}x${cols}x${mode}`
+    if (seen.has(key)) {
+      rejectedDims.push({ rows, cols, reason: `duplicate config ${rows}x${cols} ${mode}` })
+      continue
+    }
+    seen.add(key)
     const saturate: 0 | 1 = mode === 'saturate' ? 1 : 0
+    const synthParams: Record<string, number> = { ROWS: rows, COLS: cols, SATURATE: saturate }
+    const sourceHashes: Record<string, string> = {}
+    for (const f of srcFileNames) sourceHashes[f] = fileHash(path.join(rtlDir, f))
     const noRun: CsDbGlSynthRunResult = {
       rows, cols, mode, ran: false, passed: false,
       totalCells: 0, glNetlistHash: '', checkPassed: false,
       blocker: tc.blockerMessage, failureKind: 'toolchain-missing',
+      synthStatus: 'BLOCKED', sourceHashes, synthScript: '', synthParams,
+      yosysVersion: '', exitCode: -1, synthLog: '',
     }
     if (!tc.synthesisAvailable) { results.push(noRun); continue }
 
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `goga-csdb-glsynth-${rows}x${cols}-`))
     try {
-      const srcFiles = [
-        'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
-        'goga_activation_buffer.sv', 'goga_mac_controller.sv',
-        'goga_mac_output.sv', 'goga_accelerator.sv', 'goga_double_buffer_accelerator.sv',
-      ]
-      for (const f of srcFiles) {
+      for (const f of srcFileNames) {
         try { fs.copyFileSync(path.join(rtlDir, f), path.join(tmp, f)) } catch { /* best effort */ }
       }
       const synthScript = [
@@ -1666,35 +1701,32 @@ export function runRtlCsDbGlSynth(
         `read_verilog -sv goga_double_buffer_accelerator.sv`,
         `chparam -set ROWS ${rows} -set COLS ${cols} -set SATURATE ${saturate} goga_double_buffer_accelerator`,
         `hierarchy -top goga_double_buffer_accelerator`,
-        `proc`,
-        `opt`,
-        `fsm`,
-        `opt`,
-        `memory`,
-        `opt`,
-        `techmap`,
-        `opt`,
-        `stat`,
+        `proc`, `opt`, `fsm`, `opt`, `memory`, `opt`, `techmap`, `opt`, `stat`,
         `write_verilog -noattr goga_double_buffer_gl.v`,
       ].join('\n') + '\n'
       const synthScriptPath = path.join(tmp, 'synth_gl.ys')
       fs.writeFileSync(synthScriptPath, synthScript)
 
       let yosysOut: string
+      let exitCode = 0
       try {
         yosysOut = execFileSync('yosys', ['-s', synthScriptPath],
           { encoding: 'utf8', timeout: 180_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv, cwd: tmp })
       } catch (err: any) {
+        exitCode = err?.status ?? 1
         const errOut = (err?.stdout ?? '') + (err?.stderr ?? '')
-        results.push({ ...noRun, failureKind: 'runtime-error',
-          blocker: `Yosys GL synth failed ${rows}x${cols}: ${err instanceof Error ? err.message : String(err)}` } as CsDbGlSynthRunResult)
+        results.push({ ...noRun, failureKind: 'runtime-error', synthStatus: 'FAILED',
+          blocker: `Yosys GL synth failed ${rows}x${cols}: ${err instanceof Error ? err.message : String(err)}`,
+          synthScript, exitCode, synthLog: errOut, yosysVersion: extractYosysVersion(errOut) })
         continue
       }
       const glNetlistPath = path.join(tmp, 'goga_double_buffer_gl.v')
       const glNetlistHash = fileHash(glNetlistPath)
+      const yosysVersion = extractYosysVersion(yosysOut)
       if (glNetlistHash === '(not found)') {
-        results.push({ ...noRun, failureKind: 'runtime-error',
-          blocker: `Yosys GL synth did not produce netlist for ${rows}x${cols}` })
+        results.push({ ...noRun, failureKind: 'runtime-error', synthStatus: 'FAILED',
+          blocker: `Yosys GL synth did not produce netlist for ${rows}x${cols}`,
+          synthScript, exitCode, synthLog: yosysOut, yosysVersion })
         continue
       }
       const hasFail = /\b(error|assert)\b/i.test(yosysOut)
@@ -1702,25 +1734,27 @@ export function runRtlCsDbGlSynth(
       const totalCells = cellMatches.length > 0 ? Number(cellMatches[cellMatches.length - 1][1]) : 0
       const checkPassed = extractCheckPassed(yosysOut)
       if (hasFail || totalCells === 0) {
-        results.push({ ...noRun, ran: true, failureKind: 'runtime-error',
+        results.push({ ...noRun, ran: true, failureKind: 'runtime-error', synthStatus: 'FAILED',
           blocker: `Yosys GL synth reported errors or zero cells for ${rows}x${cols}`,
-          totalCells, glNetlistHash, checkPassed })
+          totalCells, glNetlistHash, checkPassed, synthScript, exitCode, synthLog: yosysOut, yosysVersion })
         continue
       }
       results.push({
         rows, cols, mode, ran: true, passed: true,
-        totalCells, glNetlistHash, checkPassed,
-        blocker: null, failureKind: null,
+        totalCells, glNetlistHash, checkPassed, blocker: null, failureKind: null,
+        synthStatus: 'VERIFIED', sourceHashes, synthScript, synthParams,
+        yosysVersion, exitCode, synthLog: yosysOut,
       })
     } finally {
       try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
     }
   }
 
+  const ranRuns = results.filter(r => r.ran)
   return {
     runs: results,
-    allPassed: results.length > 0 && results.every(r => r.passed || !r.ran),
-    anyRan: results.some(r => r.ran),
+    allPassed: ranRuns.length > 0 && ranRuns.every(r => r.passed),
+    anyRan: ranRuns.length > 0,
     rejectedDims,
   }
 }
@@ -3497,8 +3531,10 @@ export function buildHardwareEvidence(opts: {
           { rows: 2, cols: 3, mode: 'wrap' },
           { rows: 3, cols: 2, mode: 'wrap' },
           { rows: 4, cols: 4, mode: 'saturate' },
+          { rows: 2, cols: 3, mode: 'saturate' },
+          { rows: 3, cols: 2, mode: 'saturate' },
         ], rtlDir)
-      : { runs: [], allPassed: true, anyRan: false, rejectedDims: [] },
+      : { runs: [], allPassed: false, anyRan: false, rejectedDims: [] },
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -3957,7 +3993,7 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
       overlapCycles: r.overlapCycles, rowComparisons: r.rowComparisons,
       glNetlistHash: r.glNetlistHash,
     })),
-    // CP-083: bind CsDb GL synthesis evidence.
+    // CP-083/CP-084: bind CsDb GL synthesis evidence.
     csDbGlSynthAnyRan: e.csDbGlSynthEvidence.anyRan,
     csDbGlSynthAllPassed: e.csDbGlSynthEvidence.allPassed,
     csDbGlSynthRejectedDims: e.csDbGlSynthEvidence.rejectedDims,
@@ -3965,6 +4001,8 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
       rows: r.rows, cols: r.cols, mode: r.mode,
       ran: r.ran, passed: r.passed,
       totalCells: r.totalCells, glNetlistHash: r.glNetlistHash, checkPassed: r.checkPassed,
+      synthStatus: r.synthStatus, sourceHashes: r.sourceHashes, synthParams: r.synthParams,
+      yosysVersion: r.yosysVersion, exitCode: r.exitCode,
     })),
   })
 }
