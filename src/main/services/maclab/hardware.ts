@@ -44,7 +44,7 @@ import {
   type CsDbEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.32.0'
+export const HARDWARE_HARNESS_VERSION = '0.33.0'
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -1757,6 +1757,94 @@ export function runRtlCsDbGlSynth(
     anyRan: ranRuns.length > 0,
     rejectedDims,
   }
+}
+
+// ── CP-085: CsDb GL synthesis reproduction ─────────────────────────────────
+
+/**
+ * CP-085 P1: compute a deterministic fingerprint over a CsDbGlSynthResult.
+ * Binds all fields that matter for independent reproduction: per-run params,
+ * source hashes, script, tool version, exit code, pass/fail verdict, cell count.
+ * Does NOT bind synthLog (volatile tool output) or glNetlistHash (path-dependent).
+ */
+export function computeCsDbGlSynthFingerprint(result: CsDbGlSynthResult): string {
+  return exactHash({
+    allPassed: result.allPassed,
+    anyRan: result.anyRan,
+    rejectedDims: result.rejectedDims,
+    runs: result.runs.map(r => ({
+      rows: r.rows, cols: r.cols, mode: r.mode,
+      ran: r.ran, passed: r.passed,
+      synthStatus: r.synthStatus,
+      synthParams: r.synthParams,
+      sourceHashes: r.sourceHashes,
+      synthScript: r.synthScript,
+      yosysVersion: r.yosysVersion,
+      exitCode: r.exitCode,
+      totalCells: r.totalCells,
+      checkPassed: r.checkPassed,
+    })),
+  })
+}
+
+export interface CsDbGlSynthReproduction {
+  reproducible: boolean
+  reasons: string[]
+  /** Fingerprint of the stored result (before re-run). */
+  storedFingerprint: string
+  /** Fingerprint of the freshly re-run result. */
+  freshFingerprint: string
+}
+
+/**
+ * CP-085 P2: re-run CsDb GL synthesis for the same configs and verify the result
+ * matches the stored evidence. Catches: tampered cell counts, wrong synthStatus,
+ * altered source hashes, wrong params, vacuous allPassed.
+ * NEVER fabricates a pass.
+ */
+export function reproduceCsDbGlSynthEvidence(
+  stored: CsDbGlSynthResult,
+  rtlDir: string = path.join(__dirname, 'rtl'),
+): CsDbGlSynthReproduction {
+  const reasons: string[] = []
+  const storedFingerprint = computeCsDbGlSynthFingerprint(stored)
+
+  // Reconstruct the config list from the stored runs (skip rejected dims — they have no run entry).
+  const configs = stored.runs.map(r => ({ rows: r.rows, cols: r.cols, mode: r.mode }))
+  const fresh = runRtlCsDbGlSynth(configs, rtlDir)
+  const freshFingerprint = computeCsDbGlSynthFingerprint(fresh)
+
+  if (storedFingerprint !== freshFingerprint) {
+    // Diagnose which fields differ.
+    if (fresh.allPassed !== stored.allPassed)
+      reasons.push(`allPassed changed: stored=${stored.allPassed} fresh=${fresh.allPassed}`)
+    if (fresh.anyRan !== stored.anyRan)
+      reasons.push(`anyRan changed: stored=${stored.anyRan} fresh=${fresh.anyRan}`)
+    for (let i = 0; i < Math.max(stored.runs.length, fresh.runs.length); i++) {
+      const sr = stored.runs[i], fr = fresh.runs[i]
+      if (!sr) { reasons.push(`run ${i} missing from stored result`); continue }
+      if (!fr) { reasons.push(`run ${i} missing from fresh result`); continue }
+      const tag = `${sr.rows}x${sr.cols} ${sr.mode}`
+      if (fr.synthStatus !== sr.synthStatus)
+        reasons.push(`run ${tag} synthStatus changed: stored=${sr.synthStatus} fresh=${fr.synthStatus}`)
+      if (fr.passed !== sr.passed)
+        reasons.push(`run ${tag} passed changed: stored=${sr.passed} fresh=${fr.passed}`)
+      if (fr.totalCells !== sr.totalCells)
+        reasons.push(`run ${tag} totalCells changed: stored=${sr.totalCells} fresh=${fr.totalCells}`)
+      if (fr.exitCode !== sr.exitCode)
+        reasons.push(`run ${tag} exitCode changed: stored=${sr.exitCode} fresh=${fr.exitCode}`)
+      if (JSON.stringify(fr.synthParams) !== JSON.stringify(sr.synthParams))
+        reasons.push(`run ${tag} synthParams changed`)
+      if (JSON.stringify(fr.sourceHashes) !== JSON.stringify(sr.sourceHashes))
+        reasons.push(`run ${tag} sourceHashes changed — RTL sources were modified`)
+      if (fr.yosysVersion !== sr.yosysVersion)
+        reasons.push(`run ${tag} yosysVersion changed: stored=${sr.yosysVersion} fresh=${fr.yosysVersion}`)
+    }
+    if (reasons.length === 0)
+      reasons.push('CsDb GL synthesis fingerprint does not reproduce — evidence was altered after recording')
+  }
+
+  return { reproducible: reasons.length === 0, storedFingerprint, freshFingerprint, reasons }
 }
 
 // ── CP-079: CsDb multi-dimension RTL ────────────────────────────────────────
@@ -4651,11 +4739,11 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     reasons.push(`csDbGlMultiDimEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
-  // CP-083: verify csDbGlSynthEvidence -- fabrication guard.
+  // CP-085: verify csDbGlSynthEvidence via full reproduction.
   try {
-    for (const r of e.csDbGlSynthEvidence.runs) {
-      if (!r.ran && r.passed)
-        reasons.push(`csDbGlSynthEvidence run ${r.rows}x${r.cols} ${r.mode}: passed=true but ran=false -- fabricated result`)
+    const csDbGlSynthRepro = reproduceCsDbGlSynthEvidence(e.csDbGlSynthEvidence)
+    if (!csDbGlSynthRepro.reproducible) {
+      for (const r of csDbGlSynthRepro.reasons) reasons.push(`csDbGlSynthEvidence: ${r}`)
     }
   } catch (err) {
     reasons.push(`csDbGlSynthEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)

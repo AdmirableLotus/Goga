@@ -296,7 +296,7 @@ describe('W-07 CP-061 P3 — evidence integrity and fingerprint binding', () => 
 
 describe('W-07 CP-061 P4 — hardware evidence v0.10.0', () => {
   it('P4-version: HARDWARE_HARNESS_VERSION is 0.10.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.32.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.33.0')
   })
 
   it('P4-acc-retain-in-hw-evidence: accRetainRtlEvidence present with correct shape', () => {
@@ -345,7 +345,7 @@ describe('W-07 CP-061 P4 — hardware evidence v0.10.0', () => {
 
 describe('W-07 CP-061 P5 — regression', () => {
   it('P5-version-is-0.10.0: HARDWARE_HARNESS_VERSION is exactly 0.10.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.32.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.33.0')
   })
 
   it('P5-persistent-tileCols-gt-fullCols-throws: tileCols > fullCols throws', () => {
