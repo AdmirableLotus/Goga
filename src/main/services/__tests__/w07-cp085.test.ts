@@ -4,7 +4,7 @@
  * P1: computeCsDbGlSynthFingerprint — deterministic hash over CsDbGlSynthResult
  * P2: reproduceCsDbGlSynthEvidence — re-runs synthesis and compares fingerprints
  * P3: reproduceHardwareEvidence uses reproduceCsDbGlSynthEvidence (not bare fabrication guard)
- * P4: Version 0.36.0
+ * P4: Version 0.37.0
  */
 
 import { describe, it, expect } from 'vitest'
@@ -24,8 +24,8 @@ import { reproduceHardwareEvidence } from '../maclab/hardware'
 // ── P4: version ───────────────────────────────────────────────────────────────
 
 describe('CP-085 P4 version', () => {
-  it('HARDWARE_HARNESS_VERSION is 0.36.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.36.0')
+  it('HARDWARE_HARNESS_VERSION is 0.37.0', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.37.0')
   })
 })
 

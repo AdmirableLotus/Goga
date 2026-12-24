@@ -9,7 +9,7 @@
  * P6: reproduceHardwareEvidence detects allPassed=true anyRan=false for csDbGlMultiDimEvidence
  * P7: negative regression — defects present before this fix
  * P8: genuine buildHardwareEvidence has no multi-dim fabrication errors in reproduce
- * P9: version 0.36.0
+ * P9: version 0.37.0
  */
 
 import { describe, it, expect } from 'vitest'
@@ -23,8 +23,8 @@ import {
 // ── P9: version ───────────────────────────────────────────────────────────────
 
 describe('CP-087 P9 version', () => {
-  it('HARDWARE_HARNESS_VERSION is 0.36.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.36.0')
+  it('HARDWARE_HARNESS_VERSION is 0.37.0', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.37.0')
   })
 })
 

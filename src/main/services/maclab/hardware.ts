@@ -46,12 +46,18 @@ import {
 import {
   HW_REQUIRED_CONFIGS, HW_REQUIRED_KEYS, HW_MANIFEST_VERSION,
   hwConfigKey, screenConfigs, aggregateHwRuns, checkStoredAggregate, verifyManifestIntegrity,
-  manifestConfigsWithRuns, referenceRowOutputs, verifyVecTbOutput,
+  manifestConfigsWithRuns, manifestRunsFor, referenceRowOutputs, verifyVecTbOutput,
   type HwAggregate, type HwAggregateStatus, type HwScope, type HwRun, type HwConfigWithRuns,
   type RowResult, type RunTiming,
 } from './hwmanifest'
+import {
+  CSDB_CYCLE_MODEL_VERSION, CSDB_TRACE_MIN_DIM, buildCsDbTracePlan, emitTraceStimulus, traceDigest,
+  countTraceEvents, verifyTraceOutput, buildOverflowPlan, runOverflowOnCycleModel, emitOverflowVectors,
+  verifyOverflowOutput,
+  type CsDbTracePlan, type TraceEventCounts, type OverflowPlan, type OverflowCapture,
+} from './csdbcycle'
 
-export const HARDWARE_HARNESS_VERSION = '0.36.0'
+export const HARDWARE_HARNESS_VERSION = '0.37.0'
 
 /** CP-086 P4 / CP-088 P2: the authoritative, deep-frozen six-configuration manifest
  *  (alias of HW_REQUIRED_CONFIGS). Reproduction always uses the complete manifest. */
@@ -273,7 +279,7 @@ export function synthesisPlan(rtlDir = 'src/main/services/maclab/rtl'): Synthesi
   }
 }
 
-export type RtlSimFailureKind = 'toolchain-missing' | 'compile-error' | 'runtime-error' | null
+export type RtlSimFailureKind = 'toolchain-missing' | 'compile-error' | 'runtime-error' | 'invalid-input' | null
 
 export interface RtlVectorSimResult {
   ran: boolean
@@ -945,7 +951,15 @@ export interface HardwareEvidence {
   csDbGlMultiDimEvidence: CsDbGlMultiDimResult
   /** CP-083: CsDb gate-level synthesis cell-count evidence (per-config). */
   csDbGlSynthEvidence: CsDbGlSynthResult
-  /** CP-088: hardware acceptance, derived from the four multi-config sections. */
+  /** CP-089: cycle-exact SW-model vs RTL event trace (all six manifest configs, internal probes). */
+  csDbTraceRtlEvidence: CsDbTraceResult
+  /** CP-089: cycle-exact SW-model vs synthesized-netlist event trace (all six manifest configs, ports). */
+  csDbTraceGlEvidence: CsDbTraceResult
+  /** CP-089: genuine INT32 overflow and saturation on the RTL (4×4, wrap and saturate). */
+  overflowRtlEvidence: CsDbOverflowResult
+  /** CP-089: extended — genuine overflow on the synthesized netlist (only when opts.glOverflow). */
+  overflowGlEvidence: CsDbOverflowResult
+  /** CP-088/CP-089: hardware acceptance, derived from every required section's run records. */
   hardwareAcceptance: HardwareAcceptance
   fingerprint: string
 }
@@ -1109,132 +1123,48 @@ export interface CsDbGlResult {
   glNetlistHash: string
   synthScriptHash: string
   overlapCycles: number
+  /** CP-089: synthesis parameters actually used, and the hash of the netlist bytes simulated. */
+  synthParams?: Record<string, number>
+  compiledNetlistHash?: string
+  tbParams?: string
+  validationReasons?: string[]
 }
 
 /**
- * CP-081: synthesize goga_double_buffer_accelerator to a gate-level Verilog netlist
- * using synth_goga_double_buffer_gl.ys, then compile and run double_buffer_vec_tb.sv
- * against the netlist to verify numerical equivalence.
- * NEVER fabricates a pass.
+ * CP-081 / CP-089: synthesize goga_double_buffer_accelerator to a gate-level netlist and verify
+ * ONE configuration against it. CP-089: routed through the CP-088 GL path — the netlist is
+ * synthesized with the runs' own ROWS/COLS and the requested SATURATE using the authoritative
+ * script (previously a static 4×4 wrap script/testbench was used for every request), the
+ * compiled netlist is hash-bound, and every row is checked exactly. NEVER fabricates a pass.
  */
 export function runRtlCsDbGlComparison(
   runs: Array<{ name: string; W: number[][]; x: number[] }>,
   mode: 'wrap' | 'saturate' = 'wrap',
   rtlDir: string = path.join(__dirname, 'rtl'),
 ): CsDbGlResult {
-  const rows = runs[0]?.W.length ?? 4
-  const cols = runs[0]?.x.length ?? 4
-  const saturate: 0 | 1 = mode === 'saturate' ? 1 : 0
-  const synthScriptPath = path.join(rtlDir, 'synth_goga_double_buffer_gl.ys')
-  const synthScriptHash = fileHash(synthScriptPath)
-
+  const list = Array.isArray(runs) ? runs : []
+  const rows = Array.isArray(list[0]?.W) ? list[0].W.length : 0
+  const cols = Array.isArray(list[0]?.x) ? list[0].x.length : 0
+  const sat: 0 | 1 = mode === 'saturate' ? 1 : 0
   let vectorHash = ''
-  try {
-    const vecText = emitCsDbVectorFile(runs, mode)
-    vectorHash = crypto.createHash('sha256').update(vecText).digest('hex')
-  } catch { vectorHash = '(error)' }
-
-  const noSim: CsDbGlResult = {
-    ran: false, passed: false, output: '', blocker: '', failureKind: 'toolchain-missing',
-    runsAttempted: runs.length, rowComparisons: 0, vectorHash, glNetlistHash: '', synthScriptHash,
-    overlapCycles: 0,
-  }
-  const tc = probeRtlToolchain()
-  if (!tc.synthesisAvailable || !tc.simulatorAvailable) {
-    return { ...noSim, blocker: tc.blockerMessage }
-  }
-  const rtlEnv = buildRtlEnv()
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-csdb-gl-'))
-  try {
-    // Copy all RTL sources + synthesis script into tmp
-    const srcFiles = [
-      'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
-      'goga_activation_buffer.sv', 'goga_mac_controller.sv',
-      'goga_mac_output.sv', 'goga_accelerator.sv',
-      'goga_double_buffer_accelerator.sv', 'synth_goga_double_buffer_gl.ys',
-      'double_buffer_gl_tb.sv',
-    ]
-    for (const f of srcFiles) {
-      try { fs.copyFileSync(path.join(rtlDir, f), path.join(tmp, f)) } catch { /* best effort */ }
-    }
-    // Run Yosys to produce gate-level Verilog
-    let yosysOut: string
-    try {
-      yosysOut = execFileSync('yosys', ['-s', path.join(tmp, 'synth_goga_double_buffer_gl.ys')],
-        { encoding: 'utf8', timeout: 180_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv, cwd: tmp })
-    } catch (err: any) {
-      const errOut = (err?.stdout ?? '') + (err?.stderr ?? '')
-      return { ...noSim, failureKind: 'runtime-error',
-        blocker: `Yosys GL synthesis failed: ${err instanceof Error ? err.message : String(err)}`,
-        output: errOut }
-    }
-    const glNetlistPath = path.join(tmp, 'goga_double_buffer_gl.v')
-    const glNetlistHash = fileHash(glNetlistPath)
-    if (glNetlistHash === '(not found)') {
-      return { ...noSim, failureKind: 'runtime-error',
-        blocker: 'Yosys GL synthesis did not produce goga_double_buffer_gl.v',
-        output: yosysOut.trim(), glNetlistHash, synthScriptHash }
-    }
-    // Copy testbench into tmp
-    try { fs.copyFileSync(path.join(rtlDir, 'double_buffer_gl_tb.sv'), path.join(tmp, 'double_buffer_gl_tb.sv')) } catch { /* best effort */ }
-    // Emit vector file
-    const vecText = emitCsDbVectorFile(runs, mode)
-    const vecPath = path.join(tmp, 'csdb_gl_vectors.txt')
-    fs.writeFileSync(vecPath, vecText)
-    // Compile GL netlist + GL testbench (no -P flags — parameters baked into netlist)
-    const outBin = path.join(tmp, 'csdb_gl_tb.vvp')
-    const ivArgs = ['-g2012',
-      '-o', outBin,
-      path.join(tmp, 'goga_double_buffer_gl.v'),
-      path.join(tmp, 'double_buffer_gl_tb.sv'),
-    ]
-    try {
-      execFileSync('iverilog', ivArgs,
-        { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
-    } catch (err) {
-      return { ...noSim, failureKind: 'compile-error',
-        blocker: `RTL CsDb GL compile failed: ${err instanceof Error ? err.message : String(err)}`,
-        glNetlistHash, synthScriptHash }
-    }
-    let sim: string
-    try {
-      sim = execFileSync('vvp', [outBin, `+vectors=${vecPath}`],
-        { encoding: 'utf8', timeout: 300_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
-    } catch (err: any) {
-      return { ...noSim, failureKind: 'runtime-error',
-        blocker: `RTL CsDb GL simulation error: ${err instanceof Error ? err.message : String(err)}`,
-        output: err?.stdout ?? '', glNetlistHash, synthScriptHash }
-    }
-    const hasFail = /\b(FAIL|MISMATCH|ERROR)\b/i.test(sim)
-    const hasComplete = /DOUBLE_BUFFER_VEC: complete/i.test(sim)
-    const passMatch = sim.match(/PASS:\s*DOUBLE_BUFFER_VEC\s+(\d+)\s+runs,\s*(\d+)\s+row-comparisons/i)
-    if (!passMatch || hasFail || !hasComplete) {
-      return { ...noSim, failureKind: 'runtime-error',
-        blocker: 'RTL CsDb GL testbench did not report a valid PASS summary',
-        output: sim.trim(), glNetlistHash, synthScriptHash }
-    }
-    const reportedRuns = Number(passMatch[1])
-    const reportedRows = Number(passMatch[2])
-    if (reportedRuns !== runs.length) {
-      return { ...noSim, failureKind: 'runtime-error',
-        blocker: `RTL CsDb GL testbench reported ${reportedRuns} runs but expected ${runs.length}`,
-        output: sim.trim(), glNetlistHash, synthScriptHash }
-    }
-    const expectedRowComparisons = runs.length * rows
-    if (reportedRows !== expectedRowComparisons) {
-      return { ...noSim, failureKind: 'runtime-error',
-        blocker: `RTL CsDb GL testbench reported ${reportedRows} row-comparisons but expected ${expectedRowComparisons}`,
-        output: sim.trim(), glNetlistHash, synthScriptHash }
-    }
-    const overlapMatch = sim.match(/OVERLAP_CYCLES:\s*(\d+)/i)
-    const overlapCycles = overlapMatch ? Number(overlapMatch[1]) : 0
+  try { vectorHash = sha256Text(emitCsDbVectorFile(list, mode)) } catch { vectorHash = '(error)' }
+  const res = runRtlCsDbGlMultiDim([{ rows, cols, mode, runs: list }], rtlDir)
+  const r = res.runs[0]
+  if (!r) {
     return {
-      ran: true, passed: true, output: sim.trim(), blocker: null, failureKind: null,
-      runsAttempted: runs.length, rowComparisons: reportedRows, vectorHash, glNetlistHash,
-      synthScriptHash, overlapCycles,
+      ran: false, passed: false, output: '', failureKind: 'invalid-input',
+      blocker: `rejected before execution: ${res.rejectedDims.map(d => d.reason).join('; ') || 'no valid configuration'}`,
+      runsAttempted: list.length, rowComparisons: 0, vectorHash, glNetlistHash: '',
+      synthScriptHash: rows > 0 && cols > 0 ? sha256Text(buildCsDbGlSynthScript(rows, cols, sat)) : '(invalid)',
+      overlapCycles: 0, synthParams: { ROWS: rows, COLS: cols, SATURATE: sat }, compiledNetlistHash: '', tbParams: '', validationReasons: [],
     }
-  } finally {
-    try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+  return {
+    ran: r.ran, passed: r.passed, output: r.simLog, blocker: r.blocker, failureKind: r.failureKind,
+    runsAttempted: r.runsAttempted, rowComparisons: Math.max(0, r.rowComparisons), vectorHash: r.vectorHash,
+    glNetlistHash: r.glNetlistHash, synthScriptHash: r.synthScriptHash, overlapCycles: Math.max(0, r.overlapCycles),
+    synthParams: r.synthParams, compiledNetlistHash: r.compiledNetlistHash, tbParams: r.tbParams,
+    validationReasons: r.validationReasons,
   }
 }
 
@@ -1944,9 +1874,10 @@ export function reproduceCsDbGlSynthEvidence(
 // ── CP-088: hardware acceptance (derived, never assigned) ───────────────────
 
 export type HwSectionName = 'multiDimRtl' | 'csDbMultiDimRtl' | 'csDbGlMultiDim' | 'csDbGlSynth'
+  | 'csDbTraceRtl' | 'csDbTraceGl' | 'overflowRtl'
 
 export interface HardwareAcceptance {
-  /** TRUE only when all four sections PASSED on the full manifest and every GL netlist is bound. */
+  /** TRUE only when every required section PASSED on the full manifest and every GL netlist is bound. */
   accepted: boolean
   manifestVersion: string
   requiredConfigs: string[]
@@ -1958,6 +1889,17 @@ export interface HardwareAcceptance {
   netlistBinding: Array<{
     key: string; synthNetlistHash: string; glNetlistHash: string; compiledNetlistHash: string; bound: boolean
   }>
+  /** CP-089: the GL trace replayed the same netlist bytes as the GL equivalence evidence. */
+  traceNetlistBinding: Array<{ key: string; glNetlistHash: string; traceNetlistHash: string; bound: boolean }>
+  /** CP-089: extended evidence (reported, not required). */
+  extended: { overflowGl: { status: HwAggregateStatus; note: string } }
+  /**
+   * CP-089: RTL design hazards exercised by the SW model and reproduced cycle-exactly by the RTL.
+   * Acceptance means software, RTL and netlist AGREE; it does not mean the design is hazard-free.
+   */
+  designFindings: Array<{ kind: string; configs: string[]; description: string }>
+  /** CP-089: FPGA implementation must not start while design findings are open. */
+  fpgaReadiness: { ready: boolean; reasons: string[] }
   blockers: string[]
 }
 
@@ -1967,6 +1909,10 @@ export function evaluateHardwareAcceptance(e: {
   csDbMultiDimRtlEvidence: CsDbMultiDimRtlResult
   csDbGlMultiDimEvidence: CsDbGlMultiDimResult
   csDbGlSynthEvidence: CsDbGlSynthResult
+  csDbTraceRtlEvidence?: CsDbTraceResult
+  csDbTraceGlEvidence?: CsDbTraceResult
+  overflowRtlEvidence?: CsDbOverflowResult
+  overflowGlEvidence?: CsDbOverflowResult
 }): HardwareAcceptance {
   const blockers: string[] = []
   for (const r of verifyManifestIntegrity()) blockers.push(`manifest: ${r}`)
@@ -1981,11 +1927,30 @@ export function evaluateHardwareAcceptance(e: {
     return { status: a.status, scope: a.scope, executedCount: a.executedCount, passedCount: a.passedCount, missingConfigs: a.missingConfigs }
   }
   const sections = {
-    multiDimRtl: derive('multiDimRtl', e.multiDimRtlEvidence, vecRunInconsistencies),
-    csDbMultiDimRtl: derive('csDbMultiDimRtl', e.csDbMultiDimRtlEvidence, vecRunInconsistencies),
-    csDbGlMultiDim: derive('csDbGlMultiDim', e.csDbGlMultiDimEvidence, glRunInconsistencies),
+    multiDimRtl: derive('multiDimRtl', e.multiDimRtlEvidence, vecAcceptanceInconsistencies),
+    csDbMultiDimRtl: derive('csDbMultiDimRtl', e.csDbMultiDimRtlEvidence, vecAcceptanceInconsistencies),
+    csDbGlMultiDim: derive('csDbGlMultiDim', e.csDbGlMultiDimEvidence, (r: any) => [...glRunInconsistencies(r), ...vecAcceptanceInconsistencies(r).filter(x => !vecRunInconsistencies(r).includes(x))]),
     csDbGlSynth: derive('csDbGlSynth', e.csDbGlSynthEvidence, synthRunInconsistencies),
+    csDbTraceRtl: derive('csDbTraceRtl', e.csDbTraceRtlEvidence ?? { runs: [], rejectedDims: [] }, traceRunInconsistencies),
+    csDbTraceGl: derive('csDbTraceGl', e.csDbTraceGlEvidence ?? { runs: [], rejectedDims: [] }, traceRunInconsistencies),
+    overflowRtl: (() => {
+      const runs = e.overflowRtlEvidence?.runs ?? []
+      const a = aggregateOverflow(runs, CSDB_OVERFLOW_RUNS)
+      const missingConfigs = a.missingModes.map(m => `${CSDB_OVERFLOW_SHAPE.rows}x${CSDB_OVERFLOW_SHAPE.cols}x${m}`)
+      if (e.overflowRtlEvidence && e.overflowRtlEvidence.level !== 'rtl') blockers.push('overflowRtl: section level is not rtl')
+      if (a.status !== 'PASSED') {
+        const first = runs.find(r => !r.passed)?.blocker
+        blockers.push(`overflowRtl: ${a.status} (${runs.filter(r => r.passed).length}/${CSDB_OVERFLOW_REQUIRED_MODES.length} modes passed` +
+          `${missingConfigs.length ? `; missing ${missingConfigs.join(', ')}` : ''}${first ? `; first blocker: ${String(first).slice(0, 200)}` : ''})`)
+      }
+      return { status: a.status, scope: (a.status === 'PASSED' ? 'acceptance' : 'diagnostic') as HwScope,
+        executedCount: runs.filter(r => r.ran).length, passedCount: runs.filter(r => r.ran && r.passed).length, missingConfigs }
+    })(),
   }
+  if (e.csDbTraceRtlEvidence && e.csDbTraceRtlEvidence.level !== 'rtl') blockers.push('csDbTraceRtl: section level is not rtl')
+  if (e.csDbTraceGlEvidence && e.csDbTraceGlEvidence.level !== 'gl') blockers.push('csDbTraceGl: section level is not gl')
+  for (const r of e.csDbTraceRtlEvidence?.runs ?? []) if (r.level !== 'rtl') blockers.push(`csDbTraceRtl: run ${hwConfigKey(r)} is not an RTL run`)
+  for (const r of e.csDbTraceGlEvidence?.runs ?? []) if (r.level !== 'gl') blockers.push(`csDbTraceGl: run ${hwConfigKey(r)} is not a gate-level run`)
   const netlistBinding = HW_REQUIRED_KEYS.map(key => {
     const s = (e.csDbGlSynthEvidence?.runs ?? []).find(r => hwConfigKey(r) === key)
     const g = (e.csDbGlMultiDimEvidence?.runs ?? []).find(r => hwConfigKey(r) === key)
@@ -1997,10 +1962,28 @@ export function evaluateHardwareAcceptance(e: {
   })
   const unbound = netlistBinding.filter(b => !b.bound).map(b => b.key)
   if (unbound.length > 0) blockers.push(`GL netlist binding not established for: ${unbound.join(', ')}`)
+  const traceNetlistBinding = HW_REQUIRED_KEYS.map(key => {
+    const g = (e.csDbGlMultiDimEvidence?.runs ?? []).find(r => hwConfigKey(r) === key)
+    const t = (e.csDbTraceGlEvidence?.runs ?? []).find(r => hwConfigKey(r) === key)
+    const glNetlistHash = g?.passed ? g.glNetlistHash : ''
+    const traceNetlistHash = t?.passed ? t.gl.compiledNetlistHash : ''
+    return { key, glNetlistHash, traceNetlistHash, bound: glNetlistHash !== '' && glNetlistHash === traceNetlistHash }
+  })
+  const traceUnbound = traceNetlistBinding.filter(b => !b.bound).map(b => b.key)
+  if (traceUnbound.length > 0) blockers.push(`GL trace netlist binding not established for: ${traceUnbound.join(', ')}`)
+  const ext = e.overflowGlEvidence
+  const extended = {
+    overflowGl: { status: aggregateOverflow(ext?.runs ?? [], CSDB_OVERFLOW_RUNS).status, note: ext?.note ?? 'not present' },
+  }
   const accepted = blockers.length === 0 && Object.values(sections).every(s => s.status === 'PASSED')
+  const designFindings = deriveDesignFindings(e.csDbTraceRtlEvidence)
+  const fpgaReasons: string[] = []
+  if (!accepted) fpgaReasons.push('hardware evidence is not accepted')
+  for (const f of designFindings) fpgaReasons.push(`open design finding ${f.kind} (${f.configs.length} configs)`)
   return {
     accepted, manifestVersion: HW_MANIFEST_VERSION, requiredConfigs: [...HW_REQUIRED_KEYS],
-    sections, netlistBinding, blockers,
+    sections, netlistBinding, traceNetlistBinding, extended, designFindings,
+    fpgaReadiness: { ready: fpgaReasons.length === 0, reasons: fpgaReasons }, blockers,
   }
 }
 
@@ -2615,6 +2598,11 @@ export interface DoubleBufVecRtlResult {
   rowComparisons: number
   vectorHash: string
   tbSourceHash: string
+  /** CP-089: compile-time parameters actually used. */
+  params?: { ROWS: number; COLS: number; SATURATE: 0 | 1 }
+  tbParams?: string
+  rowResults?: RowResult[]
+  validationReasons?: string[]
 }
 
 // ── CP-073: DoubleBufVecRtlResultV2 ──────────────────────────────────────────────────────────────────────
@@ -2793,7 +2781,34 @@ function vecRunInconsistencies(r: VecSimRunRecord): string[] {
   if (Array.isArray(r.validationReasons) && r.validationReasons.length > 0) out.push('passed despite validation reasons')
   if (!r.params || r.params.ROWS !== r.rows || r.params.COLS !== r.cols || r.params.SATURATE !== (r.mode === 'saturate' ? 1 : 0))
     out.push('params do not match the declared configuration')
-  if (!r.simLog) out.push('passed without a preserved simulator log')
+  if (!r.simLog) { out.push('passed without a preserved simulator log'); return out }
+  // CP-089: every stored measurement must derive from the preserved log (tampering with a value
+  // and recomputing fingerprints is detected without re-running the simulator).
+  const grid: Array<Array<{ acc: number; ovf: number }>> = Array.from({ length: Math.max(0, r.runsAttempted | 0) },
+    () => Array.from({ length: rows }, () => ({ acc: NaN, ovf: NaN })))
+  for (const rr of Array.isArray(r.rowResults) ? r.rowResults : [])
+    if (grid[rr.run] && grid[rr.run][rr.row]) grid[rr.run][rr.row] = { acc: rr.acc, ovf: rr.ovf }
+  const v = verifyVecTbOutput(r.simLog, { rows, cols: r.cols, saturate: r.mode === 'saturate' ? 1 : 0, expected: grid })
+  if (!v.ok) out.push(`preserved simulator log does not verify against the stored row results: ${v.reasons.slice(0, 2).join('; ')}`)
+  const derived: Array<[string, unknown, unknown]> = [
+    ['rowResults', v.rowResults, r.rowResults], ['runTiming', v.runTiming, r.runTiming],
+    ['clockEdges', v.clockEdges, r.clockEdges], ['freeCyc', v.freeCyc, r.freeCyc],
+    ['overlapCycles', v.overlapCycles, r.overlapCycles], ['reportedRuns', v.reportedRuns, r.reportedRuns],
+    ['rowComparisons', v.reportedRowComparisons, r.rowComparisons], ['tbParams', v.tbParams, r.tbParams],
+  ]
+  for (const [k, a, b] of derived) if (JSON.stringify(a) !== JSON.stringify(b)) out.push(`${k} does not derive from the preserved simulator log`)
+  return out
+}
+
+/** CP-089: acceptance-only rule — a manifest config must carry the manifest stimulus and its reference results. */
+function vecAcceptanceInconsistencies(r: VecSimRunRecord): string[] {
+  const out = vecRunInconsistencies(r)
+  if (!r.passed || !HW_REQUIRED_KEYS.includes(hwConfigKey(r))) return out
+  const runs = manifestRunsFor(r)
+  if (r.vectorHash !== sha256Text(emitDoubleBufferVectorFile(runs, r.mode))) out.push('vectorHash is not the manifest stimulus')
+  const ref = referenceRowOutputs(runs, r.mode)
+  const bad = (r.rowResults ?? []).filter(x => !ref[x.run] || !ref[x.run][x.row] || ref[x.run][x.row].acc !== x.acc || ref[x.run][x.row].ovf !== x.ovf)
+  if (bad.length > 0 || (r.rowResults ?? []).length !== runs.length * r.rows) out.push('rowResults are not the reference results of the manifest stimulus')
   return out
 }
 
@@ -3129,86 +3144,37 @@ export function runRtlDoubleBufferVectorComparisonV2(
   }
 }
 
-/** CP-072: run the double-buffer SW-vs-RTL vector comparison.
- *  NEVER fabricates a pass. */
+/** CP-072 / CP-089: run the double-buffer SW-vs-RTL vector comparison for ONE configuration.
+ *  CP-089: routed through the parameterized, exactly-verified CP-088 path — the testbench is
+ *  compiled with the runs' own ROWS/COLS and the requested SATURATE (previously the default
+ *  4×4 wrap hardware was used for every request), and every row is checked against the
+ *  independent reference. NEVER fabricates a pass. */
 export function runRtlDoubleBufferVectorComparison(
   runs: Array<{ name: string; W: number[][]; x: number[] }>,
   mode: 'wrap' | 'saturate' = 'wrap',
   rtlDir: string = path.join(__dirname, 'rtl'),
 ): DoubleBufVecRtlResult {
-  const runsAttempted = runs.length
+  const list = Array.isArray(runs) ? runs : []
+  const rows = Array.isArray(list[0]?.W) ? list[0].W.length : 0
+  const cols = Array.isArray(list[0]?.x) ? list[0].x.length : 0
   let vectorHash = ''
-  try {
-    const vecText = emitDoubleBufferVectorFile(runs, mode)
-    vectorHash = crypto.createHash('sha256').update(vecText).digest('hex')
-  } catch { vectorHash = '(error)' }
-  const tbPath = path.join(rtlDir, 'double_buffer_vec_tb.sv')
-  let tbSourceHash = '(not found)'
-  try { tbSourceHash = crypto.createHash('sha256').update(fs.readFileSync(tbPath, 'utf8')).digest('hex') } catch { /* best effort */ }
-  const noSim: DoubleBufVecRtlResult = {
-    ran: false, passed: false, output: '', blocker: '', failureKind: 'toolchain-missing',
-    runsAttempted, rowComparisons: 0, vectorHash, tbSourceHash,
-  }
-  const tc = probeRtlToolchain()
-  if (!tc.simulatorAvailable) return { ...noSim, blocker: tc.blockerMessage }
-  const rtlEnv = buildRtlEnv()
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-dblbuf-vec-'))
-  try {
-    const vecText = emitDoubleBufferVectorFile(runs, mode)
-    const vecPath = path.join(tmp, 'double_buffer_vectors.txt')
-    fs.writeFileSync(vecPath, vecText)
-    const outBin = path.join(tmp, 'double_buffer_vec_tb.vvp')
-    const srcFiles = [
-      'goga_mac.sv', 'goga_mac_array.sv', 'goga_weight_buffer.sv',
-      'goga_activation_buffer.sv', 'goga_mac_controller.sv',
-      'goga_mac_output.sv', 'goga_accelerator.sv',
-      'goga_double_buffer_accelerator.sv', 'double_buffer_vec_tb.sv',
-    ].map(f => path.join(rtlDir, f))
-    try {
-      execFileSync('iverilog', ['-g2012', '-o', outBin, ...srcFiles],
-        { encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
-    } catch (err) {
-      return { ...noSim, failureKind: 'compile-error',
-        blocker: `RTL double-buffer vec compile failed: ${err instanceof Error ? err.message : String(err)}`,
-        vectorHash, tbSourceHash }
-    }
-    let sim: string
-    try {
-      sim = execFileSync('vvp', [outBin, `+vectors=${vecPath}`],
-        { encoding: 'utf8', timeout: 300_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
-    } catch (err: any) {
-      return { ...noSim, failureKind: 'runtime-error',
-        blocker: `RTL double-buffer vec simulation error: ${err instanceof Error ? err.message : String(err)}`,
-        output: err?.stdout ?? '', vectorHash, tbSourceHash }
-    }
-    const hasFail = /\b(FAIL|MISMATCH|ERROR)\b/i.test(sim)
-    const hasComplete = /DOUBLE_BUFFER_VEC: complete/i.test(sim)
-    const passMatch = sim.match(/PASS:\s*DOUBLE_BUFFER_VEC\s+(\d+)\s+runs,\s*(\d+)\s+row-comparisons/i)
-    if (!passMatch || hasFail || !hasComplete) {
-      return { ...noSim, failureKind: 'runtime-error',
-        blocker: 'RTL double-buffer vec testbench did not report a valid PASS summary',
-        output: sim.trim(), vectorHash, tbSourceHash }
-    }
-    const reportedRuns = Number(passMatch[1])
-    const reportedRows = Number(passMatch[2])
-    if (reportedRuns !== runs.length) {
-      return { ...noSim, failureKind: 'runtime-error',
-        blocker: `RTL double-buffer vec testbench reported ${reportedRuns} runs but expected ${runs.length}`,
-        output: sim.trim(), vectorHash, tbSourceHash }
-    }
-    const rows = runs[0]?.W.length ?? 0
-    const expectedRowComparisons = runs.length * rows
-    if (reportedRows !== expectedRowComparisons) {
-      return { ...noSim, failureKind: 'runtime-error',
-        blocker: `RTL double-buffer vec testbench reported ${reportedRows} row-comparisons but expected ${expectedRowComparisons}`,
-        output: sim.trim(), vectorHash, tbSourceHash }
-    }
+  try { vectorHash = sha256Text(emitDoubleBufferVectorFile(list, mode)) } catch { vectorHash = '(error)' }
+  const tbSourceHash = fileHash(path.join(rtlDir, 'double_buffer_vec_tb.sv'))
+  const res = runVecRtlMultiDim([{ rows, cols, mode, runs: list }], rtlDir)
+  const r = res.runs[0]
+  if (!r) {
     return {
-      ran: true, passed: true, output: sim.trim(), blocker: null, failureKind: null,
-      runsAttempted, rowComparisons: reportedRows, vectorHash, tbSourceHash,
+      ran: false, passed: false, output: '', failureKind: 'invalid-input',
+      blocker: `rejected before execution: ${res.rejectedDims.map(d => d.reason).join('; ') || 'no valid configuration'}`,
+      runsAttempted: list.length, rowComparisons: 0, vectorHash, tbSourceHash,
+      params: { ROWS: rows, COLS: cols, SATURATE: mode === 'saturate' ? 1 : 0 }, tbParams: '', rowResults: [], validationReasons: [],
     }
-  } finally {
-    try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+  return {
+    ran: r.ran, passed: r.passed, output: r.simLog, blocker: r.blocker, failureKind: r.failureKind,
+    runsAttempted: r.runsAttempted, rowComparisons: Math.max(0, r.rowComparisons), vectorHash: r.vectorHash,
+    tbSourceHash: r.tbSourceHash, params: r.params, tbParams: r.tbParams, rowResults: r.rowResults,
+    validationReasons: r.validationReasons,
   }
 }
 
@@ -3381,6 +3347,8 @@ function newId(given?: string): string {
 export function buildHardwareEvidence(opts: {
   id?: string; at?: string; vectors?: ComparisonVectorOptions; runSimulation?: boolean; rtlDir?: string
   acceleratorMode?: 'wrap' | 'saturate'
+  /** CP-089: also run the (slow, ~2 min per mode) gate-level overflow check. */
+  glOverflow?: boolean
 } = {}): HardwareEvidence {
   if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at))) throw new Error(`invalid timestamp "${opts.at}"`)
   const vectorOptions: Required<ComparisonVectorOptions> = {
@@ -3838,7 +3806,9 @@ export function buildHardwareEvidence(opts: {
             blocker: (toolchain.synthesisAvailable && toolchain.simulatorAvailable) ? 'runSimulation not requested' : toolchain.blockerMessage,
             failureKind: (toolchain.synthesisAvailable && toolchain.simulatorAvailable) ? null : 'toolchain-missing',
             runsAttempted: csDbRuns.length, rowComparisons: 0, vectorHash,
-            glNetlistHash: '', synthScriptHash: fileHash(path.join(rtlDir, 'synth_goga_double_buffer_gl.ys')),
+            glNetlistHash: '',
+            synthScriptHash: sha256Text(buildCsDbGlSynthScript(
+              csDbRuns[0]?.W.length ?? 4, csDbRuns[0]?.x.length ?? 4, acceleratorMode === 'saturate' ? 1 : 0)),
             overlapCycles: 0,
           } as CsDbGlResult
         })(),
@@ -3848,6 +3818,12 @@ export function buildHardwareEvidence(opts: {
     csDbGlSynthEvidence: opts.runSimulation
       ? runRtlCsDbGlSynth(HW_REQUIRED_CONFIGS.map(c => ({ rows: c.rows, cols: c.cols, mode: c.mode })), rtlDir)
       : notRunGlSynthResult(),
+    csDbTraceRtlEvidence: opts.runSimulation ? runCsDbTraceVerification('rtl', HW_REQUIRED_CONFIGS, rtlDir) : notRunTraceResult('rtl'),
+    csDbTraceGlEvidence: opts.runSimulation ? runCsDbTraceVerification('gl', HW_REQUIRED_CONFIGS, rtlDir) : notRunTraceResult('gl'),
+    overflowRtlEvidence: opts.runSimulation ? runCsDbOverflowVerification('rtl', CSDB_OVERFLOW_REQUIRED_MODES, rtlDir) : notRunOverflowResult('rtl'),
+    overflowGlEvidence: opts.runSimulation && opts.glOverflow
+      ? runCsDbOverflowVerification('gl', CSDB_OVERFLOW_REQUIRED_MODES, rtlDir)
+      : notRunOverflowResult('gl', 'gate-level overflow not requested (extended evidence; pass glOverflow: true)'),
     hardwareAcceptance: undefined as unknown as HardwareAcceptance,
     fingerprint: '',
   }
@@ -4287,6 +4263,11 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     csDbGlMultiDimFingerprint: computeCsDbGlMultiDimFingerprint(e.csDbGlMultiDimEvidence),
     // CP-083/CP-088: bind CsDb GL synthesis evidence.
     csDbGlSynthFingerprint: computeCsDbGlSynthFingerprint(e.csDbGlSynthEvidence),
+    // CP-089: bind trace and overflow evidence.
+    csDbTraceRtlFingerprint: e.csDbTraceRtlEvidence ? computeCsDbTraceFingerprint(e.csDbTraceRtlEvidence) : null,
+    csDbTraceGlFingerprint: e.csDbTraceGlEvidence ? computeCsDbTraceFingerprint(e.csDbTraceGlEvidence) : null,
+    overflowRtlFingerprint: e.overflowRtlEvidence ? computeCsDbOverflowFingerprint(e.overflowRtlEvidence) : null,
+    overflowGlFingerprint: e.overflowGlEvidence ? computeCsDbOverflowFingerprint(e.overflowGlEvidence) : null,
     // CP-088: bind the derived hardware acceptance.
     hardwareAcceptance: e.hardwareAcceptance ?? null,
   })
@@ -4294,8 +4275,18 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
 
 /** CP-040 P2: reproduce validates both scalar and array evidence independently.
  *  Re-runs verifyMacArray from the stored arrayCaseConfig and checks the nested fingerprint. */
-export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: boolean; reasons: string[] } {
+export function reproduceHardwareEvidence(
+  e: HardwareEvidence,
+  opts: { rtlDir?: string } = {},
+): { reproducible: boolean; reasons: string[] } {
   const reasons: string[] = []
+  // CP-089: reproduction always runs against an explicit RTL source tree. A packaged build must
+  // ship the rtl/ assets (scripts/copy-rtl-assets.js) or the caller passes opts.rtlDir.
+  const rtlDir = opts.rtlDir ?? path.join(__dirname, 'rtl')
+  const missingRtl = CP089_REQUIRED_RTL_FILES.filter(f => !fs.existsSync(path.join(rtlDir, f)))
+  if (missingRtl.length > 0)
+    reasons.push(`RTL sources not found under ${rtlDir} (${missingRtl.length} of ${CP089_REQUIRED_RTL_FILES.length} missing, e.g. ${missingRtl[0]}) — ` +
+      'a packaged build must ship the rtl/ assets, or pass opts.rtlDir')
 
   // Scalar SW equivalence.
   const ops = standardComparisonVectors(e.vectorOptions)
@@ -4464,7 +4455,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
         rows: e.arrayCaseConfig.rows, cols: e.arrayCaseConfig.cols,
         randomCount: e.arrayCaseConfig.randomCount, seed: e.arrayCaseConfig.seed,
       }),
-      e.acceleratorMode ?? 'wrap',
+      e.acceleratorMode ?? 'wrap', rtlDir,
     )
     if (e.acceleratorRtlEvidence.ran) {
       // Evidence was built with simulation: exact comparison catches tampered ran/passed
@@ -4508,7 +4499,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
   // CP-061/CP-063: verify accRetainRtlEvidence — fabrication guard only.
   try {
     if (e.accRetainRtlEvidence.ran) {
-      const freshRetain = runRtlAccRetainComparison()
+      const freshRetain = runRtlAccRetainComparison(rtlDir)
       if (freshRetain.ran !== e.accRetainRtlEvidence.ran)
         reasons.push('accRetainRtlEvidence.ran does not reproduce — evidence was altered after recording')
       if (freshRetain.passed !== e.accRetainRtlEvidence.passed)
@@ -4526,7 +4517,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
   // CP-062/CP-063: verify accRetainScenIIEvidence — fabrication guard only.
   try {
     if (e.accRetainScenIIEvidence.ran) {
-      const freshII = runRtlAccRetainScenIIComparison()
+      const freshII = runRtlAccRetainScenIIComparison(rtlDir)
       if (freshII.ran !== e.accRetainScenIIEvidence.ran)
         reasons.push('accRetainScenIIEvidence.ran does not reproduce — evidence was altered after recording')
       if (freshII.passed !== e.accRetainScenIIEvidence.passed)
@@ -4544,7 +4535,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
   // CP-065: verify tileDispatchRtlEvidence — fabrication guard.
   try {
     if (e.tileDispatchRtlEvidence.ran) {
-      const freshTd = runRtlTileDispatchComparison()
+      const freshTd = runRtlTileDispatchComparison(rtlDir)
       if (freshTd.ran !== e.tileDispatchRtlEvidence.ran)
         reasons.push('tileDispatchRtlEvidence.ran does not reproduce — evidence was altered after recording')
       if (freshTd.passed !== e.tileDispatchRtlEvidence.passed)
@@ -4562,7 +4553,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
   // CP-068: verify tileDispatchV2RtlEvidence — fabrication guard.
   try {
     if (e.tileDispatchV2RtlEvidence.ran) {
-      const freshV2 = runRtlTileDispatchV2Comparison()
+      const freshV2 = runRtlTileDispatchV2Comparison(rtlDir)
       if (freshV2.ran !== e.tileDispatchV2RtlEvidence.ran)
         reasons.push('tileDispatchV2RtlEvidence.ran does not reproduce — evidence was altered after recording')
       if (freshV2.passed !== e.tileDispatchV2RtlEvidence.passed)
@@ -4580,7 +4571,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
   // CP-067: verify acceleratorSynthEvidence — fabrication guard + extended field check.
   try {
     if (e.acceleratorSynthEvidence.ran) {
-      const freshAccSynth = runYosysAcceleratorSynthesis(0)
+      const freshAccSynth = runYosysAcceleratorSynthesis(0, rtlDir)
       if (freshAccSynth.ran !== e.acceleratorSynthEvidence.ran)
         reasons.push('acceleratorSynthEvidence.ran does not reproduce — evidence was altered after recording')
       if (freshAccSynth.passed !== e.acceleratorSynthEvidence.passed)
@@ -4604,7 +4595,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
   // CP-067: verify acceleratorSynthSatEvidence — fabrication guard + extended field check.
   try {
     if (e.acceleratorSynthSatEvidence.ran) {
-      const freshAccSynthSat = runYosysAcceleratorSynthesis(1)
+      const freshAccSynthSat = runYosysAcceleratorSynthesis(1, rtlDir)
       if (freshAccSynthSat.ran !== e.acceleratorSynthSatEvidence.ran)
         reasons.push('acceleratorSynthSatEvidence.ran does not reproduce — evidence was altered after recording')
       if (freshAccSynthSat.passed !== e.acceleratorSynthSatEvidence.passed)
@@ -4628,7 +4619,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
   // CP-066: verify tileDispatchSynthEvidence — fabrication guard + extended field check.
   try {
     if (e.tileDispatchSynthEvidence.ran) {
-      const freshSynth = runYosysTileDispatchSynthesis()
+      const freshSynth = runYosysTileDispatchSynthesis(rtlDir)
       if (freshSynth.ran !== e.tileDispatchSynthEvidence.ran)
         reasons.push('tileDispatchSynthEvidence.ran does not reproduce — evidence was altered after recording')
       if (freshSynth.passed !== e.tileDispatchSynthEvidence.passed)
@@ -4750,7 +4741,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
   // CP-070: verify doubleBufRtlEvidence and doubleBufSynthEvidence -- fabrication guard.
   try {
     if (e.doubleBufRtlEvidence.ran) {
-      const freshDb = runRtlDoubleBufComparison()
+      const freshDb = runRtlDoubleBufComparison(rtlDir)
       if (freshDb.ran !== e.doubleBufRtlEvidence.ran)
         reasons.push('doubleBufRtlEvidence.ran does not reproduce -- evidence was altered after recording')
       if (freshDb.passed !== e.doubleBufRtlEvidence.passed)
@@ -4766,7 +4757,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
   }
   try {
     if (e.doubleBufSynthEvidence.ran) {
-      const freshDbS = runYosysDoubleBufSynthesis()
+      const freshDbS = runYosysDoubleBufSynthesis(rtlDir)
       if (freshDbS.ran !== e.doubleBufSynthEvidence.ran)
         reasons.push('doubleBufSynthEvidence.ran does not reproduce -- evidence was altered after recording')
       if (freshDbS.passed !== e.doubleBufSynthEvidence.passed)
@@ -4790,7 +4781,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
           rows: e.arrayCaseConfig.rows, cols: e.arrayCaseConfig.cols,
           randomCount: e.arrayCaseConfig.randomCount, seed: e.arrayCaseConfig.seed,
         }).map(c => ({ name: c.name, W: c.W, x: c.x })),
-        e.acceleratorMode ?? 'wrap',
+        e.acceleratorMode ?? 'wrap', rtlDir,
       )
       if (freshVec.ran !== e.doubleBufVecRtlEvidence.ran)
         reasons.push('doubleBufVecRtlEvidence.ran does not reproduce -- evidence was altered after recording')
@@ -4828,7 +4819,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
           rows: e.arrayCaseConfig.rows, cols: e.arrayCaseConfig.cols,
           randomCount: e.arrayCaseConfig.randomCount, seed: e.arrayCaseConfig.seed,
         }).map(c => ({ name: c.name, W: c.W, x: c.x })),
-        e.acceleratorMode ?? 'wrap',
+        e.acceleratorMode ?? 'wrap', rtlDir,
       )
       if (freshV2.ran !== e.doubleBufVecRtlV2Evidence.ran)
         reasons.push('doubleBufVecRtlV2Evidence.ran does not reproduce -- evidence was altered after recording')
@@ -4847,7 +4838,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
   // CP-076/CP-088: verify multiDimRtlEvidence — derived aggregate + manifest re-execution.
   try {
     reasons.push(...reproduceMultiDimSection('multiDimRtlEvidence', e.multiDimRtlEvidence,
-      vecRunInconsistencies, () => runRtlDoubleBufferMultiDim(manifestConfigsWithRuns()),
+      vecRunInconsistencies, () => runRtlDoubleBufferMultiDim(manifestConfigsWithRuns(), rtlDir),
       computeMultiDimRtlFingerprint, vecRunStable))
   } catch (err) {
     reasons.push(`multiDimRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
@@ -4870,7 +4861,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
   // CP-079/CP-088: verify csDbMultiDimRtlEvidence — derived aggregate + manifest re-execution.
   try {
     reasons.push(...reproduceMultiDimSection('csDbMultiDimRtlEvidence', e.csDbMultiDimRtlEvidence,
-      vecRunInconsistencies, () => runRtlCsDbMultiDim(manifestConfigsWithRuns()),
+      vecRunInconsistencies, () => runRtlCsDbMultiDim(manifestConfigsWithRuns(), rtlDir),
       computeMultiDimRtlFingerprint, vecRunStable))
   } catch (err) {
     reasons.push(`csDbMultiDimRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
@@ -4879,7 +4870,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
   // CP-080: verify csDbSynthEvidence — fabrication guard + extended field check.
   try {
     if (e.csDbSynthEvidence.ran) {
-      const freshCsDbSynth = runYosysDoubleBufSynthesis()
+      const freshCsDbSynth = runYosysDoubleBufSynthesis(rtlDir)
       if (freshCsDbSynth.ran !== e.csDbSynthEvidence.ran)
         reasons.push('csDbSynthEvidence.ran does not reproduce — evidence was altered after recording')
       if (freshCsDbSynth.passed !== e.csDbSynthEvidence.passed)
@@ -4908,7 +4899,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
           rows: e.arrayCaseConfig.rows, cols: e.arrayCaseConfig.cols,
           randomCount: e.arrayCaseConfig.randomCount, seed: e.arrayCaseConfig.seed,
         }).map(c => ({ name: c.name, W: c.W, x: c.x })),
-        e.acceleratorMode ?? 'wrap',
+        e.acceleratorMode ?? 'wrap', rtlDir,
       )
       if (freshCsDbGl.ran !== e.csDbGlEvidence.ran)
         reasons.push('csDbGlEvidence.ran does not reproduce — evidence was altered after recording')
@@ -4927,7 +4918,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
   // CP-082/CP-088: verify csDbGlMultiDimEvidence — derived aggregate + manifest re-execution.
   try {
     reasons.push(...reproduceMultiDimSection('csDbGlMultiDimEvidence', e.csDbGlMultiDimEvidence,
-      glRunInconsistencies, () => runRtlCsDbGlMultiDim(manifestConfigsWithRuns()),
+      glRunInconsistencies, () => runRtlCsDbGlMultiDim(manifestConfigsWithRuns(), rtlDir),
       computeCsDbGlMultiDimFingerprint, glRunStable))
   } catch (err) {
     reasons.push(`csDbGlMultiDimEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
@@ -4938,7 +4929,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
   try {
     const gs = e.csDbGlSynthEvidence
     if (gs.anyRan || (gs.runs ?? []).some(r => r.ran)) {
-      const repro = reproduceCsDbGlSynthEvidence(gs)
+      const repro = reproduceCsDbGlSynthEvidence(gs, rtlDir)
       if (!repro.reproducible) for (const r of repro.reasons) reasons.push(`csDbGlSynthEvidence: ${r}`)
     } else {
       const derived = aggregateHwRuns(gs.runs ?? [], gs.rejectedDims ?? [], synthRunInconsistencies)
@@ -4951,6 +4942,16 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     }
   } catch (err) {
     reasons.push(`csDbGlSynthEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  // CP-089: trace and overflow sections — derived verdicts + full re-execution when anything ran.
+  for (const [label, level] of [['csDbTraceRtlEvidence', 'rtl'], ['csDbTraceGlEvidence', 'gl']] as const) {
+    try { reasons.push(...reproduceTraceSection(label, e[label], level, rtlDir)) }
+    catch (err) { reasons.push(`${label} reproduction failed: ${err instanceof Error ? err.message : String(err)}`) }
+  }
+  for (const [label, level] of [['overflowRtlEvidence', 'rtl'], ['overflowGlEvidence', 'gl']] as const) {
+    try { reasons.push(...reproduceOverflowSection(label, e[label], level, rtlDir)) }
+    catch (err) { reasons.push(`${label} reproduction failed: ${err instanceof Error ? err.message : String(err)}`) }
   }
 
   // CP-088: hardware acceptance must be exactly what the stored sections derive.
@@ -4970,7 +4971,7 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
           rows: e.arrayCaseConfig.rows, cols: e.arrayCaseConfig.cols,
           randomCount: e.arrayCaseConfig.randomCount, seed: e.arrayCaseConfig.seed,
         }).map(c => ({ name: c.name, W: c.W, x: c.x })),
-        e.acceleratorMode ?? 'wrap',
+        e.acceleratorMode ?? 'wrap', rtlDir,
       )
       if (freshCsDbVec.ran !== e.csDbVecRtlEvidence.ran)
         reasons.push('csDbVecRtlEvidence.ran does not reproduce -- evidence was altered after recording')
@@ -4993,4 +4994,617 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
   }
 
   return { reproducible: reasons.length === 0, reasons }
+}
+
+// ── CP-089: cycle-exact SW-vs-RTL/GL event traces and genuine INT32 overflow ──────────
+//
+// Trace verification: the register-accurate SW model (csdbcycle.ts) drives every scenario
+// segment closed-loop, records the per-cycle stimulus, and csdb_trace_tb.sv replays it on the
+// RTL (with internal probes) or on the authoritative synthesized netlist (ports only). Every
+// field of every cycle must match. Overflow verification: csdb_overflow_tb.sv retains each
+// bank's accumulators across 33,100 computations so rows genuinely cross INT32_MAX/INT32_MIN.
+// Every verdict is derived from preserved simulator logs; nothing is assigned.
+
+export const CSDB_TRACE_TB_FILE = 'csdb_trace_tb.sv'
+export const CSDB_OVERFLOW_TB_FILE = 'csdb_overflow_tb.sv'
+/** Retained-accumulation runs per overflow check (each bank computes RUNS/2 times). */
+export const CSDB_OVERFLOW_RUNS = 66200
+/** Both arithmetic modes are required (4×4, the only manifest shape with a closed-form crossing in < 2^16 runs). */
+export const CSDB_OVERFLOW_REQUIRED_MODES: ReadonlyArray<'wrap' | 'saturate'> = Object.freeze(['wrap', 'saturate'] as Array<'wrap' | 'saturate'>)
+export const CSDB_OVERFLOW_SHAPE = Object.freeze({ rows: 4, cols: 4 })
+
+/** Every RTL file a CP-089 reproduction needs. */
+export const CP089_REQUIRED_RTL_FILES: ReadonlyArray<string> = Object.freeze([
+  ...CSDB_RTL_SOURCE_FILES, 'double_buffer_vec_tb.sv', CSDB_TRACE_TB_FILE, CSDB_OVERFLOW_TB_FILE,
+])
+
+export type HwLevel = 'rtl' | 'gl'
+
+export interface GlNetlistBinding {
+  netlistHash: string
+  /** Hash of the netlist file re-read immediately before it was compiled for simulation. */
+  compiledNetlistHash: string
+  synthScriptHash: string
+  yosysVersion: string
+  totalCells: number
+  checkPassed: boolean
+}
+
+function emptyGlBinding(): GlNetlistBinding {
+  return { netlistHash: '', compiledNetlistHash: '', synthScriptHash: '', yosysVersion: '', totalCells: 0, checkPassed: false }
+}
+
+/** CP-089: synthesize the authoritative GL netlist (same script as CP-088 GL evidence) into tmp. */
+function synthCsDbGlNetlist(
+  tmp: string, rtlDir: string, rtlEnv: NodeJS.ProcessEnv, rows: number, cols: number, sat: 0 | 1,
+): { netlistPath: string; binding: GlNetlistBinding; error: string | null } {
+  const binding = emptyGlBinding()
+  const script = buildCsDbGlSynthScript(rows, cols, sat)
+  binding.synthScriptHash = sha256Text(script)
+  for (const f of CSDB_RTL_SOURCE_FILES) fs.copyFileSync(path.join(rtlDir, f), path.join(tmp, f))
+  const scriptPath = path.join(tmp, 'synth_gl.ys')
+  fs.writeFileSync(scriptPath, script)
+  const netlistPath = path.join(tmp, 'goga_double_buffer_gl.v')
+  let log: string
+  try {
+    log = execFileSync('yosys', ['-s', scriptPath],
+      { encoding: 'utf8', timeout: 180_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv, cwd: tmp })
+  } catch (err: any) {
+    binding.yosysVersion = extractYosysVersion(String(err?.stdout ?? ''))
+    return { netlistPath, binding, error: `Yosys GL synthesis failed: ${errText(err)}` }
+  }
+  const a = assessYosysSynth(log)
+  binding.yosysVersion = extractYosysVersion(log)
+  binding.totalCells = a.totalCells
+  binding.checkPassed = a.checkPassed
+  binding.netlistHash = fileHash(netlistPath)
+  if (binding.netlistHash === '(not found)') return { netlistPath, binding, error: 'Yosys did not produce a netlist' }
+  if (a.failureReasons.length > 0) return { netlistPath, binding, error: `GL synthesis structural checks failed: ${a.failureReasons.join('; ')}` }
+  return { netlistPath, binding, error: null }
+}
+
+function glBindingInconsistencies(g: GlNetlistBinding | undefined, rows: number, cols: number, mode: string): string[] {
+  const out: string[] = []
+  if (!g) return ['gate-level run has no netlist binding']
+  if (!/^[0-9a-f]{64}$/.test(g.netlistHash ?? '')) out.push('passed without a synthesized netlist hash')
+  if (g.compiledNetlistHash !== g.netlistHash) out.push('simulated netlist hash differs from synthesized netlist hash')
+  if (!g.checkPassed) out.push('passed without a clean structural check')
+  if (!(g.totalCells > 0)) out.push('passed with zero synthesized cells')
+  if (g.synthScriptHash !== sha256Text(buildCsDbGlSynthScript(rows, cols, mode === 'saturate' ? 1 : 0)))
+    out.push('synthScriptHash is not the authoritative GL synthesis script')
+  return out
+}
+
+// ── Trace verification ──────────────────────────────────────────────────────
+
+export interface TraceRunRecord {
+  level: HwLevel
+  rows: number
+  cols: number
+  mode: 'wrap' | 'saturate'
+  ran: boolean
+  passed: boolean
+  blocker: string | null
+  failureKind: RtlSimFailureKind
+  modelVersion: string
+  /** Cycles in the stimulus (= TRACE lines the testbench must print). */
+  cyclesSimulated: number
+  cyclesCompared: number
+  fieldsCompared: number
+  /** -1 until a simulator trace has been compared. */
+  mismatchedCycles: number
+  firstMismatchCycle: number
+  captures: number
+  segments: string[]
+  /** Design hazards the SW model exercised; reproduced by the hardware only if passed. */
+  hazards: string[]
+  modelEvents: TraceEventCounts
+  /** Events counted from the simulator's own trace (null until it ran). */
+  measuredEvents: TraceEventCounts | null
+  stimulusHash: string
+  expectedTraceDigest: string
+  rtlTraceDigest: string
+  tbSourceHash: string
+  depHashes: Record<string, string>
+  params: { ROWS: number; COLS: number; SATURATE: 0 | 1 }
+  gl: GlNetlistBinding
+  tbParams: string
+  validationReasons: string[]
+  /** Raw simulator log — preserved, never part of a fingerprint. */
+  simLog: string
+  simLogHash: string
+}
+
+export interface CsDbTraceResult {
+  level: HwLevel
+  runs: TraceRunRecord[]
+  allPassed: boolean
+  anyRan: boolean
+  rejectedDims: Array<{ rows: number; cols: number; reason: string }>
+  aggregate: HwAggregate
+  manifestVersion: string
+  modelVersion: string
+}
+
+function tracePlanFor(rows: number, cols: number, mode: 'wrap' | 'saturate'): CsDbTracePlan {
+  return buildCsDbTracePlan(rows, cols, mode, manifestRunsFor({ rows, cols }))
+}
+
+/**
+ * CP-089: replay the SW model's closed-loop stimulus on the RTL (level 'rtl', with internal
+ * probes) or on the authoritative synthesized netlist (level 'gl', ports only) and compare
+ * every field of every cycle. allPassed only for the complete manifest. NEVER fabricates a pass.
+ */
+export function runCsDbTraceVerification(
+  level: HwLevel,
+  configs: ReadonlyArray<{ rows: number; cols: number; mode: 'wrap' | 'saturate' }> = HW_REQUIRED_CONFIGS,
+  rtlDir: string = path.join(__dirname, 'rtl'),
+): CsDbTraceResult {
+  if (level !== 'rtl' && level !== 'gl') throw new Error(`runCsDbTraceVerification: level "${String(level)}" is not 'rtl' or 'gl'`)
+  const list = Array.isArray(configs) ? configs : []
+  const screened = screenConfigs(list.map(c => ({ rows: c?.rows, cols: c?.cols, mode: c?.mode })), false)
+  const rejectedDims = [...screened.rejectedDims]
+  if (!Array.isArray(configs)) rejectedDims.push({ rows: NaN, cols: NaN, reason: 'configs is not an array' })
+  const accepted = screened.accepted.filter(c => {
+    if (c.rows >= CSDB_TRACE_MIN_DIM && c.cols >= CSDB_TRACE_MIN_DIM) return true
+    rejectedDims.push({ rows: c.rows, cols: c.cols, reason: `trace verification requires rows and cols >= ${CSDB_TRACE_MIN_DIM}` })
+    return false
+  })
+  const tc = probeRtlToolchain()
+  const rtlEnv = buildRtlEnv()
+  const depHashes: Record<string, string> = {}
+  for (const f of [...CSDB_RTL_SOURCE_FILES, CSDB_TRACE_TB_FILE]) depHashes[f] = fileHash(path.join(rtlDir, f))
+  const toolsOk = tc.simulatorAvailable && (level === 'rtl' || tc.synthesisAvailable)
+  const probes = level === 'rtl'
+  const runs: TraceRunRecord[] = []
+
+  for (const cfg of accepted) {
+    const key = hwConfigKey(cfg)
+    const sat: 0 | 1 = cfg.mode === 'saturate' ? 1 : 0
+    const plan = tracePlanFor(cfg.rows, cfg.cols, cfg.mode)
+    const stim = emitTraceStimulus(cfg.rows, cfg.cols, plan.stimulus)
+    const base: TraceRunRecord = {
+      level, rows: cfg.rows, cols: cfg.cols, mode: cfg.mode, ran: false, passed: false,
+      blocker: toolsOk ? null : (tc.blockerMessage || 'RTL simulation/synthesis toolchain unavailable'),
+      failureKind: toolsOk ? null : 'toolchain-missing',
+      modelVersion: CSDB_CYCLE_MODEL_VERSION, cyclesSimulated: plan.stimulus.length,
+      cyclesCompared: 0, fieldsCompared: 0, mismatchedCycles: -1, firstMismatchCycle: -1,
+      captures: plan.captures.length, segments: plan.segments.map(s => s.segment), hazards: [...plan.hazards],
+      modelEvents: countTraceEvents(plan.trace, plan.stimulus, probes), measuredEvents: null,
+      stimulusHash: sha256Text(stim), expectedTraceDigest: traceDigest(plan, probes), rtlTraceDigest: '',
+      tbSourceHash: depHashes[CSDB_TRACE_TB_FILE], depHashes,
+      params: { ROWS: cfg.rows, COLS: cfg.cols, SATURATE: sat }, gl: emptyGlBinding(),
+      tbParams: '', validationReasons: [], simLog: '', simLogHash: '',
+    }
+    if (!toolsOk) { runs.push(base); continue }
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `goga-trace-${level}-${cfg.rows}x${cfg.cols}-`))
+    try {
+      const ivPre = ['-P', `csdb_trace_tb.ROWS=${cfg.rows}`, '-P', `csdb_trace_tb.COLS=${cfg.cols}`, '-P', `csdb_trace_tb.SATURATE=${sat}`]
+      let srcFiles: string[]
+      if (level === 'gl') {
+        const s = synthCsDbGlNetlist(tmp, rtlDir, rtlEnv, cfg.rows, cfg.cols, sat)
+        base.gl = s.binding
+        if (s.error) { runs.push({ ...base, failureKind: 'runtime-error', blocker: `${s.error} (${key})` }); continue }
+        base.gl = { ...s.binding, compiledNetlistHash: fileHash(s.netlistPath) }
+        if (base.gl.compiledNetlistHash !== base.gl.netlistHash) {
+          runs.push({ ...base, failureKind: 'runtime-error', blocker: `netlist changed between synthesis and simulation for ${key}` })
+          continue
+        }
+        srcFiles = [s.netlistPath, path.join(rtlDir, CSDB_TRACE_TB_FILE)]
+        ivPre.unshift('-DGL_NETLIST')
+      } else {
+        srcFiles = [...CSDB_RTL_SOURCE_FILES, CSDB_TRACE_TB_FILE].map(f => path.join(rtlDir, f))
+      }
+      const stimPath = path.join(tmp, 'stim.txt')
+      fs.writeFileSync(stimPath, stim)
+      const outBin = path.join(tmp, 'trace.vvp')
+      try {
+        execFileSync('iverilog', ['-g2012', ...ivPre, '-o', outBin, ...srcFiles],
+          { encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
+      } catch (err) {
+        runs.push({ ...base, failureKind: 'compile-error', blocker: `trace testbench compile failed ${key}: ${errText(err)}` })
+        continue
+      }
+      let sim: string
+      try {
+        sim = execFileSync('vvp', [outBin, `+stim=${stimPath}`],
+          { encoding: 'utf8', timeout: 300_000, maxBuffer: 1 << 26, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
+      } catch (err: any) {
+        const log = String(err?.stdout ?? '')
+        runs.push({ ...base, ran: true, failureKind: 'runtime-error', blocker: `trace simulation error ${key}: ${errText(err)}`,
+          simLog: log, simLogHash: sha256Text(log) })
+        continue
+      }
+      const log = sim.trim()
+      const v = verifyTraceOutput(log, plan, probes)
+      runs.push({
+        ...base, ran: true, passed: v.ok,
+        blocker: v.ok ? null : `${level.toUpperCase()} trace does not match the SW model for ${key}: ${v.reasons.slice(0, 3).join('; ')}`,
+        failureKind: v.ok ? null : 'runtime-error',
+        cyclesCompared: v.cyclesCompared, fieldsCompared: v.fieldsCompared,
+        mismatchedCycles: v.mismatchedCycles, firstMismatchCycle: v.firstMismatchCycle,
+        measuredEvents: v.measuredEvents, rtlTraceDigest: v.rtlTraceDigest, tbParams: v.tbParams,
+        validationReasons: v.reasons, simLog: log, simLogHash: sha256Text(log),
+      })
+    } catch (err) {
+      runs.push({ ...base, failureKind: 'compile-error', blocker: `trace verification could not be prepared for ${key}: ${errText(err)}` })
+    } finally {
+      try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
+    }
+  }
+  const aggregate = aggregateHwRuns(runs, rejectedDims, traceRunInconsistencies)
+  return { level, runs, allPassed: aggregate.allPassed, anyRan: aggregate.anyRan, rejectedDims, aggregate,
+    manifestVersion: HW_MANIFEST_VERSION, modelVersion: CSDB_CYCLE_MODEL_VERSION }
+}
+
+/** CP-089: every SW-side field re-derives from the deterministic model; every verdict from the preserved log. */
+function traceRunInconsistencies(r: TraceRunRecord): string[] {
+  const out: string[] = []
+  if (r.simLog && r.simLogHash !== sha256Text(r.simLog)) out.push('simLogHash does not match simLog')
+  if (r.level !== 'rtl' && r.level !== 'gl') { out.push(`level=${String(r.level)} is not rtl/gl`); return out }
+  const probes = r.level === 'rtl'
+  let plan: CsDbTracePlan | null = null
+  try { plan = tracePlanFor(r.rows, r.cols, r.mode) } catch (err) { out.push(`SW trace plan cannot be rebuilt: ${errText(err)}`) }
+  if (r.modelVersion !== CSDB_CYCLE_MODEL_VERSION) out.push(`modelVersion=${String(r.modelVersion)} is not ${CSDB_CYCLE_MODEL_VERSION}`)
+  if (plan) {
+    if (r.stimulusHash !== sha256Text(emitTraceStimulus(r.rows, r.cols, plan.stimulus))) out.push('stimulusHash does not derive from the SW model')
+    if (r.expectedTraceDigest !== traceDigest(plan, probes)) out.push('expectedTraceDigest does not derive from the SW model')
+    if (r.cyclesSimulated !== plan.stimulus.length) out.push('cyclesSimulated does not derive from the SW model')
+    if (r.captures !== plan.captures.length) out.push('captures does not derive from the SW model')
+    if (JSON.stringify(r.segments) !== JSON.stringify(plan.segments.map(s => s.segment))) out.push('segments do not derive from the SW model')
+    if (JSON.stringify(r.hazards) !== JSON.stringify(plan.hazards)) out.push('hazards do not derive from the SW model')
+    if (JSON.stringify(r.modelEvents) !== JSON.stringify(countTraceEvents(plan.trace, plan.stimulus, probes))) out.push('modelEvents do not derive from the SW model')
+  }
+  if (!r.passed) return out
+  if (!r.simLog) { out.push('passed without a preserved simulator log'); return out }
+  if (plan) {
+    const v = verifyTraceOutput(r.simLog, plan, probes)
+    if (!v.ok) out.push(`preserved simulator log does not verify: ${v.reasons.slice(0, 2).join('; ')}`)
+    if (v.rtlTraceDigest !== r.rtlTraceDigest) out.push('rtlTraceDigest does not derive from the preserved log')
+    if (v.cyclesCompared !== r.cyclesCompared || v.fieldsCompared !== r.fieldsCompared || v.mismatchedCycles !== r.mismatchedCycles)
+      out.push('comparison counts do not derive from the preserved log')
+    if (JSON.stringify(v.measuredEvents) !== JSON.stringify(r.measuredEvents)) out.push('measuredEvents do not derive from the preserved log')
+    if (v.tbParams !== r.tbParams) out.push('tbParams does not derive from the preserved log')
+  }
+  if (r.rtlTraceDigest !== r.expectedTraceDigest) out.push('hardware trace digest differs from the SW model trace digest')
+  if (r.mismatchedCycles !== 0 || r.cyclesCompared !== r.cyclesSimulated || !(r.cyclesSimulated > 0)) out.push('passed without comparing every cycle')
+  if (Array.isArray(r.validationReasons) && r.validationReasons.length > 0) out.push('passed despite validation reasons')
+  if (!r.params || r.params.ROWS !== r.rows || r.params.COLS !== r.cols || r.params.SATURATE !== (r.mode === 'saturate' ? 1 : 0))
+    out.push('params do not match the declared configuration')
+  if (r.level === 'gl') out.push(...glBindingInconsistencies(r.gl, r.rows, r.cols, r.mode))
+  return out
+}
+
+function traceRunStable(r: TraceRunRecord) {
+  const { simLog: _log, simLogHash: _h, ...rest } = r
+  void _log; void _h
+  return rest
+}
+
+export function notRunTraceResult(level: HwLevel): CsDbTraceResult {
+  const aggregate = aggregateHwRuns([], [])
+  return { level, runs: [], allPassed: false, anyRan: false, rejectedDims: [], aggregate,
+    manifestVersion: HW_MANIFEST_VERSION, modelVersion: CSDB_CYCLE_MODEL_VERSION }
+}
+
+/** CP-089: deterministic fingerprint of a trace section (raw logs excluded). */
+export function computeCsDbTraceFingerprint(res: CsDbTraceResult): string {
+  return exactHash({
+    level: res?.level, manifestVersion: res?.manifestVersion, modelVersion: res?.modelVersion,
+    allPassed: res?.allPassed, anyRan: res?.anyRan, rejectedDims: res?.rejectedDims ?? [],
+    aggregate: res?.aggregate ?? null, runs: (res?.runs ?? []).map(traceRunStable),
+  })
+}
+
+// ── Genuine INT32 overflow ──────────────────────────────────────────────────
+
+export interface OverflowRunRecord {
+  level: HwLevel
+  rows: number
+  cols: number
+  mode: 'wrap' | 'saturate'
+  ran: boolean
+  passed: boolean
+  blocker: string | null
+  failureKind: RtlSimFailureKind
+  /** Retained-accumulation computations (alternating banks). */
+  runs: number
+  predictedCaptures: number
+  printedCompared: number
+  /** First run at which each (bank,row) overflow flag became set (BigInt prediction; -1 = never). */
+  firstOverflowRun: Array<{ bank: 0 | 1; row: number; run: number }>
+  /** Number of (bank,row) accumulators that genuinely crossed the INT32 range. */
+  genuineOverflowRows: number
+  /** saturate: every overflowed accumulator is clamped to INT32_MAX/MIN; wrap: every one wrapped (≠ clamp). */
+  overflowSemanticsVerified: boolean
+  /** The register-accurate SW model produced exactly the BigInt-predicted captures. */
+  swModelAgrees: boolean
+  /** Captures printed by the testbench (first/last 4 runs and every overflow-mask change). */
+  measured: OverflowCapture[]
+  clockEdges: number
+  freeCyc: number
+  vectorHash: string
+  tbSourceHash: string
+  depHashes: Record<string, string>
+  params: { ROWS: number; COLS: number; SATURATE: 0 | 1 }
+  gl: GlNetlistBinding
+  tbParams: string
+  validationReasons: string[]
+  simLog: string
+  simLogHash: string
+}
+
+export interface CsDbOverflowResult {
+  level: HwLevel
+  runs: OverflowRunRecord[]
+  allPassed: boolean
+  anyRan: boolean
+  status: HwAggregateStatus
+  missingModes: string[]
+  inconsistencies: string[]
+  requiredRuns: number
+  note: string
+}
+
+function overflowSemantics(plan: OverflowPlan): { genuine: number; ok: boolean } {
+  let genuine = 0, ok = true
+  for (const f of plan.firstOverflowRun) {
+    if (f.run < 0) continue
+    genuine++
+    const fin = f.bank === 0 ? plan.final.bank0 : plan.final.bank1
+    const acc = fin.acc[f.row]
+    const clamped = acc === 2147483647 || acc === -2147483648
+    if (plan.saturate === 1 ? !clamped : clamped) ok = false
+    if (((fin.ovf >> f.row) & 1) !== 1) ok = false
+  }
+  return { genuine, ok: ok && genuine > 0 }
+}
+
+/**
+ * CP-089: genuine INT32 overflow on the RTL or the authoritative GL netlist. Each mode's
+ * accumulators cross the INT32 range for real (retained accumulation); every printed value is
+ * checked against the BigInt reference and the register-accurate SW model. NEVER fabricates a pass.
+ */
+export function runCsDbOverflowVerification(
+  level: HwLevel,
+  modes: ReadonlyArray<'wrap' | 'saturate'> = CSDB_OVERFLOW_REQUIRED_MODES,
+  rtlDir: string = path.join(__dirname, 'rtl'),
+  nRuns: number = CSDB_OVERFLOW_RUNS,
+): CsDbOverflowResult {
+  if (level !== 'rtl' && level !== 'gl') throw new Error(`runCsDbOverflowVerification: level "${String(level)}" is not 'rtl' or 'gl'`)
+  const tc = probeRtlToolchain()
+  const rtlEnv = buildRtlEnv()
+  const depHashes: Record<string, string> = {}
+  for (const f of [...CSDB_RTL_SOURCE_FILES, CSDB_OVERFLOW_TB_FILE]) depHashes[f] = fileHash(path.join(rtlDir, f))
+  const toolsOk = tc.simulatorAvailable && (level === 'rtl' || tc.synthesisAvailable)
+  const { rows, cols } = CSDB_OVERFLOW_SHAPE
+  const runs: OverflowRunRecord[] = []
+  const seen = new Set<string>()
+  const rejected: string[] = []
+  for (const mode of (Array.isArray(modes) ? modes : [])) {
+    if (mode !== 'wrap' && mode !== 'saturate') { rejected.push(`mode="${String(mode)}" is not 'wrap' or 'saturate'`); continue }
+    if (seen.has(mode)) { rejected.push(`duplicate mode ${mode}`); continue }
+    seen.add(mode)
+    const sat: 0 | 1 = mode === 'saturate' ? 1 : 0
+    const base: OverflowRunRecord = {
+      level, rows, cols, mode, ran: false, passed: false,
+      blocker: toolsOk ? null : (tc.blockerMessage || 'RTL simulation/synthesis toolchain unavailable'),
+      failureKind: toolsOk ? null : 'toolchain-missing',
+      runs: nRuns, predictedCaptures: 0, printedCompared: 0, firstOverflowRun: [], genuineOverflowRows: 0,
+      overflowSemanticsVerified: false, swModelAgrees: false, measured: [], clockEdges: -1, freeCyc: -1,
+      vectorHash: '', tbSourceHash: depHashes[CSDB_OVERFLOW_TB_FILE], depHashes,
+      params: { ROWS: rows, COLS: cols, SATURATE: sat }, gl: emptyGlBinding(),
+      tbParams: '', validationReasons: [], simLog: '', simLogHash: '',
+    }
+    let plan: OverflowPlan
+    try { plan = buildOverflowPlan(mode, nRuns) } catch (err) {
+      runs.push({ ...base, failureKind: 'invalid-input', blocker: `overflow plan rejected: ${errText(err)}` })
+      continue
+    }
+    const sem = overflowSemantics(plan)
+    const vec = emitOverflowVectors(plan)
+    Object.assign(base, {
+      predictedCaptures: plan.printed.length, firstOverflowRun: plan.firstOverflowRun,
+      genuineOverflowRows: sem.genuine, vectorHash: sha256Text(vec),
+    })
+    if (!toolsOk) { runs.push(base); continue }
+    let swModelAgrees = false
+    try { swModelAgrees = JSON.stringify(runOverflowOnCycleModel(plan)) === JSON.stringify(plan.printed) } catch { swModelAgrees = false }
+    base.swModelAgrees = swModelAgrees
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `goga-ovf-${level}-${mode}-`))
+    try {
+      const ivPre = ['-P', `csdb_overflow_tb.ROWS=${rows}`, '-P', `csdb_overflow_tb.COLS=${cols}`, '-P', `csdb_overflow_tb.SATURATE=${sat}`]
+      let srcFiles: string[]
+      if (level === 'gl') {
+        const s = synthCsDbGlNetlist(tmp, rtlDir, rtlEnv, rows, cols, sat)
+        base.gl = s.binding
+        if (s.error) { runs.push({ ...base, failureKind: 'runtime-error', blocker: `${s.error} (overflow ${mode})` }); continue }
+        base.gl = { ...s.binding, compiledNetlistHash: fileHash(s.netlistPath) }
+        if (base.gl.compiledNetlistHash !== base.gl.netlistHash) {
+          runs.push({ ...base, failureKind: 'runtime-error', blocker: `netlist changed between synthesis and simulation (overflow ${mode})` })
+          continue
+        }
+        srcFiles = [s.netlistPath, path.join(rtlDir, CSDB_OVERFLOW_TB_FILE)]
+        ivPre.unshift('-DGL_NETLIST')
+      } else {
+        srcFiles = [...CSDB_RTL_SOURCE_FILES, CSDB_OVERFLOW_TB_FILE].map(f => path.join(rtlDir, f))
+      }
+      const vecPath = path.join(tmp, 'ovf.txt')
+      fs.writeFileSync(vecPath, vec)
+      const outBin = path.join(tmp, 'ovf.vvp')
+      try {
+        execFileSync('iverilog', ['-g2012', ...ivPre, '-o', outBin, ...srcFiles],
+          { encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
+      } catch (err) {
+        runs.push({ ...base, failureKind: 'compile-error', blocker: `overflow testbench compile failed (${mode}): ${errText(err)}` })
+        continue
+      }
+      let sim: string
+      try {
+        sim = execFileSync('vvp', [outBin, `+vectors=${vecPath}`],
+          { encoding: 'utf8', timeout: 900_000, maxBuffer: 1 << 26, stdio: ['ignore', 'pipe', 'pipe'], env: rtlEnv })
+      } catch (err: any) {
+        const log = String(err?.stdout ?? '')
+        runs.push({ ...base, ran: true, failureKind: 'runtime-error', blocker: `overflow simulation error (${mode}): ${errText(err)}`,
+          simLog: log, simLogHash: sha256Text(log) })
+        continue
+      }
+      const log = sim.trim()
+      const v = verifyOverflowOutput(log, plan)
+      const reasons = [...v.reasons]
+      if (!swModelAgrees) reasons.push('register-accurate SW model disagrees with the BigInt overflow reference')
+      if (!sem.ok) reasons.push(`plan does not demonstrate ${mode === 'saturate' ? 'saturation' : 'wrap-around'} of every overflowed accumulator`)
+      const ok = reasons.length === 0
+      runs.push({
+        ...base, ran: true, passed: ok,
+        blocker: ok ? null : `${level.toUpperCase()} overflow (${mode}) failed exact verification: ${reasons.slice(0, 3).join('; ')}`,
+        failureKind: ok ? null : 'runtime-error',
+        printedCompared: v.printedCompared, overflowSemanticsVerified: ok && sem.ok, measured: v.measured,
+        clockEdges: v.clockEdges, freeCyc: v.freeCyc, tbParams: v.tbParams, validationReasons: reasons,
+        simLog: log, simLogHash: sha256Text(log),
+      })
+    } catch (err) {
+      runs.push({ ...base, failureKind: 'compile-error', blocker: `overflow verification could not be prepared (${mode}): ${errText(err)}` })
+    } finally {
+      try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
+    }
+  }
+  const agg = aggregateOverflow(runs, nRuns)
+  if (rejected.length > 0) { agg.inconsistencies.push(...rejected.map(r => `rejected: ${r}`)); agg.status = 'INCONSISTENT'; agg.allPassed = false }
+  return { level, runs, ...agg, requiredRuns: CSDB_OVERFLOW_RUNS, note: '' }
+}
+
+function overflowRunInconsistencies(r: OverflowRunRecord): string[] {
+  const out: string[] = []
+  if (r.simLog && r.simLogHash !== sha256Text(r.simLog)) out.push('simLogHash does not match simLog')
+  if (r.rows !== CSDB_OVERFLOW_SHAPE.rows || r.cols !== CSDB_OVERFLOW_SHAPE.cols) out.push(`shape ${r.rows}x${r.cols} is not ${CSDB_OVERFLOW_SHAPE.rows}x${CSDB_OVERFLOW_SHAPE.cols}`)
+  let plan: OverflowPlan | null = null
+  try { plan = buildOverflowPlan(r.mode, r.runs) } catch (err) { if (r.failureKind !== 'invalid-input') out.push(`overflow plan cannot be rebuilt: ${errText(err)}`) }
+  if (plan) {
+    if (r.predictedCaptures !== plan.printed.length) out.push('predictedCaptures does not derive from the BigInt reference')
+    if (JSON.stringify(r.firstOverflowRun) !== JSON.stringify(plan.firstOverflowRun)) out.push('firstOverflowRun does not derive from the BigInt reference')
+    if (r.genuineOverflowRows !== overflowSemantics(plan).genuine) out.push('genuineOverflowRows does not derive from the BigInt reference')
+    if (r.vectorHash !== sha256Text(emitOverflowVectors(plan))) out.push('vectorHash does not derive from the overflow plan')
+  }
+  if (!r.passed) return out
+  if (!r.simLog) { out.push('passed without a preserved simulator log'); return out }
+  if (plan) {
+    const v = verifyOverflowOutput(r.simLog, plan)
+    if (!v.ok) out.push(`preserved simulator log does not verify: ${v.reasons.slice(0, 2).join('; ')}`)
+    if (JSON.stringify(v.measured) !== JSON.stringify(r.measured)) out.push('measured captures do not derive from the preserved log')
+    if (v.clockEdges !== r.clockEdges || v.freeCyc !== r.freeCyc) out.push('clock measurements do not derive from the preserved log')
+    if (v.printedCompared !== r.printedCompared) out.push('printedCompared does not derive from the preserved log')
+    if (!overflowSemantics(plan).ok) out.push('plan does not demonstrate the claimed overflow semantics')
+  }
+  if (!r.swModelAgrees) out.push('passed although the SW model disagrees with the BigInt reference')
+  if (!r.overflowSemanticsVerified) out.push('passed without verified overflow semantics')
+  if (!(r.genuineOverflowRows > 0)) out.push('passed without any genuine overflow')
+  if (Array.isArray(r.validationReasons) && r.validationReasons.length > 0) out.push('passed despite validation reasons')
+  if (!r.params || r.params.SATURATE !== (r.mode === 'saturate' ? 1 : 0)) out.push('params do not match the declared mode')
+  if (r.level === 'gl') out.push(...glBindingInconsistencies(r.gl, r.rows, r.cols, r.mode))
+  return out
+}
+
+/** CP-089: derive the overflow section verdict from its run records. */
+function aggregateOverflow(runs: ReadonlyArray<OverflowRunRecord>, nRuns: number) {
+  const list = Array.isArray(runs) ? runs : []
+  const inconsistencies: string[] = []
+  const counts = new Map<string, number>()
+  for (const r of list) {
+    counts.set(r.mode, (counts.get(r.mode) ?? 0) + 1)
+    if (r.passed && !r.ran) inconsistencies.push(`${r.mode}: passed=true but ran=false`)
+    if (r.passed && r.blocker !== null) inconsistencies.push(`${r.mode}: passed=true but blocker is set`)
+    if (r.passed && r.failureKind !== null) inconsistencies.push(`${r.mode}: passed=true but failureKind=${r.failureKind}`)
+    if (!r.passed && r.blocker === null) inconsistencies.push(`${r.mode}: passed=false without a blocker`)
+    for (const x of overflowRunInconsistencies(r)) inconsistencies.push(`${r.mode}: ${x}`)
+  }
+  const dups = [...counts].filter(([, n]) => n > 1).map(([m]) => m)
+  const missingModes = CSDB_OVERFLOW_REQUIRED_MODES.filter(m => !counts.has(m))
+  let status: HwAggregateStatus
+  if (list.length === 0) status = 'EMPTY'
+  else if (inconsistencies.length > 0 || dups.length > 0) status = 'INCONSISTENT'
+  else if (list.some(r => (r.ran && !r.passed) || (!r.passed && r.failureKind !== null && r.failureKind !== 'toolchain-missing'))) status = 'FAILED'
+  else if (list.some(r => !r.ran)) status = 'BLOCKED'
+  else if (missingModes.length > 0 || nRuns !== CSDB_OVERFLOW_RUNS || list.some(r => r.runs !== CSDB_OVERFLOW_RUNS)) status = 'INCOMPLETE'
+  else status = 'PASSED'
+  if (dups.length > 0) inconsistencies.push(`duplicate modes: ${dups.join(', ')}`)
+  return { allPassed: status === 'PASSED', anyRan: list.some(r => r.ran), status, missingModes: [...missingModes], inconsistencies }
+}
+
+export function notRunOverflowResult(level: HwLevel, note = ''): CsDbOverflowResult {
+  return { level, runs: [], ...aggregateOverflow([], CSDB_OVERFLOW_RUNS), requiredRuns: CSDB_OVERFLOW_RUNS, note }
+}
+
+function overflowRunStable(r: OverflowRunRecord) {
+  const { simLog: _log, simLogHash: _h, ...rest } = r
+  void _log; void _h
+  return rest
+}
+
+export function computeCsDbOverflowFingerprint(res: CsDbOverflowResult): string {
+  return exactHash({
+    level: res?.level, status: res?.status, allPassed: res?.allPassed, anyRan: res?.anyRan,
+    missingModes: res?.missingModes ?? [], inconsistencies: res?.inconsistencies ?? [],
+    requiredRuns: res?.requiredRuns, note: res?.note ?? '', runs: (res?.runs ?? []).map(overflowRunStable),
+  })
+}
+
+function reproduceTraceSection(label: string, stored: CsDbTraceResult | undefined, level: HwLevel, rtlDir: string): string[] {
+  if (!stored) return [`${label} is missing`]
+  const reasons: string[] = []
+  if (stored.level !== level) reasons.push(`${label}.level=${String(stored.level)} is not ${level}`)
+  if (stored.modelVersion !== CSDB_CYCLE_MODEL_VERSION) reasons.push(`${label}.modelVersion=${String(stored.modelVersion)} is not ${CSDB_CYCLE_MODEL_VERSION}`)
+  reasons.push(...reproduceMultiDimSection(label, stored, traceRunInconsistencies,
+    () => runCsDbTraceVerification(level, HW_REQUIRED_CONFIGS, rtlDir), computeCsDbTraceFingerprint, traceRunStable))
+  return reasons
+}
+
+function reproduceOverflowSection(label: string, stored: CsDbOverflowResult | undefined, level: HwLevel, rtlDir: string): string[] {
+  if (!stored || !Array.isArray(stored.runs)) return [`${label} is malformed or missing`]
+  const reasons: string[] = []
+  if (stored.level !== level) reasons.push(`${label}.level=${String(stored.level)} is not ${level}`)
+  const derived = aggregateOverflow(stored.runs, CSDB_OVERFLOW_RUNS)
+  for (const f of ['allPassed', 'anyRan', 'status', 'missingModes', 'inconsistencies'] as const) {
+    if (JSON.stringify(stored[f]) !== JSON.stringify(derived[f]))
+      reasons.push(`${label}.${f} does not derive from its run records (stored=${JSON.stringify(stored[f])} derived=${JSON.stringify(derived[f])})`)
+  }
+  if (derived.inconsistencies.length > 0) reasons.push(`${label} run records are inconsistent: ${derived.inconsistencies.slice(0, 3).join('; ')}`)
+  if (derived.anyRan) {
+    const fresh = runCsDbOverflowVerification(level, CSDB_OVERFLOW_REQUIRED_MODES, rtlDir)
+    fresh.note = stored.note
+    if (computeCsDbOverflowFingerprint(fresh) !== computeCsDbOverflowFingerprint(stored)) {
+      reasons.push(`${label} does not reproduce on re-execution`)
+      for (const m of CSDB_OVERFLOW_REQUIRED_MODES) {
+        const s = stored.runs.find(r => r.mode === m), f = fresh.runs.find(r => r.mode === m)
+        if (!s || !f) { reasons.push(`${label} ${m}: ${!s ? 'absent from stored evidence' : 'absent from fresh run'}`); continue }
+        const ss = overflowRunStable(s) as Record<string, unknown>, fs2 = overflowRunStable(f) as Record<string, unknown>
+        const diff = Object.keys(fs2).filter(k => JSON.stringify(ss[k]) !== JSON.stringify(fs2[k]))
+        if (diff.length > 0) reasons.push(`${label} ${m}: fields differ on re-execution: ${diff.join(', ')}`)
+      }
+    }
+  }
+  return reasons
+}
+
+/** CP-089: design findings exercised by the SW model AND reproduced cycle-exactly by the RTL. */
+function deriveDesignFindings(trace: CsDbTraceResult | undefined): HardwareAcceptance['designFindings'] {
+  const kinds = new Map<string, { kind: string; configs: string[]; description: string }>()
+  for (const r of trace?.runs ?? []) {
+    if (!r.passed) continue
+    for (const h of r.hazards ?? []) {
+      const m = /:\s*([A-Z-]+) — (.*)$/.exec(h)
+      if (!m) continue
+      const kind = m[1]
+      const entry = kinds.get(kind) ?? { kind, configs: [], description: m[2].replace(/ at cycle \d+/, '') }
+      const key = hwConfigKey(r)
+      if (!entry.configs.includes(key)) entry.configs.push(key)
+      kinds.set(kind, entry)
+    }
+  }
+  return [...kinds.values()]
+}
+
+/** CP-089: copy the RTL assets a packaged build needs (used by scripts/copy-rtl-assets.js and tests). */
+export function listRtlAssetFiles(rtlDir: string = path.join(__dirname, 'rtl')): string[] {
+  return fs.readdirSync(rtlDir).filter(f => /\.(sv|v|ys)$/.test(f)).sort()
 }

@@ -51,7 +51,7 @@ const AT = '2026-12-23T00:00:00.000Z'
 // ── version ─────────────────────────────────────────────────────────────────────
 
 describe('CP-088 version', () => {
-  it('HARDWARE_HARNESS_VERSION is 0.36.0', () => { expect(HARDWARE_HARNESS_VERSION).toBe('0.36.0') })
+  it('HARDWARE_HARNESS_VERSION is 0.37.0', () => { expect(HARDWARE_HARNESS_VERSION).toBe('0.37.0') })
 })
 
 // ── P2: manifest ────────────────────────────────────────────────────────────────
@@ -397,11 +397,17 @@ describe.runIf(BOTH)('CP-088 P4 genuine synthesis + gate-level (full manifest)',
   it('acceptance breaks when one GL netlist hash does not match the synthesis evidence', () => {
     const rtl = runRtlDoubleBufferMultiDim(manifestConfigsWithRuns())
     const sections = { multiDimRtlEvidence: rtl, csDbMultiDimRtlEvidence: rtl, csDbGlMultiDimEvidence: structuredClone(gl), csDbGlSynthEvidence: synth }
-    expect(evaluateHardwareAcceptance(sections).accepted).toBe(true)
+    // CP-089: acceptance now also requires the trace and overflow sections (not supplied here), so
+    // this test checks the four CP-088 sections and the binding directly.
+    const before = evaluateHardwareAcceptance(sections)
+    for (const k of ['multiDimRtl', 'csDbMultiDimRtl', 'csDbGlMultiDim', 'csDbGlSynth'] as const) expect(before.sections[k].status).toBe('PASSED')
+    expect(before.netlistBinding.every(b => b.bound)).toBe(true)
+    expect(before.blockers.some(b => /GL netlist binding/.test(b))).toBe(false)
     sections.csDbGlMultiDimEvidence.runs[4].glNetlistHash = 'b'.repeat(64)
     const a = evaluateHardwareAcceptance(sections)
     expect(a.accepted).toBe(false)
     expect(a.netlistBinding.find(b => b.key === HW_REQUIRED_KEYS[4])!.bound).toBe(false)
+    expect(a.blockers.some(b => /GL netlist binding not established/.test(b))).toBe(true)
   }, 600_000)
   it('synthesis fingerprint excludes the log', () => {
     const t = structuredClone(synth); t.runs[0].synthLog += 'x'; t.runs[0].synthLogHash = sha(t.runs[0].synthLog)
@@ -414,8 +420,9 @@ describe.runIf(BOTH)('CP-088 full hardware evidence acceptance (runSimulation)',
   beforeAll(() => { e = buildHardwareEvidence({ at: AT, runSimulation: true }) }, 1_800_000)
 
   it('all four sections executed all six configs and PASSED', () => {
+    // CP-089 adds csDbTraceRtl/csDbTraceGl (six configs) and overflowRtl (two modes).
     for (const [name, s] of Object.entries(e.hardwareAcceptance.sections))
-      expect({ name, status: s.status, passed: s.passedCount }).toEqual({ name, status: 'PASSED', passed: 6 })
+      expect({ name, status: s.status, passed: s.passedCount }).toEqual({ name, status: 'PASSED', passed: name === 'overflowRtl' ? 2 : 6 })
   })
   it('every GL netlist is bound to the synthesis evidence', () => {
     expect(e.hardwareAcceptance.netlistBinding.every(b => b.bound)).toBe(true)

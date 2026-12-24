@@ -1,5 +1,185 @@
 # W-07 Goga-MAC hardware — engineering acceptance record
 
+## CP-089 — clock-stepped event-trace verification, genuine INT32 overflow, packaged reproduction (harness v0.37.0)
+
+Branch `feature/w07-goga-mac`, built on `c96e77f` (CP-088). No CP-088 evidence was changed or
+removed. The four CP-088 sections, their manifest (`cp088-1`), the testbenches and the DUT are
+unchanged. CP-089 adds three required sections and one extended section.
+
+### Acceptance status on this host
+
+**Accepted, on the CP-088 scope plus cycle-exact trace equivalence and genuine overflow.**
+`buildHardwareEvidence({ runSimulation: true })` returns `hardwareAcceptance.accepted = true` with no
+blockers, and all seven sections are `PASSED`:
+
+- the four CP-088 sections;
+- `csDbTraceRtl` and `csDbTraceGl` (six configs each);
+- `overflowRtl` (wrap and saturate).
+
+The evidence reproduces from the source tree, and also from the compiled `dist/` build with no
+`rtlDir` argument (36.6 s). The toolchain is the same as for CP-088: Icarus Verilog 14.0 (devel) and
+Yosys 0.71+245 (git sha1 db1aa28dd).
+
+**FPGA readiness is `false`.** The new trace verification exposed two RTL design hazards, described
+under "Design findings" below. Acceptance means that the software model, the RTL and the netlist
+*agree*, including on the hazards. It does not mean the design is hazard-free. The hazards must be
+fixed before FPGA implementation, and `hardwareAcceptance.fpgaReadiness` lists them as open items.
+
+### P1 — clock-stepped SW model vs RTL event trace
+
+`maclab/csdbcycle.ts` (`CSDB_CYCLE_MODEL_VERSION = 'cp089-1'`) contains `CsDbCycleModel`, a
+register-accurate model of `goga_double_buffer_accelerator`. It models:
+
+- both banks' controller FSMs, buffers and loaded flags;
+- the column counter (mask 2^clog2(cols)−1) and the MAC accumulate/ovf registers;
+- `output_valid` / `row_acked`, `done_d1` / `ack_all`, and `acc_retain` clear gating;
+- the top-level `switch_ok` / `do_switch` / `active_bank`;
+- asynchronous reset and `free_cyc`.
+
+A closed-loop driver uses the model to generate the stimulus, cycle by cycle, across these
+segments:
+
+| Segment | What it exercises |
+|---|---|
+| `pipelined` | Load-while-compute on the other bank, every manifest tile |
+| `backpressure-delayed-ack` | Aggressive start held through a 6-cycle ack delay |
+| `partial-ack` | Rows acknowledged one at a time |
+| `premature-start-and-reset-writes` | Writes and start asserted during reset; start before the first load completes |
+| `reset-mid-compute` → `post-reset-isolation` | Reset while RUNNING; no state leaks into the next computation |
+| `acc-retain-and-reuse` | `acc_retain=1` across four tiles, restart without reload |
+| `stale-ready-partial-reload` | Start after reloading only part of a bank |
+| `hazard-switch-before-output-valid` | Start in the one cycle after DONE, before `output_valid` registers |
+
+`rtl/csdb_trace_tb.sv` replays that stimulus. It applies inputs at the negedge and samples at
+negedge+1 ns (internal probes) and posedge+1 ns (ports). It prints one `TRACE` line per cycle and
+never prints a verdict. `verifyTraceOutput` compares **every field of every cycle**: active bank,
+load_ready, switch_ok, busy, done, output_valid, ovf, free_cyc and every accumulator. At RTL level it
+also compares both FSM states, both banks' gated write enables, and `do_switch`. It rejects:
+
+- a malformed, missing, duplicated or reordered cycle;
+- any PASS token, and any FAIL/MISMATCH/ERROR token, prefixed ones (`TRACE_ERROR`) included;
+- anything other than exactly one TB_PARAMS line, one summary and one completion marker.
+
+Event counts are measured from the hardware's own trace and must equal the model's counts. Each
+capture is also checked against an independent BigInt functional reference.
+
+| Config | Cycles | Fields compared (RTL) | Captures | Weight wr | Act wr | Bank switches | Compute cycles | Completions | Rows acked | Overlap cycles |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 4×4 wrap / saturate | 332 | 6640 | 24 | 97 | 24 | 28 | 109 | 27 | 100 | 61 |
+| 2×3 wrap / saturate | 287 | 5166 | 24 | 49 | 24 | 28 | 82 | 27 | 50 | 46 |
+| 3×2 wrap / saturate | 270 | 5130 | 24 | 73 | 24 | 28 | 55 | 27 | 75 | 31 |
+
+Mismatched cycles: 0 for all six configs at RTL and at gate level. The gate-level trace uses the
+port fields only, on the authoritative synthesized netlist. Acceptance requires the GL trace's
+compiled netlist hash to equal the CP-088 GL equivalence netlist hash (`traceNetlistBinding`). For
+4×4 wrap that hash is `ce2e9f53…`.
+
+**Mutation check.** With `switch_ok` additionally gated by `!active_done` (the proposed hazard fix,
+applied to a temporary copy of the RTL), the 4×4 trace FAILS with mismatched cycles. The comparison
+is sensitive to the exact control behaviour.
+
+### P2 — genuine INT32 overflow and saturation
+
+No single tile can overflow INT32 (the maximum is 8 × 128 × 128). `rtl/csdb_overflow_tb.sv` holds
+`acc_retain=1`, so each bank accumulates across all of its computations. It runs 66 200 computations
+on a 4×4 configuration, alternating between banks. The input is x = [−128]×4 with rows of ±127/±128,
+so the accumulators genuinely cross INT32_MAX and INT32_MIN.
+
+Overflow is predicted step by step in BigInt, and the register-accurate model must reproduce the
+same printed captures. The testbench prints the first and last 4 runs and every run whose overflow
+mask changed.
+
+| Mode | Runs | Clock edges (= DUT `free_cyc`) | Accumulators crossed | First overflow (bank,row → run) | Final values |
+|---|---|---|---|---|---|
+| wrap | 66 200 | 463 409 | 4 | (1,2)→65534, (0,0)→65535, (1,0)→66052, (0,1)→66053 | wrapped, none equal to a clamp value |
+| saturate | 66 200 | 463 409 | 4 | same runs | 2147483647 and −2147483648 held, sticky ovf |
+
+Each mode simulates in about 6.5 s. **Mutation check:** a MAC that ignores `SATURATE`
+(`acc <= sum`) FAILS the saturate run.
+
+The same test on the gate-level netlist (`overflowGl`) passes for both modes, but takes about 2 min
+per mode. It is therefore **extended, opt-in evidence**: run it with
+`buildHardwareEvidence({ glOverflow: true })` or
+`GOGA_SLOW_HW=1 npx vitest run …/w07-cp089-gl-overflow.slow.test.ts`. It is reported in
+`hardwareAcceptance.extended.overflowGl` and is not required for acceptance.
+
+### P3 — strict evidence validation (CP-088 review items)
+
+- `verifyVecTbOutput` now requires each key line (TB_PARAMS, ROW_RESULT, RUN_TIMING, CLOCK_EDGES,
+  FREE_CYC, OVERLAP_CYCLES, completion) to be well-formed. A malformed duplicate placed beside a
+  valid line is rejected. `ovf` must be 0/1, `acc` must be within INT32, and counts must be 32-bit.
+- Stored measurements are re-derived from the preserved simulator log: rowResults, runTiming,
+  clockEdges, freeCyc, overlapCycles, reportedRuns, rowComparisons and tbParams. Altering one, even
+  consistently, makes the section `INCONSISTENT`.
+- At acceptance, every manifest config must use the manifest vector hash.
+- Error-token detection also matches prefixed tokens (`TRACE_ERROR`, `OVF_ERROR`). `\b` treats `_`
+  as a word character, so the old pattern missed them.
+
+### P4 — legacy runners and packaged reproduction
+
+- `runRtlDoubleBufferVectorComparison` (CP-072) now delegates to the parameterized, exactly
+  verified multi-dimension runner. Previously it always compiled the 4×4 wrap testbench, whatever
+  mode or dimensions were requested.
+- `runRtlCsDbGlComparison` (CP-081) now delegates to the parameterized GL runner. Previously it used
+  a static 4×4 wrap netlist. Both runners return `params`, `tbParams`, `rowResults` and the compiled
+  netlist hash, and reject invalid input as `invalid-input`.
+- `reproduceHardwareEvidence(e, { rtlDir })` threads `rtlDir` into every re-executing runner. It
+  refuses with "RTL sources not found under …" when the tree is incomplete; it never silently skips.
+- `npm run build:main` runs `scripts/copy-rtl-assets.js`, which copies every `rtl/*.{sv,v,ys}` file
+  to `dist/main/main/services/maclab/rtl` and byte-verifies each copy (33 assets).
+
+### Design findings (open; block FPGA implementation)
+
+1. **SWITCH-BEFORE-OUTPUT-VALID.** In the cycle after the active bank enters DONE, `output_valid`
+   has not yet registered, so `switch_ok = 1`. A start in that cycle switches banks and orphans the
+   results. The orphaned bank stays in DONE indefinitely, because ack is routed only to the active
+   bank, and the pipeline deadlocks after one more computation. CP-088 testbenches never started in
+   that window. Proposed fix: `switch_ok = !active_busy && !active_pending && !active_done`.
+2. **STALE-READY.** The weight and activation "loaded" flags are never cleared after a computation.
+   A bank therefore returns IDLE → LOADING → READY on stale data, and a start is accepted after a
+   partial reload, or after no reload. Proposed fix: clear the loaded flags on start, or on DONE.
+
+The DUT was deliberately not changed in CP-089, so that the CP-088 evidence is preserved. Each
+fix changes the cycle behaviour and needs its own checkpoint, re-run of all evidence, and review.
+
+### Regression evidence (P5)
+
+`w07-cp089-regression.test.ts` (18 tests) was run against an unmodified `c96e77f` worktree:
+**15 failed, 3 passed**. Each failure demonstrates a defect:
+
+- the legacy runners ignored dimensions and mode;
+- a fake PASS testbench was accepted;
+- malformed duplicate key lines were accepted;
+- altered measurements were accepted;
+- reproduction ignored a missing RTL tree;
+- there was no RTL-asset packaging;
+- there was no trace verification and no genuine overflow.
+
+The 3 that passed are controls. After the fix, 18/18 pass.
+
+### Commands
+
+```sh
+npx vitest run src/main/services/__tests__/w07-cp089.test.ts \
+  src/main/services/__tests__/w07-cp089-regression.test.ts
+GOGA_SLOW_HW=1 npx vitest run src/main/services/__tests__/w07-cp089-gl-overflow.slow.test.ts
+npx vitest run
+npx tsc -p tsconfig.main.json --noEmit && npx tsc -p tsconfig.json --noEmit
+npm run build      # copies the RTL assets into dist/
+```
+
+### Known limitations
+
+- The register-accurate model is hand-written from the RTL. Agreement is demonstrated by
+  simulation on the exercised stimulus, not by formal equivalence.
+- The CP-076 `clockSteppedDoubleBufferMvm` remains a formula-based legacy timing model. The CP-089
+  model does not replace it.
+- Gate-level overflow is opt-in (about 4 min in total) and not part of acceptance.
+- The independent CP-088 review text was not available. P3/P4 address the limitations recorded in
+  the CP-088 section and the defects found during CP-089.
+
+---
+
 ## CP-088 — hardware evidence acceptance and fabrication prevention (harness v0.36.0)
 
 Branch `feature/w07-goga-mac`, built on `15535a2`. This section supersedes the CP-028 "toolchain

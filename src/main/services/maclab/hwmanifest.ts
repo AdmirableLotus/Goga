@@ -281,7 +281,7 @@ export function verifyVecTbOutput(
   }
   if (typeof sim !== 'string' || sim.length === 0) { reasons.push('empty simulator output'); return out }
 
-  if (/\b(FAIL|MISMATCH|ERROR)\b/i.test(sim)) reasons.push('simulator output contains FAIL/MISMATCH/ERROR')
+  if (/(?:^|[^A-Za-z])(?:FAIL|MISMATCH|ERROR)(?![A-Za-z])/i.test(sim)) reasons.push('simulator output contains FAIL/MISMATCH/ERROR')
 
   const complete = allMatches(sim, /^DOUBLE_BUFFER_VEC: complete\s*$/im)
   if (complete.length !== 1) reasons.push(`expected exactly 1 completion marker, found ${complete.length}`)
@@ -308,7 +308,7 @@ export function verifyVecTbOutput(
   }
 
   // Row-level numerical verification against the independent reference.
-  const rowLines = allMatches(sim, /^ROW_RESULT:\s*run=(\d+)\s+row=(\d+)\s+acc=(-?\d+)\s+ovf=(\d+)\s*$/im)
+  const rowLines = allMatches(sim, /^ROW_RESULT:\s*run=(\d+)\s+row=(\d+)\s+acc=(-?\d+)\s+ovf=([01])\s*$/im)
   if (rowLines.length !== nRuns * p.rows)
     reasons.push(`expected ${nRuns * p.rows} ROW_RESULT lines, found ${rowLines.length}`)
   const seenRow = new Set<string>()
@@ -319,6 +319,7 @@ export function verifyVecTbOutput(
     if (seenRow.has(k)) { reasons.push(`duplicate ROW_RESULT for run ${rr.run} row ${rr.row}`); continue }
     seenRow.add(k)
     if (rr.run >= nRuns || rr.row >= p.rows) { reasons.push(`ROW_RESULT run ${rr.run} row ${rr.row} out of range`); continue }
+    if (!Number.isSafeInteger(rr.acc) || rr.acc < -2147483648 || rr.acc > 2147483647) { reasons.push(`ROW_RESULT run ${rr.run} row ${rr.row} acc=${m[3]} is outside the INT32 range`); continue }
     const exp = p.expected[rr.run][rr.row]
     if (rr.acc !== exp.acc || rr.ovf !== exp.ovf) {
       mismatches++
@@ -360,6 +361,25 @@ export function verifyVecTbOutput(
   for (let i = 1; i < out.runTiming.length; i++)
     if (out.runTiming[i].startEdge <= out.runTiming[i - 1].startEdge)
       reasons.push(`run ${out.runTiming[i].run} started at edge ${out.runTiming[i].startEdge}, not after run ${out.runTiming[i - 1].run}`)
+
+  // CP-089: every recognised key line must be well-formed. A malformed duplicate next to a
+  // well-formed line (e.g. a second "TB_PARAMS: rows=x") is rejected, never silently ignored.
+  const strictKeys: Array<[RegExp, number, string]> = [
+    [/^\s*TB_PARAMS\b.*$/im, params.length, 'TB_PARAMS'],
+    [/^\s*ROW_RESULT\b.*$/im, rowLines.length, 'ROW_RESULT'],
+    [/^\s*RUN_TIMING\b.*$/im, timing.length, 'RUN_TIMING'],
+    [/^\s*CLOCK_EDGES\b.*$/im, edges.length, 'CLOCK_EDGES'],
+    [/^\s*FREE_CYC\b.*$/im, free.length, 'FREE_CYC'],
+    [/^\s*OVERLAP_CYCLES\b.*$/im, overlap.length, 'OVERLAP_CYCLES'],
+    [/^\s*DOUBLE_BUFFER_VEC\b.*$/im, complete.length, 'DOUBLE_BUFFER_VEC completion'],
+  ]
+  for (const [re, wellFormed, label] of strictKeys) {
+    const n = allMatches(sim, re).length
+    if (n !== wellFormed) reasons.push(`${n - wellFormed} malformed ${label} line(s)`)
+  }
+  for (const [label, v] of [['CLOCK_EDGES', out.clockEdges], ['FREE_CYC', out.freeCyc], ['OVERLAP_CYCLES', out.overlapCycles]] as const) {
+    if (v !== -1 && (!Number.isSafeInteger(v) || v > 0xFFFFFFFF)) reasons.push(`${label}=${v} is not a 32-bit count`)
+  }
 
   out.ok = reasons.length === 0
   return out

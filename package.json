@@ -9,7 +9,7 @@
     "dev:renderer": "vite --config vite.config.ts",
     "dev:electron": "wait-on http://localhost:5173 dist/main/index.js && cross-env VITE_DEV=1 electron .",
     "build": "npm run build:renderer && npm run build:main",
-    "build:main": "tsc -p tsconfig.main.json",
+    "build:main": "tsc -p tsconfig.main.json && node scripts/copy-rtl-assets.js",
     "build:renderer": "vite build --config vite.config.ts",
     "start": "npm run build && npx electron .",
     "test:kokoro": "vitest run src/main/services/__tests__/kokoro-tts.test.ts",

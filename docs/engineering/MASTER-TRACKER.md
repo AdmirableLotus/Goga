@@ -4,13 +4,56 @@ This file maps each checkpoint requirement to its implementation, its tests, and
 produce. It was created at CP-088; earlier checkpoints are recorded in their own engineering
 documents and commit messages, not here.
 
-## Standing constraints (verified at CP-088)
+## Standing constraints (verified at CP-089)
 
 | Constraint | Status | How verified |
 |---|---|---|
-| W-01 risk-state baseline preserved at `760763f` | Preserved | Commit present on `feature/risk-state-hardening` and its remote; CP-088 touches no trading code |
-| `GOGA_SELFDEV_ACCEPTED` unset | Unset | Checked in the CP-088 shell environment; not set by any CP-088 change |
-| No broker execution, real-money trading, external scanning, uncontained model-code execution, automatic self-installation, deployment, or merge to main | Respected | CP-088 changes are limited to `maclab/`, its tests and docs; the only tools run were local Icarus Verilog and Yosys, on local RTL |
+| W-01 risk-state baseline preserved at `760763f` | Preserved | `feature/risk-state-hardening` and `origin/feature/risk-state-hardening` both at `760763f` (checked at CP-089); CP-088 and CP-089 touch no trading code |
+| `GOGA_SELFDEV_ACCEPTED` unset | Unset | Checked in the CP-088 and CP-089 shell environments (bash and PowerShell); not set by any change |
+| No broker execution, real-money trading, external scanning, uncontained model-code execution, automatic self-installation, deployment, or merge to main | Respected | CP-088 and CP-089 changes are limited to `maclab/`, its tests, docs, `scripts/copy-rtl-assets.js` and the `build:main` script; the only tools run were local Icarus Verilog and Yosys, on local RTL |
+
+## W-07 CP-089 — clock-stepped trace verification, genuine overflow, packaged reproduction
+
+Branch `feature/w07-goga-mac`, base `c96e77f`, harness `0.37.0`, manifest `cp088-1` (unchanged),
+cycle model `cp089-1`. Acceptance record:
+[W07-goga-mac-hardware.md](W07-goga-mac-hardware.md) (CP-089 section).
+
+**Overall: ACCEPTED on this host for the stated scope.** All seven sections are `PASSED`, and the
+evidence reproduces from the source tree and from `dist/`. **FPGA readiness: NOT READY**, because
+two RTL design findings are open (see below).
+
+| Req | Requirement | Implementation (`src/main/services/maclab/`) | Tests (`src/main/services/__tests__/`) | Evidence |
+|---|---|---|---|---|
+| P1 | Clock-stepped SW model vs RTL event trace | `csdbcycle.ts` `CsDbCycleModel`, `buildCsDbTracePlan`, `verifyTraceOutput`; `rtl/csdb_trace_tb.sv`; `runCsDbTraceVerification` (`hardware.ts`) | `w07-cp089.test.ts` "SW cycle model", "strict trace-output verifier" (12 tamper cases), "every field of every cycle" | 6/6 configs RTL and GL, 0 mismatched cycles; 4×4: 332 cycles, 6640 fields |
+| P1 | Events measured from the hardware trace | `countTraceEvents` on the parsed simulator trace; must equal the model's counts | "all six manifest configurations match…" | 4×4: 97 weight wr, 24 act wr, 28 switches, 109 compute, 27 completions, 100 rows acked, 61 overlap |
+| P1 | Back-pressure, partial ack, premature start, reset mid-compute, retain/reuse, stale reload | Driver segments in `buildCsDbTracePlan` | "plan exercises every segment, both hazards…" (6 configs) | — |
+| P1 | GL trace bound to the GL equivalence netlist | `HardwareAcceptance.traceNetlistBinding` | "full evidence is accepted, the GL trace is bound…" | 6/6 bound |
+| P1 | Comparison is sensitive to control behaviour | — | "MUTATION: closing the switch-before-output_valid window…" | Mutated RTL FAILS |
+| P2 | Genuine INT32 overflow and saturation | `buildOverflowPlan` (BigInt), `runOverflowOnCycleModel`, `rtl/csdb_overflow_tb.sv`, `runCsDbOverflowVerification` | "genuine INT32 overflow on the RTL", "MUTATION: a MAC that ignores SATURATE…" | 66 200 retained runs, 463 409 edges, 4 accumulators crossed; saturate holds ±INT32 limits |
+| P2 | Gate-level overflow | `runCsDbOverflowVerification('gl')`, `buildHardwareEvidence({ glOverflow: true })` | `w07-cp089-gl-overflow.slow.test.ts` (`GOGA_SLOW_HW=1`) | Extended, opt-in; reported in `extended.overflowGl` |
+| P3 | Malformed duplicate key lines rejected | `verifyVecTbOutput` strict key counting (`hwmanifest.ts`) | regression D5 | — |
+| P3 | Stored measurements re-derived from preserved logs | `vecRunInconsistencies`, `vecAcceptanceInconsistencies`, `traceRunInconsistencies`, `overflowRunInconsistencies` | regression D6; tamper cases in `w07-cp089.test.ts` | Altered values → `INCONSISTENT` |
+| P3 | Prefixed error tokens detected | Error-token pattern in `csdbcycle.ts` / `hwmanifest.ts` | "TRACE_ERROR / OVF_ERROR … are rejected" | — |
+| P4 | Legacy CP-072 / CP-081 runners verified exactly | `runRtlDoubleBufferVectorComparison` → `runVecRtlMultiDim`; `runRtlCsDbGlComparison` → `runRtlCsDbGlMultiDim` | regression D1–D4; CP-072/CP-081 tests unchanged and passing | — |
+| P4 | Packaged reproduction | `reproduceHardwareEvidence(e, { rtlDir })`, `CP089_REQUIRED_RTL_FILES`; `scripts/copy-rtl-assets.js` in `build:main` | regression D7, D8 | `dist/` build reproduces with no `rtlDir` (36.6 s) |
+| P5 | Regression tests at `c96e77f` written before the fix | `w07-cp089-regression.test.ts` | — | At `c96e77f`: 15 failed / 3 passed (18). After: 18/18 |
+| P5 | Full suite, both typechecks, build | — | — | See the CP-089 commit message for the final counts; both `tsc --noEmit` clean; `npm run build` exit 0 |
+
+### Open design findings (block FPGA implementation)
+
+- **SWITCH-BEFORE-OUTPUT-VALID** (6/6 configs): a start in the cycle after DONE is accepted before
+  `output_valid` registers. The results are orphaned and the pipeline deadlocks.
+- **STALE-READY** (6/6 configs): loaded flags never clear, so a start is accepted after a partial
+  reload, or after no reload.
+- The DUT is unchanged in CP-089. Fixing it is a separate checkpoint and requires all evidence to be
+  re-run.
+
+### CP-088 open items: status
+
+- Reproduction from `dist/`: **closed** (P4).
+- Legacy CP-072 / CP-081 runners: **closed** (P4).
+- Saturate configs never saturating: **closed** (P2).
+- Pending independent review; not merged.
 
 ## W-07 CP-088 — hardware evidence acceptance and fabrication prevention
 
