@@ -1,4 +1,4 @@
-/**
+﻿/**
  * W-07 CP-055 — Verified Back-to-Back MVM Throughput
  *
  * RTL buffer-write gate: wt_wr_en_gated = wt_wr_en & ~busy_int & ~any_pending
@@ -239,7 +239,7 @@ describe('W-07 CP-055 P2 — PipelineEvidence fingerprint and reproduction', () 
   })
 
   it('P2-hw-evidence-version: HARDWARE_HARNESS_VERSION is 0.8.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.34.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.35.0')
   })
 
   it('P2-hw-evidence-pipeline: buildHardwareEvidence includes pipelineEvidence', () => {

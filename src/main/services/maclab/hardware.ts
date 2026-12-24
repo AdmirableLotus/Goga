@@ -44,7 +44,7 @@ import {
   type CsDbEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.34.0'
+export const HARDWARE_HARNESS_VERSION = '0.35.0'
 
 /** CP-086 P4: immutable expected configuration manifest for CsDb GL synthesis.
  *  Reproduction must validate against this manifest, not derive configs from stored runs. */
@@ -3612,7 +3612,7 @@ export function buildHardwareEvidence(opts: {
           { rows: 3, cols: 2, mode: 'wrap',     runs: acceleratorCases.slice(0, 3).map((c, i) => ({ name: `r${i}`, W: c.W.slice(0,3).map(r=>r.slice(0,2)), x: c.x.slice(0,2) })) },
           { rows: 4, cols: 4, mode: 'saturate', runs: acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x })) },
         ], rtlDir)
-      : { runs: [], allPassed: true, anyRan: false, rejectedDims: [] },
+      : { runs: [], allPassed: false, anyRan: false, rejectedDims: [] },
     csDbEvidence: clockSteppedDoubleBufferMvm(
       acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x })),
       acceleratorMode, { at }),
@@ -3649,7 +3649,7 @@ export function buildHardwareEvidence(opts: {
           { rows: 3, cols: 2, mode: 'wrap',     runs: acceleratorCases.slice(0, 3).map((c, i) => ({ name: `r${i}`, W: c.W.slice(0,3).map(r=>r.slice(0,2)), x: c.x.slice(0,2) })) },
           { rows: 4, cols: 4, mode: 'saturate', runs: acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x })) },
         ], rtlDir)
-      : { runs: [], allPassed: true, anyRan: false, rejectedDims: [] },
+      : { runs: [], allPassed: false, anyRan: false, rejectedDims: [] },
     csDbSynthEvidence: opts.runSimulation
       ? runYosysDoubleBufSynthesis(rtlDir)
       : (() => {
@@ -3698,7 +3698,7 @@ export function buildHardwareEvidence(opts: {
           { rows: 3, cols: 2, mode: 'wrap',     runs: acceleratorCases.slice(0, 3).map((c, i) => ({ name: `r${i}`, W: c.W.slice(0,3).map(r=>r.slice(0,2)), x: c.x.slice(0,2) })) },
           { rows: 4, cols: 4, mode: 'saturate', runs: acceleratorCases.map(c => ({ name: c.name, W: c.W, x: c.x })) },
         ], rtlDir)
-      : { runs: [], allPassed: true, anyRan: false, rejectedDims: [] },
+      : { runs: [], allPassed: false, anyRan: false, rejectedDims: [] },
     csDbGlSynthEvidence: opts.runSimulation
       ? runRtlCsDbGlSynth([
           { rows: 4, cols: 4, mode: 'wrap' },
@@ -4739,6 +4739,8 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
 
   // CP-076: verify multiDimRtlEvidence — fabrication guard.
   try {
+    if (!e.multiDimRtlEvidence.anyRan && e.multiDimRtlEvidence.allPassed)
+      reasons.push('multiDimRtlEvidence.allPassed=true but anyRan=false — fabricated result')
     for (const run of e.multiDimRtlEvidence.runs) {
       if (!run.ran && run.passed)
         reasons.push(`multiDimRtlEvidence run ${run.rows}x${run.cols} ${run.mode}: passed=true but ran=false — fabricated result`)
@@ -4763,6 +4765,8 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
 
   // CP-079: verify csDbMultiDimRtlEvidence — fabrication guard.
   try {
+    if (!e.csDbMultiDimRtlEvidence.anyRan && e.csDbMultiDimRtlEvidence.allPassed)
+      reasons.push('csDbMultiDimRtlEvidence.allPassed=true but anyRan=false — fabricated result')
     for (const run of e.csDbMultiDimRtlEvidence.runs) {
       if (!run.ran && run.passed)
         reasons.push(`csDbMultiDimRtlEvidence run ${run.rows}x${run.cols} ${run.mode}: passed=true but ran=false — fabricated result`)
@@ -4821,6 +4825,8 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
 
   // CP-082: verify csDbGlMultiDimEvidence -- fabrication guard.
   try {
+    if (!e.csDbGlMultiDimEvidence.anyRan && e.csDbGlMultiDimEvidence.allPassed)
+      reasons.push('csDbGlMultiDimEvidence.allPassed=true but anyRan=false -- fabricated result')
     for (const r of e.csDbGlMultiDimEvidence.runs) {
       if (!r.ran && r.passed)
         reasons.push(`csDbGlMultiDimEvidence run ${r.rows}x${r.cols} ${r.mode}: passed=true but ran=false -- fabricated result`)

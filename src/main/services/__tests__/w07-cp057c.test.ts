@@ -1,4 +1,4 @@
-/**
+﻿/**
  * W-07 CP-057c — Corrective: Column-Tiled MVM, Pipeline Binding, Evidence Integrity
  *
  * Addresses four defect categories identified in CP-057 (6b04281):
@@ -416,7 +416,7 @@ describe('W-07 CP-057c P4 — numerical documentation and cross-tile sum semanti
   })
 
   it('P4-version-0.7.0: HARDWARE_HARNESS_VERSION is 0.8.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.34.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.35.0')
   })
 
   it('P4-hw-evidence-reproduces: hardware evidence reproduces after all fixes', () => {

@@ -1,4 +1,4 @@
-/**
+﻿/**
  * W-07 CP-067 — Yosys Synthesis Evidence for goga_accelerator (SATURATE=0 and SATURATE=1)
  *
  * P1 (10): Synthesis runner — wrap (SATURATE=0) passes or BLOCKED, cell count > 0,
@@ -293,7 +293,7 @@ describe('W-07 CP-067 P4 — HardwareEvidence integration', () => {
 
 describe('W-07 CP-067 P5 — full verification', () => {
   it('P5-version-is-0.16.0: HARDWARE_HARNESS_VERSION is exactly 0.16.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.34.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.35.0')
   })
 
   it('P5-wrap-synthesis-passes-when-available: SATURATE=0 synthesis passes when yosys is available', () => {

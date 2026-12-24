@@ -1,11 +1,11 @@
-/**
+﻿/**
  * w07-cp079.test.ts — CP-079: CsDb multi-dimension RTL run results
  *
  * P1 — runRtlCsDbMultiDim: dimension validation and result structure.
  * P2 — RTL execution (toolchain-gated): multi-dim runs pass when toolchain present.
  * P3 — csDbMultiDimRtlEvidence wired into HardwareEvidence: field presence and fingerprint binding.
  * P4 — Tamper detection: altering csDbMultiDimRtlEvidence breaks reproduce.
- * P5 — Version is 0.34.0.
+ * P5 — Version is 0.35.0.
  */
 
 import {
@@ -238,9 +238,9 @@ describe('CP-079 P3 — csDbMultiDimRtlEvidence in HardwareEvidence', () => {
     expect(e.csDbMultiDimRtlEvidence.runs).toHaveLength(0)
   })
 
-  it('P3-allPassed-true-without-runSimulation: allPassed=true when no runs', () => {
+  it('P3-allPassed-false-without-runSimulation: allPassed=false when no runs', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.csDbMultiDimRtlEvidence.allPassed).toBe(true)
+    expect(e.csDbMultiDimRtlEvidence.allPassed).toBe(false)
   })
 
   it('P3-rejectedDims-empty: rejectedDims is empty', () => {
@@ -261,7 +261,7 @@ describe('CP-079 P3 — csDbMultiDimRtlEvidence in HardwareEvidence', () => {
 
   it('P3-allPassed-changes-fingerprint: changing allPassed changes hw fingerprint', () => {
     const e = buildHardwareEvidence(FAST)
-    const e2 = { ...e, csDbMultiDimRtlEvidence: { ...e.csDbMultiDimRtlEvidence, allPassed: false } }
+    const e2 = { ...e, csDbMultiDimRtlEvidence: { ...e.csDbMultiDimRtlEvidence, allPassed: true } }
     expect(computeHardwareFingerprint(e)).not.toBe(computeHardwareFingerprint(e2))
   })
 
@@ -278,7 +278,7 @@ describe('CP-079 P3 — csDbMultiDimRtlEvidence in HardwareEvidence', () => {
     expect(computeHardwareFingerprint(e)).not.toBe(computeHardwareFingerprint(e2))
   })
 
-  it('P3-hw-evidence-reproduces: reproduceHardwareEvidence passes at v0.34.0', () => {
+  it('P3-hw-evidence-reproduces: reproduceHardwareEvidence passes at v0.35.0', () => {
     const e = buildHardwareEvidence(FAST)
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)
@@ -309,7 +309,7 @@ describe('CP-079 P4 — tamper detection', () => {
 
   it('P4-tamper-allPassed-changes-fingerprint: altering allPassed changes fingerprint', () => {
     const e = buildHardwareEvidence(FAST)
-    const tampered = { ...e, csDbMultiDimRtlEvidence: { ...e.csDbMultiDimRtlEvidence, allPassed: false } }
+    const tampered = { ...e, csDbMultiDimRtlEvidence: { ...e.csDbMultiDimRtlEvidence, allPassed: true } }
     expect(computeHardwareFingerprint(e)).not.toBe(computeHardwareFingerprint(tampered))
   })
 
@@ -341,16 +341,16 @@ describe('CP-079 P4 — tamper detection', () => {
   })
 })
 
-// ── P5: Version is 0.34.0 ────────────────────────────────────────────────────
+// ── P5: Version is 0.35.0 ────────────────────────────────────────────────────
 
-describe('CP-079 P5 — version is 0.34.0', () => {
-  it('P5-version-is-0.34.0: HARDWARE_HARNESS_VERSION is exactly 0.34.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.34.0')
+describe('CP-079 P5 — version is 0.35.0', () => {
+  it('P5-version-is-0.35.0: HARDWARE_HARNESS_VERSION is exactly 0.35.0', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.35.0')
   })
 
-  it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.34.0', () => {
+  it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.35.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.34.0')
+    expect(e.harnessVersion).toBe('0.35.0')
   })
 
   it('P5-fingerprint-self-consistent: recomputed fingerprint matches stored', () => {
@@ -358,7 +358,7 @@ describe('CP-079 P5 — version is 0.34.0', () => {
     expect(computeHardwareFingerprint(e)).toBe(e.fingerprint)
   })
 
-  it('P5-hw-evidence-reproduces: reproduce passes at v0.34.0', () => {
+  it('P5-hw-evidence-reproduces: reproduce passes at v0.35.0', () => {
     const e = buildHardwareEvidence(FAST)
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)

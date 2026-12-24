@@ -1,11 +1,11 @@
-/**
+﻿/**
  * w07-cp083.test.ts — CP-083: CsDb gate-level synthesis cell-count evidence
  *
  * P1 — csDbGlSynthEvidence structure: field presence, stub values without runSimulation.
  * P2 — GL synth execution (toolchain-gated): passes when Yosys present.
  * P3 — csDbGlSynthEvidence wired into HardwareEvidence: fingerprint binding.
  * P4 — Tamper detection: altering csDbGlSynthEvidence breaks reproduce.
- * P5 — Version is 0.34.0.
+ * P5 — Version is 0.35.0.
  */
 
 import {
@@ -200,7 +200,7 @@ describe('CP-083 P3 — csDbGlSynthEvidence in HardwareEvidence', () => {
     expect(computeHardwareFingerprint(e)).not.toBe(computeHardwareFingerprint(e2))
   })
 
-  it('P3-hw-evidence-reproduces: reproduceHardwareEvidence passes at v0.34.0', () => {
+  it('P3-hw-evidence-reproduces: reproduceHardwareEvidence passes at v0.35.0', () => {
     const e = buildHardwareEvidence(FAST)
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)
@@ -266,16 +266,16 @@ describe('CP-083 P4 — tamper detection', () => {
   })
 })
 
-// ── P5: Version is 0.34.0 ────────────────────────────────────────────────────
+// ── P5: Version is 0.35.0 ────────────────────────────────────────────────────
 
-describe('CP-083 P5 — version is 0.34.0', () => {
-  it('P5-version-is-0.34.0: HARDWARE_HARNESS_VERSION is exactly 0.34.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.34.0')
+describe('CP-083 P5 — version is 0.35.0', () => {
+  it('P5-version-is-0.35.0: HARDWARE_HARNESS_VERSION is exactly 0.35.0', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.35.0')
   })
 
-  it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.34.0', () => {
+  it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.35.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.34.0')
+    expect(e.harnessVersion).toBe('0.35.0')
   })
 
   it('P5-fingerprint-self-consistent: recomputed fingerprint matches stored', () => {
@@ -283,7 +283,7 @@ describe('CP-083 P5 — version is 0.34.0', () => {
     expect(computeHardwareFingerprint(e)).toBe(e.fingerprint)
   })
 
-  it('P5-hw-evidence-reproduces: reproduce passes at v0.34.0', () => {
+  it('P5-hw-evidence-reproduces: reproduce passes at v0.35.0', () => {
     const e = buildHardwareEvidence(FAST)
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)

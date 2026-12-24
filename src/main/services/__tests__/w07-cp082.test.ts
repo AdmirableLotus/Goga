@@ -1,11 +1,11 @@
-/**
+﻿/**
  * w07-cp082.test.ts — CP-082: CsDb gate-level multi-dimension RTL evidence
  *
  * P1 — csDbGlMultiDimEvidence structure: field presence, stub values without runSimulation.
  * P2 — GL multi-dim execution (toolchain-gated): passes when Yosys+iverilog present.
  * P3 — csDbGlMultiDimEvidence wired into HardwareEvidence: fingerprint binding.
  * P4 — Tamper detection: altering csDbGlMultiDimEvidence breaks reproduce.
- * P5 — Version is 0.34.0.
+ * P5 — Version is 0.35.0.
  */
 
 import {
@@ -61,9 +61,9 @@ describe('CP-082 P1 — csDbGlMultiDimEvidence structure', () => {
     expect(e.csDbGlMultiDimEvidence.runs).toHaveLength(0)
   })
 
-  it('P1-allPassed-true-when-empty: allPassed=true when runs is empty (vacuous)', () => {
+  it('P1-allPassed-false-when-empty: allPassed=false when runs is empty (not-run stub)', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.csDbGlMultiDimEvidence.allPassed).toBe(true)
+    expect(e.csDbGlMultiDimEvidence.allPassed).toBe(false)
   })
 
   it('P1-anyRan-false-without-runSimulation: anyRan=false without runSimulation', () => {
@@ -186,7 +186,7 @@ describe('CP-082 P3 — csDbGlMultiDimEvidence in HardwareEvidence', () => {
 
   it('P3-allPassed-changes-fingerprint: changing allPassed changes hw fingerprint', () => {
     const e = buildHardwareEvidence(FAST)
-    const e2 = { ...e, csDbGlMultiDimEvidence: { ...e.csDbGlMultiDimEvidence, allPassed: false } }
+    const e2 = { ...e, csDbGlMultiDimEvidence: { ...e.csDbGlMultiDimEvidence, allPassed: true } }
     expect(computeHardwareFingerprint(e)).not.toBe(computeHardwareFingerprint(e2))
   })
 
@@ -203,7 +203,7 @@ describe('CP-082 P3 — csDbGlMultiDimEvidence in HardwareEvidence', () => {
     expect(computeHardwareFingerprint(e)).not.toBe(computeHardwareFingerprint(e2))
   })
 
-  it('P3-hw-evidence-reproduces: reproduceHardwareEvidence passes at v0.34.0', () => {
+  it('P3-hw-evidence-reproduces: reproduceHardwareEvidence passes at v0.35.0', () => {
     const e = buildHardwareEvidence(FAST)
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)
@@ -231,7 +231,7 @@ describe('CP-082 P4 — tamper detection', () => {
 
   it('P4-tamper-allPassed-changes-fingerprint: altering allPassed changes fingerprint', () => {
     const e = buildHardwareEvidence(FAST)
-    const tampered = { ...e, csDbGlMultiDimEvidence: { ...e.csDbGlMultiDimEvidence, allPassed: false } }
+    const tampered = { ...e, csDbGlMultiDimEvidence: { ...e.csDbGlMultiDimEvidence, allPassed: true } }
     expect(computeHardwareFingerprint(e)).not.toBe(computeHardwareFingerprint(tampered))
   })
 
@@ -261,16 +261,16 @@ describe('CP-082 P4 — tamper detection', () => {
   })
 })
 
-// ── P5: Version is 0.34.0 ────────────────────────────────────────────────────
+// ── P5: Version is 0.35.0 ────────────────────────────────────────────────────
 
-describe('CP-082 P5 — version is 0.34.0', () => {
-  it('P5-version-is-0.34.0: HARDWARE_HARNESS_VERSION is exactly 0.34.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.34.0')
+describe('CP-082 P5 — version is 0.35.0', () => {
+  it('P5-version-is-0.35.0: HARDWARE_HARNESS_VERSION is exactly 0.35.0', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.35.0')
   })
 
-  it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.34.0', () => {
+  it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.35.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.34.0')
+    expect(e.harnessVersion).toBe('0.35.0')
   })
 
   it('P5-fingerprint-self-consistent: recomputed fingerprint matches stored', () => {
@@ -278,7 +278,7 @@ describe('CP-082 P5 — version is 0.34.0', () => {
     expect(computeHardwareFingerprint(e)).toBe(e.fingerprint)
   })
 
-  it('P5-hw-evidence-reproduces: reproduce passes at v0.34.0', () => {
+  it('P5-hw-evidence-reproduces: reproduce passes at v0.35.0', () => {
     const e = buildHardwareEvidence(FAST)
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)

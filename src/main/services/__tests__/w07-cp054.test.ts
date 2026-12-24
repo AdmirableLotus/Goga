@@ -1,4 +1,4 @@
-/**
+﻿/**
  * W-07 CP-054 — Saturation correctness and hardware evidence hardening
  *
  * Changes in this checkpoint:
@@ -207,7 +207,7 @@ describe('W-07 CP-054 P1 — genuine RTL saturation (Icarus Verilog)', () => {
 
 describe('W-07 CP-054 P2 — hardware evidence mode binding', () => {
   it('P2-version: HARDWARE_HARNESS_VERSION is 0.8.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.34.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.35.0')
   })
 
   it('P2-wrap-mode: buildHardwareEvidence default mode=wrap, acceleratorMode=wrap', () => {

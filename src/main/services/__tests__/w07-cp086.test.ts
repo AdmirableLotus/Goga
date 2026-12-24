@@ -1,4 +1,4 @@
-/**
+﻿/**
  * W-07 CP-086 — Hardware synthesis verification integrity
  *
  * P1: check -assert required before VERIFIED
@@ -9,7 +9,7 @@
  * P6: VERIFIED/FAILED/BLOCKED/NOT_REQUESTED distinguished; blocked ≠ hardware verification
  * P7: negative regression tests demonstrating defects against 7e8b71e
  * P8: genuine Yosys synthesis when toolchain present
- * P9: version 0.34.0
+ * P9: version 0.35.0
  */
 
 import { describe, it, expect } from 'vitest'
@@ -30,8 +30,8 @@ import { reproduceHardwareEvidence } from '../maclab/hardware'
 // ── P9: version ───────────────────────────────────────────────────────────────
 
 describe('CP-086 P9 version', () => {
-  it('HARDWARE_HARNESS_VERSION is 0.34.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.34.0')
+  it('HARDWARE_HARNESS_VERSION is 0.35.0', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.35.0')
   })
 })
 

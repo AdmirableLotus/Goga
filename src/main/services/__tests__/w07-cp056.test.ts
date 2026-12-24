@@ -1,4 +1,4 @@
-/**
+﻿/**
  * W-07 CP-056c — Corrective: Tiled MVM, Pipeline Timing, Fixed-Size Accelerator
  *
  * Corrects defects identified in CP-056 (61a5617):
@@ -511,7 +511,7 @@ describe('W-07 CP-056c P3 — fixed-size accelerator, padding, valid-output mask
 
 describe('W-07 CP-056c P4 — hardware evidence v0.5.0', () => {
   it('P4-version: HARDWARE_HARNESS_VERSION is 0.8.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.34.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.35.0')
   })
 
   it('P4-tiled-in-hw-evidence: buildHardwareEvidence includes tiledMvmEvidence', () => {
