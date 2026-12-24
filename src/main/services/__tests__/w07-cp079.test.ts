@@ -5,7 +5,7 @@
  * P2 — RTL execution (toolchain-gated): multi-dim runs pass when toolchain present.
  * P3 — csDbMultiDimRtlEvidence wired into HardwareEvidence: field presence and fingerprint binding.
  * P4 — Tamper detection: altering csDbMultiDimRtlEvidence breaks reproduce.
- * P5 — Version is 0.35.0.
+ * P5 — Version is 0.36.0.
  */
 
 import {
@@ -178,7 +178,10 @@ describe('CP-079 P2 — RTL execution (toolchain-gated)', () => {
     const tc = probeRtlToolchain()
     if (!tc.simulatorAvailable) return
     expect(result.anyRan).toBe(true)
-    expect(result.allPassed).toBe(true)
+    // CP-088 P1: this is a partial (4 of 6 manifest configs) collection. It is diagnostic only,
+    // so allPassed must be false even though every executed config passed.
+    expect(result.allPassed).toBe(false)
+    expect(result.aggregate).toMatchObject({ scope: 'diagnostic', status: 'INCOMPLETE', passedCount: result.runs.length })
     for (const run of result.runs) {
       expect(run.ran).toBe(true)
       expect(run.passed).toBe(true)
@@ -278,7 +281,7 @@ describe('CP-079 P3 — csDbMultiDimRtlEvidence in HardwareEvidence', () => {
     expect(computeHardwareFingerprint(e)).not.toBe(computeHardwareFingerprint(e2))
   })
 
-  it('P3-hw-evidence-reproduces: reproduceHardwareEvidence passes at v0.35.0', () => {
+  it('P3-hw-evidence-reproduces: reproduceHardwareEvidence passes at v0.36.0', () => {
     const e = buildHardwareEvidence(FAST)
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)
@@ -341,16 +344,16 @@ describe('CP-079 P4 — tamper detection', () => {
   })
 })
 
-// ── P5: Version is 0.35.0 ────────────────────────────────────────────────────
+// ── P5: Version is 0.36.0 ────────────────────────────────────────────────────
 
-describe('CP-079 P5 — version is 0.35.0', () => {
-  it('P5-version-is-0.35.0: HARDWARE_HARNESS_VERSION is exactly 0.35.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.35.0')
+describe('CP-079 P5 — version is 0.36.0', () => {
+  it('P5-version-is-0.36.0: HARDWARE_HARNESS_VERSION is exactly 0.36.0', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.36.0')
   })
 
-  it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.35.0', () => {
+  it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.36.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.35.0')
+    expect(e.harnessVersion).toBe('0.36.0')
   })
 
   it('P5-fingerprint-self-consistent: recomputed fingerprint matches stored', () => {
@@ -358,7 +361,7 @@ describe('CP-079 P5 — version is 0.35.0', () => {
     expect(computeHardwareFingerprint(e)).toBe(e.fingerprint)
   })
 
-  it('P5-hw-evidence-reproduces: reproduce passes at v0.35.0', () => {
+  it('P5-hw-evidence-reproduces: reproduce passes at v0.36.0', () => {
     const e = buildHardwareEvidence(FAST)
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)

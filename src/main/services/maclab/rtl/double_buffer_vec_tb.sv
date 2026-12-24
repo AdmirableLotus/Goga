@@ -16,6 +16,12 @@
 //                "PASS: DOUBLE_BUFFER_VEC N runs, M row-comparisons"
 // Failure line:  "FAIL: DOUBLE_BUFFER_VEC ..."
 //
+// CP-088: exact-verification lines (always printed, checked by hwmanifest.verifyVecTbOutput):
+//                "ROW_RESULT: run=R row=I acc=A ovf=O"   (one per captured row)
+//                "RUN_TIMING: run=R start_edge=S capture_edge=C"
+//                "CLOCK_EDGES: N"  rising edges after reset release, counted by this TB
+//                "FREE_CYC: N"     DUT free-running counter sampled at the same instant
+//
 // No hardware latency, throughput, power or silicon area is claimed.
 
 `timescale 1ns/1ps
@@ -91,6 +97,13 @@ module double_buffer_vec_tb
       overlap_count = overlap_count + 1;
   end
 
+  // CP-088: measured clock events (not assigned constants).
+  integer clk_edges;
+  initial clk_edges = 0;
+  always @(posedge clk) if (rst_n) clk_edges <= clk_edges + 1;
+  integer start_edge   [256];
+  integer capture_edge [256];
+
   task automatic load_weights_task(input integer run_idx);
     for (int r = 0; r < ROWS; r++) begin
       @(posedge clk); #1;
@@ -112,6 +125,7 @@ module double_buffer_vec_tb
 
   task automatic capture_and_ack(input integer run_idx);
     while (!output_valid[0]) @(posedge clk);
+    capture_edge[run_idx] = clk_edges;
     for (int r = 0; r < ROWS; r++) begin
       captured_acc[run_idx][r] = acc[r];
       captured_ovf[run_idx][r] = ovf[r];
@@ -199,6 +213,7 @@ module double_buffer_vec_tb
           while (!load_ready) @(posedge clk);
           @(posedge clk); #1;
           start = 1'b1;
+          start_edge[la] = clk_edges;
           load_started[la] = 1;
           @(posedge clk); #1;
           start = 1'b0;
@@ -217,8 +232,12 @@ module double_buffer_vec_tb
     for (int ri3 = 0; ri3 < n_runs; ri3++) begin
       integer run_ok;
       run_ok = 1;
+      $display("RUN_TIMING: run=%0d start_edge=%0d capture_edge=%0d",
+        ri3, start_edge[ri3], capture_edge[ri3]);
       for (int r = 0; r < ROWS; r++) begin
         row_comparisons++;
+        $display("ROW_RESULT: run=%0d row=%0d acc=%0d ovf=%0d",
+          ri3, r, captured_acc[ri3][r], captured_ovf[ri3][r]);
         if (captured_acc[ri3][r] !== exp_acc[ri3][r]) begin
           $display("FAIL: DOUBLE_BUFFER_VEC run %0d row %0d acc=%0d exp=%0d",
             ri3, r, captured_acc[ri3][r], exp_acc[ri3][r]);
@@ -233,10 +252,12 @@ module double_buffer_vec_tb
       if (run_ok) runs_passed++;
     end
 
-    #10;
+    @(posedge clk); #1;
+    $display("CLOCK_EDGES: %0d", clk_edges);
+    $display("FREE_CYC: %0d", free_cyc);
+    $display("OVERLAP_CYCLES: %0d", overlap_count);
+    $display("TB_PARAMS: rows=%0d cols=%0d saturate=%0d", ROWS, COLS, SATURATE);
     if (fail_count == 0 && runs_passed == n_runs) begin
-      $display("OVERLAP_CYCLES: %0d", overlap_count);
-      $display("TB_PARAMS: rows=%0d cols=%0d saturate=%0d", ROWS, COLS, SATURATE);
       $display("PASS: DOUBLE_BUFFER_VEC %0d runs, %0d row-comparisons",
         runs_passed, row_comparisons);
     end else begin

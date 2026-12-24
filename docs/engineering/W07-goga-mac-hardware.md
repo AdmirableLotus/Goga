@@ -1,4 +1,123 @@
-# W-07 CP-028 P4 — Goga-MAC hardware verification milestone
+# W-07 Goga-MAC hardware — engineering acceptance record
+
+## CP-088 — hardware evidence acceptance and fabrication prevention (harness v0.36.0)
+
+Branch `feature/w07-goga-mac`, built on `15535a2`. This section supersedes the CP-028 "toolchain
+absent" status further down. That status was true at `d54ea80` and is no longer true on this host.
+
+### Acceptance status on this host
+
+**Accepted, on the scope defined below.** `buildHardwareEvidence({ runSimulation: true })` on the
+installed toolchain produced `hardwareAcceptance.accepted = true` with no blockers. All four
+multi-configuration sections executed all six manifest configurations, every configuration passed,
+and every gate-level netlist is bound by hash to the synthesis evidence. The evidence reproduces
+when the complete manifest is re-executed from the source tree (`w07-cp088.test.ts`,
+"CP-088 full hardware evidence acceptance").
+
+Toolchain: OSS CAD Suite 2026-12-14. Icarus Verilog 14.0 (devel) `iverilog`/`vvp`, and
+Yosys 0.71+245 (git sha1 db1aa28dd).
+
+**Scope of the claim.** Software-reference vs RTL vs gate-level simulation equivalence for
+`goga_double_buffer_accelerator` across the six configurations below, plus generic-cell Yosys
+synthesis with a clean `check -assert`. **Not claimed:** silicon, timing closure, power or area in any
+technology library, FPGA bitstreams, or formal equivalence. Cell counts are generic Yosys
+`techmap` cells.
+
+### Authoritative manifest (`maclab/hwmanifest.ts`, `HW_MANIFEST_VERSION = 'cp088-1'`)
+
+`HW_REQUIRED_CONFIGS` is deep-frozen at runtime (`Object.isFrozen` on the array and on every entry).
+`CSDB_GL_SYNTH_EXPECTED_CONFIGS` is the same object. Stimulus comes from
+`standardAcceleratorCases({ rows, cols, randomCount: 2, seed: 0x0C0FFEE8 })` at each config's
+native dimensions: 7 runs per config.
+
+| Config | RTL rows compared | Clock edges (TB = DUT `free_cyc`) | Per-run latency (edges) | Overlap cycles | GL cells | `check -assert` |
+|---|---|---|---|---|---|---|
+| 4×4 wrap | 28 | 88 | 6 | 18 | 8535 | 0 problems |
+| 2×3 wrap | 14 | 79 | 5 | 12 | 4393 | 0 problems |
+| 3×2 wrap | 21 | 69 | 4 | 6 | 5779 | 0 problems |
+| 4×4 saturate | 28 | 88 | 6 | 18 | 8839 | 0 problems |
+| 2×3 saturate | 14 | 79 | 5 | 12 | 4545 | 0 problems |
+| 3×2 saturate | 21 | 69 | 4 | 6 | 6007 | 0 problems |
+
+The RTL, CsDb-RTL and gate-level sections report identical row results and timing for every config.
+Gate-level netlist SHA-256 hashes: the synthesis `rawNetlistHash`, the GL simulation
+`glNetlistHash`, and the hash of the file actually compiled (`compiledNetlistHash`) are equal for
+every config. For example, 4×4 wrap is `ce2e9f53…6ced712c`.
+
+### What changed (P1–P4)
+
+- **P1 aggregation.** All four runners (`runRtlDoubleBufferMultiDim`, `runRtlCsDbMultiDim`,
+  `runRtlCsDbGlMultiDim`, `runRtlCsDbGlSynth`) screen configs with `screenConfigs`. That rejects an
+  invalid dimension or mode, a duplicate, empty run data, and run data that doesn't match the
+  declared dimensions. Aggregates are derived with `aggregateHwRuns`. `allPassed` is true only when
+  the collection is exactly the six manifest configs and every run executed, passed and is
+  internally consistent. The possible statuses are `EMPTY`, `INCONSISTENT`, `FAILED`, `BLOCKED`,
+  `INCOMPLETE` and `PASSED`.
+- **P2 manifest and reproduction.** A partial collection has `scope: 'diagnostic'` and is never
+  acceptance. Reproduction (`reproduceMultiDimSection`, `reproduceCsDbGlSynthEvidence`) re-derives
+  each stored aggregate from its runs and re-executes the **complete** manifest, never just the
+  configs the stored evidence includes.
+- **P3 exact verification** (`verifyVecTbOutput`). The testbenches now print `ROW_RESULT`,
+  `RUN_TIMING`, `CLOCK_EDGES` and `FREE_CYC`.
+  - Exactly one well-formed PASS summary is required, and any other PASS token fails the run.
+  - Run and row-comparison counts must be exact, and `TB_PARAMS` must match the dimensions and mode.
+  - Every row's `acc`/`ovf` must equal the independent BigInt reference.
+  - Timing comes from measured clock edges: the testbench count must equal the DUT's `free_cyc`.
+    No measurement is ever defaulted to a constant.
+- **P4 synthesis and GL binding.**
+  - The GL simulation and the synthesis evidence share one script (`buildCsDbGlSynthScript`,
+    including `check -assert`). GL simulation fails unless the structural checks pass.
+  - The netlist file is re-hashed immediately before it is compiled.
+  - `evaluateHardwareAcceptance` requires synth hash = GL hash = compiled hash for every config.
+  - Fingerprints bind source hashes, parameters, scripts and script hashes, tool versions, exit
+    codes, netlist hashes and the stable result fields. Raw logs are kept with SHA-256 hashes that
+    are checked against the logs, and are excluded from the fingerprints.
+  - `yosysVersion` now captures the real version; it was previously the banner token `--`.
+
+### Regression evidence (P5)
+
+`w07-cp088-regression.test.ts` and `w07-cp088-blocked.test.ts` were written first and run against
+the unmodified `15535a2`, using only APIs that exist there. Result: **24 failed, 4 passed (28)**.
+The failures demonstrate the defects: fabricated aggregate pass with every config blocked, missing
+configs, duplicates, invalid mode, mismatched dimensions, wrong comparison counts, a PASS printed
+without simulating, altered evidence, partial synthesis reproduction, and a non-frozen manifest. The
+4 that passed are guards for behaviour that was already correct. After the fix, 28/28 pass.
+
+### Commands
+
+```sh
+npx vitest run src/main/services/__tests__/w07-cp088.test.ts \
+  src/main/services/__tests__/w07-cp088-regression.test.ts \
+  src/main/services/__tests__/w07-cp088-blocked.test.ts
+npx vitest run                      # full suite
+npx tsc -p tsconfig.main.json --noEmit && npx tsc -p tsconfig.json --noEmit
+npm run build
+```
+
+### Known limitations
+
+- `reproduceHardwareEvidence` takes no `rtlDir` argument, and the RTL sources are not copied to
+  `dist/`. From the compiled build, every RTL/synthesis section therefore refuses to reproduce, the
+  legacy sections included. That is a refusal, not a fabricated pass. Reproduction works from the
+  source tree. This predates CP-088.
+- The single-config runners outside the multi-config manifest are unchanged in their acceptance
+  semantics:
+  - `runRtlCsDbVectorComparison` and `runRtlDoubleBufferVectorComparisonV2` gained the exact
+    row/timing gate.
+  - `runRtlDoubleBufferVectorComparison` (CP-072) compiles without `-P` parameters and was left
+    as-is.
+  - `runRtlCsDbGlComparison` (CP-081) uses the static `double_buffer_gl_tb.sv`, which has no
+    row-level output.
+- In a single tile no INT32 overflow can occur: the maximum is 8 × 128 × 128. So the saturate
+  configs exercise the saturate netlist (different structure and cell count) but not a saturating
+  event.
+- A testbench is trusted to report what it observed. Its source hash is bound into the evidence and
+  reproduction re-checks it, but a maliciously rewritten testbench that prints consistent fake
+  values is detectable only through that hash, plus the DUT `free_cyc` cross-check.
+
+---
+
+## Historical: CP-028 P4 — Goga-MAC hardware verification milestone
 
 Additive to the frozen W-07 software baseline (`dca08fb`). This milestone prepares a genuine
 **software-vs-RTL equivalence** path for `rtl/goga_mac.sv`, without claiming any hardware
@@ -18,7 +137,7 @@ verification that did not actually run. Nothing here is synthesised to silicon.
 - `src/main/services/maclab/rtl/synth_goga_mac.ys` — a reproducible Yosys synthesis script.
 - `src/main/services/__tests__/w07-cp028-p4.test.ts` — 17 tests.
 
-## Toolchain status on the current host (honest blocker)
+## Toolchain status at `d54ea80` (historical — superseded by CP-088 above)
 
 `iverilog`, `vvp`, `verilator`, and `yosys` are **ABSENT** on this machine (probed via
 `probeRtlToolchain`). Therefore:

@@ -6,7 +6,7 @@
  *     + duplicate/invalid mode rejection
  * P3: Independent evidence binding (source hashes, script, params, tool versions, exit codes, logs)
  * P4: Fingerprint binding includes new CP-084 fields
- * P5: Version 0.35.0
+ * P5: Version 0.36.0
  */
 
 import { describe, it, expect } from 'vitest'
@@ -22,8 +22,8 @@ import {
 // ── P5: version ──────────────────────────────────────────────────────────────
 
 describe('CP-084 P5 version', () => {
-  it('HARDWARE_HARNESS_VERSION is 0.35.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.35.0')
+  it('HARDWARE_HARNESS_VERSION is 0.36.0', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.36.0')
   })
 })
 
@@ -83,8 +83,9 @@ describe('CP-084 P1 SynthStatus and allPassed', () => {
       { rows: 2, cols: 3, mode: 'wrap' },
     ])
     if (result.anyRan) {
-      const ranRuns = result.runs.filter(r => r.ran)
-      expect(result.allPassed).toBe(ranRuns.every(r => r.passed))
+      // CP-088 P1: 2 of 6 manifest configs is diagnostic — never allPassed, even if both passed.
+      expect(result.allPassed).toBe(false)
+      expect(result.aggregate.scope).toBe('diagnostic')
     } else {
       expect(result.allPassed).toBe(false)
     }

@@ -4,12 +4,13 @@
  * P1: computeCsDbGlSynthFingerprint — deterministic hash over CsDbGlSynthResult
  * P2: reproduceCsDbGlSynthEvidence — re-runs synthesis and compares fingerprints
  * P3: reproduceHardwareEvidence uses reproduceCsDbGlSynthEvidence (not bare fabrication guard)
- * P4: Version 0.35.0
+ * P4: Version 0.36.0
  */
 
 import { describe, it, expect } from 'vitest'
 import {
   HARDWARE_HARNESS_VERSION,
+  CSDB_GL_SYNTH_EXPECTED_CONFIGS,
   buildHardwareEvidence,
   runRtlCsDbGlSynth,
   computeCsDbGlSynthFingerprint,
@@ -23,8 +24,8 @@ import { reproduceHardwareEvidence } from '../maclab/hardware'
 // ── P4: version ───────────────────────────────────────────────────────────────
 
 describe('CP-085 P4 version', () => {
-  it('HARDWARE_HARNESS_VERSION is 0.35.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.35.0')
+  it('HARDWARE_HARNESS_VERSION is 0.36.0', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.36.0')
   })
 })
 
@@ -152,7 +153,9 @@ describe('CP-085 P2 reproduceCsDbGlSynthEvidence', () => {
   })
 
   it('genuine result reproduces (storedFingerprint === freshFingerprint)', () => {
-    const result = runRtlCsDbGlSynth([{ rows: 4, cols: 4, mode: 'wrap' }])
+    // CP-088 P2: reproduction re-runs the complete authoritative manifest, so the genuine
+    // stored result must itself cover the full manifest.
+    const result = runRtlCsDbGlSynth(CSDB_GL_SYNTH_EXPECTED_CONFIGS.map(c => ({ ...c })))
     const repro = reproduceCsDbGlSynthEvidence(result)
     expect(repro.storedFingerprint).toBe(repro.freshFingerprint)
     expect(repro.reproducible).toBe(true)
@@ -222,10 +225,11 @@ describe('CP-085 P2 reproduceCsDbGlSynthEvidence', () => {
     expect(repro.storedFingerprint).toBe(repro.freshFingerprint)
   })
 
-  it('empty config list reproduces', () => {
+  it('empty config list is NOT reproducible as acceptance (CP-088 P2: full manifest required)', () => {
     const result = runRtlCsDbGlSynth([])
     const repro = reproduceCsDbGlSynthEvidence(result)
-    expect(repro.reproducible).toBe(true)
+    expect(repro.reproducible).toBe(false)
+    expect(repro.reasons.join('\n')).toMatch(/complete authoritative manifest/)
   })
 })
 
