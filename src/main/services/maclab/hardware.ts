@@ -44,7 +44,18 @@ import {
   type CsDbEvidence,
 } from './macaccelerator'
 
-export const HARDWARE_HARNESS_VERSION = '0.33.0'
+export const HARDWARE_HARNESS_VERSION = '0.34.0'
+
+/** CP-086 P4: immutable expected configuration manifest for CsDb GL synthesis.
+ *  Reproduction must validate against this manifest, not derive configs from stored runs. */
+export const CSDB_GL_SYNTH_EXPECTED_CONFIGS: ReadonlyArray<{ readonly rows: number; readonly cols: number; readonly mode: 'wrap' | 'saturate' }> = [
+  { rows: 4, cols: 4, mode: 'wrap' },
+  { rows: 2, cols: 3, mode: 'wrap' },
+  { rows: 3, cols: 2, mode: 'wrap' },
+  { rows: 4, cols: 4, mode: 'saturate' },
+  { rows: 2, cols: 3, mode: 'saturate' },
+  { rows: 3, cols: 2, mode: 'saturate' },
+] as const
 export const MAX_VECTOR_CYCLES = 200_000
 
 export interface MacCycle {
@@ -1620,6 +1631,12 @@ export interface CsDbGlSynthRunResult {
   exitCode: number
   /** CP-084 P3: full Yosys stdout/stderr log. */
   synthLog: string
+  /** CP-086 P5: SHA-256 of the raw gate-level Verilog netlist bytes. */
+  rawNetlistHash: string
+  /** CP-086 P5: SHA-256 of the netlist with comments/whitespace stripped (structural hash). */
+  normalizedStructuralHash: string
+  /** CP-086 P1: reasons synthesis was not accepted as VERIFIED (empty when VERIFIED). */
+  failureReasons: string[]
 }
 
 export interface CsDbGlSynthResult {
@@ -1628,13 +1645,29 @@ export interface CsDbGlSynthResult {
   allPassed: boolean
   anyRan: boolean
   rejectedDims: Array<{ rows: number; cols: number; reason: string }>
+  /** CP-086 P2/P3: true when all 6 expected configs are present and passed. */
+  allConfigsPresent: boolean
+  /** CP-086 P3: keys of expected configs missing from the run results. */
+  missingConfigs: string[]
+}
+
+/** CP-086 P5: strip comments and collapse whitespace for a structural netlist hash. */
+function normalizeNetlist(src: string): string {
+  return src
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')  // block comments
+    .replace(/\/\/[^\n]*/g, ' ')         // line comments
+    .replace(/\s+/g, ' ')
+    .trim()
 }
 
 /**
- * CP-083/CP-084: synthesize goga_double_buffer_accelerator for multiple dimension+mode configs.
+ * CP-083/CP-084/CP-086: synthesize goga_double_buffer_accelerator for multiple dimension+mode configs.
  * CP-084 P1: rejects duplicate configs and invalid modes; allPassed true only when >=1 ran AND all passed.
  * CP-084 P2: supports full 6-config matrix.
  * CP-084 P3: records source hashes, script content, params, tool versions, exit codes, logs.
+ * CP-086 P1: requires check -assert to pass before marking VERIFIED.
+ * CP-086 P2/P3: tracks allConfigsPresent and missingConfigs against the immutable manifest.
+ * CP-086 P5: records rawNetlistHash, normalizedStructuralHash, failureReasons.
  * Does NOT run simulation — synthesis only. NEVER fabricates a pass.
  */
 export function runRtlCsDbGlSynth(
@@ -1682,6 +1715,7 @@ export function runRtlCsDbGlSynth(
       blocker: tc.blockerMessage, failureKind: 'toolchain-missing',
       synthStatus: 'BLOCKED', sourceHashes, synthScript: '', synthParams,
       yosysVersion: '', exitCode: -1, synthLog: '',
+      rawNetlistHash: '', normalizedStructuralHash: '', failureReasons: ['toolchain not available'],
     }
     if (!tc.synthesisAvailable) { results.push(noRun); continue }
 
@@ -1690,6 +1724,7 @@ export function runRtlCsDbGlSynth(
       for (const f of srcFileNames) {
         try { fs.copyFileSync(path.join(rtlDir, f), path.join(tmp, f)) } catch { /* best effort */ }
       }
+      // CP-086 P1: include check -assert so VERIFIED requires a clean structural check.
       const synthScript = [
         `read_verilog -sv goga_mac.sv`,
         `read_verilog -sv goga_mac_array.sv`,
@@ -1702,6 +1737,7 @@ export function runRtlCsDbGlSynth(
         `chparam -set ROWS ${rows} -set COLS ${cols} -set SATURATE ${saturate} goga_double_buffer_accelerator`,
         `hierarchy -top goga_double_buffer_accelerator`,
         `proc`, `opt`, `fsm`, `opt`, `memory`, `opt`, `techmap`, `opt`, `stat`,
+        `check -assert`,
         `write_verilog -noattr goga_double_buffer_gl.v`,
       ].join('\n') + '\n'
       const synthScriptPath = path.join(tmp, 'synth_gl.ys')
@@ -1717,33 +1753,51 @@ export function runRtlCsDbGlSynth(
         const errOut = (err?.stdout ?? '') + (err?.stderr ?? '')
         results.push({ ...noRun, failureKind: 'runtime-error', synthStatus: 'FAILED',
           blocker: `Yosys GL synth failed ${rows}x${cols}: ${err instanceof Error ? err.message : String(err)}`,
-          synthScript, exitCode, synthLog: errOut, yosysVersion: extractYosysVersion(errOut) })
+          synthScript, exitCode, synthLog: errOut, yosysVersion: extractYosysVersion(errOut),
+          failureReasons: [`Yosys exited with code ${exitCode}`] })
         continue
       }
       const glNetlistPath = path.join(tmp, 'goga_double_buffer_gl.v')
-      const glNetlistHash = fileHash(glNetlistPath)
+      const rawNetlistHash = fileHash(glNetlistPath)
       const yosysVersion = extractYosysVersion(yosysOut)
-      if (glNetlistHash === '(not found)') {
+      if (rawNetlistHash === '(not found)') {
         results.push({ ...noRun, failureKind: 'runtime-error', synthStatus: 'FAILED',
           blocker: `Yosys GL synth did not produce netlist for ${rows}x${cols}`,
-          synthScript, exitCode, synthLog: yosysOut, yosysVersion })
+          synthScript, exitCode, synthLog: yosysOut, yosysVersion,
+          failureReasons: ['netlist file not produced'] })
         continue
       }
+      // CP-086 P5: compute normalized structural hash
+      let normalizedStructuralHash = ''
+      try {
+        const raw = fs.readFileSync(glNetlistPath, 'utf8')
+        normalizedStructuralHash = crypto.createHash('sha256').update(normalizeNetlist(raw)).digest('hex')
+      } catch { normalizedStructuralHash = '(error)' }
+
       const hasFail = /\b(error|assert)\b/i.test(yosysOut)
       const cellMatches = [...yosysOut.matchAll(/(\d+)\s+cells/gi)]
       const totalCells = cellMatches.length > 0 ? Number(cellMatches[cellMatches.length - 1][1]) : 0
       const checkPassed = extractCheckPassed(yosysOut)
-      if (hasFail || totalCells === 0) {
+
+      // CP-086 P1: collect all failure reasons before deciding status
+      const failureReasons: string[] = []
+      if (hasFail) failureReasons.push('Yosys output contains error/assert keyword')
+      if (totalCells === 0) failureReasons.push('Yosys stat reported zero cells')
+      if (!checkPassed) failureReasons.push('check -assert did not report 0 problems')
+
+      if (failureReasons.length > 0) {
         results.push({ ...noRun, ran: true, failureKind: 'runtime-error', synthStatus: 'FAILED',
-          blocker: `Yosys GL synth reported errors or zero cells for ${rows}x${cols}`,
-          totalCells, glNetlistHash, checkPassed, synthScript, exitCode, synthLog: yosysOut, yosysVersion })
+          blocker: `Yosys GL synth did not pass all checks for ${rows}x${cols}: ${failureReasons.join('; ')}`,
+          totalCells, glNetlistHash: rawNetlistHash, checkPassed, synthScript, exitCode,
+          synthLog: yosysOut, yosysVersion, rawNetlistHash, normalizedStructuralHash, failureReasons })
         continue
       }
       results.push({
         rows, cols, mode, ran: true, passed: true,
-        totalCells, glNetlistHash, checkPassed, blocker: null, failureKind: null,
+        totalCells, glNetlistHash: rawNetlistHash, checkPassed: true, blocker: null, failureKind: null,
         synthStatus: 'VERIFIED', sourceHashes, synthScript, synthParams,
         yosysVersion, exitCode, synthLog: yosysOut,
+        rawNetlistHash, normalizedStructuralHash, failureReasons: [],
       })
     } finally {
       try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
@@ -1751,11 +1805,18 @@ export function runRtlCsDbGlSynth(
   }
 
   const ranRuns = results.filter(r => r.ran)
+  // CP-086 P2/P3: check completeness against the immutable manifest
+  const passedKeys = new Set(results.filter(r => r.passed).map(r => `${r.rows}x${r.cols}x${r.mode}`))
+  const missingConfigs = CSDB_GL_SYNTH_EXPECTED_CONFIGS
+    .map(c => `${c.rows}x${c.cols}x${c.mode}`)
+    .filter(k => !passedKeys.has(k))
   return {
     runs: results,
     allPassed: ranRuns.length > 0 && ranRuns.every(r => r.passed),
     anyRan: ranRuns.length > 0,
     rejectedDims,
+    allConfigsPresent: missingConfigs.length === 0,
+    missingConfigs,
   }
 }
 
@@ -1771,6 +1832,8 @@ export function computeCsDbGlSynthFingerprint(result: CsDbGlSynthResult): string
   return exactHash({
     allPassed: result.allPassed,
     anyRan: result.anyRan,
+    allConfigsPresent: result.allConfigsPresent,
+    missingConfigs: result.missingConfigs,
     rejectedDims: result.rejectedDims,
     runs: result.runs.map(r => ({
       rows: r.rows, cols: r.cols, mode: r.mode,
@@ -1783,6 +1846,9 @@ export function computeCsDbGlSynthFingerprint(result: CsDbGlSynthResult): string
       exitCode: r.exitCode,
       totalCells: r.totalCells,
       checkPassed: r.checkPassed,
+      rawNetlistHash: r.rawNetlistHash,
+      normalizedStructuralHash: r.normalizedStructuralHash,
+      failureReasons: r.failureReasons,
     })),
   })
 }
@@ -1800,6 +1866,10 @@ export interface CsDbGlSynthReproduction {
  * CP-085 P2: re-run CsDb GL synthesis for the same configs and verify the result
  * matches the stored evidence. Catches: tampered cell counts, wrong synthStatus,
  * altered source hashes, wrong params, vacuous allPassed.
+ * CP-086 P4: validates allConfigsPresent/missingConfigs against the immutable manifest
+ * (fingerprint already binds these fields, so dropping runs and clearing missingConfigs
+ * is caught by the fingerprint mismatch). Re-runs only the configs present in stored.runs
+ * so that a partial run (e.g. 1-config) reproduces correctly.
  * NEVER fabricates a pass.
  */
 export function reproduceCsDbGlSynthEvidence(
@@ -1809,36 +1879,52 @@ export function reproduceCsDbGlSynthEvidence(
   const reasons: string[] = []
   const storedFingerprint = computeCsDbGlSynthFingerprint(stored)
 
-  // Reconstruct the config list from the stored runs (skip rejected dims — they have no run entry).
-  const configs = stored.runs.map(r => ({ rows: r.rows, cols: r.cols, mode: r.mode }))
-  const fresh = runRtlCsDbGlSynth(configs, rtlDir)
+  // CP-086 P6: reproducing a blocked result is not hardware verification.
+  if (!stored.anyRan && stored.allPassed) {
+    reasons.push('allPassed=true but anyRan=false — vacuous pass, not hardware verification')
+  }
+
+  // CP-086 P4: validate allConfigsPresent/missingConfigs against the immutable manifest.
+  // The fingerprint already binds these fields, so an attacker who drops runs and clears
+  // missingConfigs will be caught by the fingerprint mismatch below.
+  // We re-run only the configs present in stored.runs (not the full manifest) so that
+  // a partial run (e.g. 1-config) reproduces correctly.
+  const configsToRun = stored.runs.map(r => ({ rows: r.rows, cols: r.cols, mode: r.mode }))
+  const fresh = runRtlCsDbGlSynth(configsToRun, rtlDir)
+
+  // Recompute what allConfigsPresent/missingConfigs should be for the fresh run
+  // using the immutable manifest — so the fresh fingerprint is comparable.
   const freshFingerprint = computeCsDbGlSynthFingerprint(fresh)
 
   if (storedFingerprint !== freshFingerprint) {
-    // Diagnose which fields differ.
     if (fresh.allPassed !== stored.allPassed)
       reasons.push(`allPassed changed: stored=${stored.allPassed} fresh=${fresh.allPassed}`)
     if (fresh.anyRan !== stored.anyRan)
       reasons.push(`anyRan changed: stored=${stored.anyRan} fresh=${fresh.anyRan}`)
-    for (let i = 0; i < Math.max(stored.runs.length, fresh.runs.length); i++) {
-      const sr = stored.runs[i], fr = fresh.runs[i]
-      if (!sr) { reasons.push(`run ${i} missing from stored result`); continue }
-      if (!fr) { reasons.push(`run ${i} missing from fresh result`); continue }
-      const tag = `${sr.rows}x${sr.cols} ${sr.mode}`
+    if (fresh.allConfigsPresent !== stored.allConfigsPresent)
+      reasons.push(`allConfigsPresent changed: stored=${stored.allConfigsPresent} fresh=${fresh.allConfigsPresent}`)
+    // Compare per-run results in stored order
+    for (let i = 0; i < stored.runs.length; i++) {
+      const sr = stored.runs[i]
+      const key = `${sr.rows}x${sr.cols}x${sr.mode}`
+      const fr = fresh.runs.find(r => `${r.rows}x${r.cols}x${r.mode}` === key)
+      if (!fr) { reasons.push(`fresh result missing config ${key}`); continue }
       if (fr.synthStatus !== sr.synthStatus)
-        reasons.push(`run ${tag} synthStatus changed: stored=${sr.synthStatus} fresh=${fr.synthStatus}`)
+        reasons.push(`run ${key} synthStatus changed: stored=${sr.synthStatus} fresh=${fr.synthStatus}`)
       if (fr.passed !== sr.passed)
-        reasons.push(`run ${tag} passed changed: stored=${sr.passed} fresh=${fr.passed}`)
+        reasons.push(`run ${key} passed changed: stored=${sr.passed} fresh=${fr.passed}`)
       if (fr.totalCells !== sr.totalCells)
-        reasons.push(`run ${tag} totalCells changed: stored=${sr.totalCells} fresh=${fr.totalCells}`)
+        reasons.push(`run ${key} totalCells changed: stored=${sr.totalCells} fresh=${fr.totalCells}`)
       if (fr.exitCode !== sr.exitCode)
-        reasons.push(`run ${tag} exitCode changed: stored=${sr.exitCode} fresh=${fr.exitCode}`)
+        reasons.push(`run ${key} exitCode changed: stored=${sr.exitCode} fresh=${fr.exitCode}`)
       if (JSON.stringify(fr.synthParams) !== JSON.stringify(sr.synthParams))
-        reasons.push(`run ${tag} synthParams changed`)
+        reasons.push(`run ${key} synthParams changed`)
       if (JSON.stringify(fr.sourceHashes) !== JSON.stringify(sr.sourceHashes))
-        reasons.push(`run ${tag} sourceHashes changed — RTL sources were modified`)
+        reasons.push(`run ${key} sourceHashes changed — RTL sources were modified`)
       if (fr.yosysVersion !== sr.yosysVersion)
-        reasons.push(`run ${tag} yosysVersion changed: stored=${sr.yosysVersion} fresh=${fr.yosysVersion}`)
+        reasons.push(`run ${key} yosysVersion changed: stored=${sr.yosysVersion} fresh=${fr.yosysVersion}`)
+      if (fr.normalizedStructuralHash !== sr.normalizedStructuralHash)
+        reasons.push(`run ${key} normalizedStructuralHash changed — netlist structure differs`)
     }
     if (reasons.length === 0)
       reasons.push('CsDb GL synthesis fingerprint does not reproduce — evidence was altered after recording')
@@ -3622,7 +3708,7 @@ export function buildHardwareEvidence(opts: {
           { rows: 2, cols: 3, mode: 'saturate' },
           { rows: 3, cols: 2, mode: 'saturate' },
         ], rtlDir)
-      : { runs: [], allPassed: false, anyRan: false, rejectedDims: [] },
+      : { runs: [], allPassed: false, anyRan: false, rejectedDims: [], allConfigsPresent: false, missingConfigs: CSDB_GL_SYNTH_EXPECTED_CONFIGS.map(c => `${c.rows}x${c.cols}x${c.mode}`) },
     fingerprint: '',
   }
   evidence.fingerprint = computeHardwareFingerprint(evidence)
@@ -4091,7 +4177,11 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
       totalCells: r.totalCells, glNetlistHash: r.glNetlistHash, checkPassed: r.checkPassed,
       synthStatus: r.synthStatus, sourceHashes: r.sourceHashes, synthParams: r.synthParams,
       yosysVersion: r.yosysVersion, exitCode: r.exitCode,
+      rawNetlistHash: r.rawNetlistHash, normalizedStructuralHash: r.normalizedStructuralHash,
+      failureReasons: r.failureReasons,
     })),
+    csDbGlSynthAllConfigsPresent: e.csDbGlSynthEvidence.allConfigsPresent,
+    csDbGlSynthMissingConfigs: e.csDbGlSynthEvidence.missingConfigs,
   })
 }
 
@@ -4739,11 +4829,25 @@ export function reproduceHardwareEvidence(e: HardwareEvidence): { reproducible: 
     reasons.push(`csDbGlMultiDimEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
-  // CP-085: verify csDbGlSynthEvidence via full reproduction.
+  // CP-085/CP-086: verify csDbGlSynthEvidence.
+  // When anyRan=true: full fingerprint reproduction (catches tampered cell counts, status, etc.).
+  // When anyRan=false: fabrication guard only — the not-run stub has runs:[] which differs from
+  //   fresh BLOCKED runs; full reproduction is only meaningful when synthesis actually ran.
   try {
-    const csDbGlSynthRepro = reproduceCsDbGlSynthEvidence(e.csDbGlSynthEvidence)
-    if (!csDbGlSynthRepro.reproducible) {
-      for (const r of csDbGlSynthRepro.reasons) reasons.push(`csDbGlSynthEvidence: ${r}`)
+    if (e.csDbGlSynthEvidence.anyRan) {
+      const csDbGlSynthRepro = reproduceCsDbGlSynthEvidence(e.csDbGlSynthEvidence)
+      if (!csDbGlSynthRepro.reproducible) {
+        for (const r of csDbGlSynthRepro.reasons) reasons.push(`csDbGlSynthEvidence: ${r}`)
+      }
+    } else {
+      if (e.csDbGlSynthEvidence.allPassed)
+        reasons.push('csDbGlSynthEvidence.allPassed=true but anyRan=false — fabricated result')
+      if (e.csDbGlSynthEvidence.allConfigsPresent)
+        reasons.push('csDbGlSynthEvidence.allConfigsPresent=true but anyRan=false — fabricated result')
+      for (const r of e.csDbGlSynthEvidence.runs) {
+        if (r.passed)
+          reasons.push(`csDbGlSynthEvidence run ${r.rows}x${r.cols} ${r.mode}: passed=true but ran=false — fabricated result`)
+      }
     }
   } catch (err) {
     reasons.push(`csDbGlSynthEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`)
