@@ -6,7 +6,7 @@
  * P2 (Parallel loading): S2 PASS token present, cycle count reported.
  * P3 (Numerical correctness): S1/S5/S6/S7 PASS tokens present.
  * P4 (Performance evidence): S8 PASS token, perfTotalCycles > 0, reported.
- * P5 (Synthesis): cell count > 0, > single-bank (4125), check passed,
+ * P5 (Synthesis): cell count > 0, > single-bank (4152), check passed,
  *    netlistHash non-empty, HardwareEvidence integration, fabrication guard,
  *    hw evidence reproduces at v0.18.0.
  */
@@ -238,14 +238,14 @@ describe('CP-070 P5 — synthesis and HardwareEvidence integration', () => {
     if (r.passed) expect(r.totalCells).toBeGreaterThan(0)
   })
 
-  it('P5-synth-cell-count-greater-than-single-bank: double-buffer has more cells than single accelerator (4125)', () => {
+  it('P5-synth-cell-count-greater-than-single-bank: double-buffer has more cells than single accelerator (4152)', () => {
     const r = runYosysDoubleBufSynthesis(RTL_DIR)
-    if (r.passed) expect(r.totalCells).toBeGreaterThan(4125)
+    if (r.passed) expect(r.totalCells).toBeGreaterThan(4152)
   })
 
-  it('P5-synth-cell-count-is-8535: totalCells is 8535', () => {
+  it('P5-synth-cell-count-is-8589: totalCells is 8589', () => {
     const r = runYosysDoubleBufSynthesis(RTL_DIR)
-    if (r.passed) expect(r.totalCells).toBe(8535)
+    if (r.passed) expect(r.totalCells).toBe(8589)
   })
 
   it('P5-synth-check-passed: check -assert found 0 problems', () => {
@@ -318,12 +318,12 @@ describe('CP-070 P5 — synthesis and HardwareEvidence integration', () => {
   })
 
   it('P5-version-is-0.18.0: HARDWARE_HARNESS_VERSION is exactly 0.18.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.37.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.38.0')
   })
 
   it('P5-hw-evidence-reproduces: hw evidence reproduces at v0.18.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.37.0')
+    expect(e.harnessVersion).toBe('0.38.0')
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)
     expect(r.reasons).toHaveLength(0)

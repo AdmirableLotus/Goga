@@ -217,7 +217,8 @@ describe('CP-089 D10 genuine INT32 overflow and saturation', () => {
     const run = res.runs[0]
     expect(run.passed).toBe(true)
     expect(run.genuineOverflowRows).toBeGreaterThan(0)
-    const finals = run.measured.slice(-2).flatMap((c: any) => c.acc)
+    // CP-090: the driver now ends with post-reset runs; take the main phase's last two runs.
+    const finals = run.measured.filter((c: any) => c.run >= run.runs - 2 && c.run < run.runs).flatMap((c: any) => c.acc)
     expect(finals).toContain(2147483647)
     expect(finals).toContain(-2147483648)
   }, 300_000)

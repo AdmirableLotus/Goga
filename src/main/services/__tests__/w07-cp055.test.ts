@@ -239,7 +239,7 @@ describe('W-07 CP-055 P2 — PipelineEvidence fingerprint and reproduction', () 
   })
 
   it('P2-hw-evidence-version: HARDWARE_HARNESS_VERSION is 0.8.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.37.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.38.0')
   })
 
   it('P2-hw-evidence-pipeline: buildHardwareEvidence includes pipelineEvidence', () => {
@@ -584,7 +584,7 @@ describe('W-07 CP-055 P5 — full verification (hardware evidence, synthesis, re
     expect(result.cyclesCompleted).toBe(108)
   }, 120_000)
 
-  it('P5-synth-wrap: SATURATE=0 synthesis 4125 cells, 0 problems', () => {
+  it('P5-synth-wrap: SATURATE=0 synthesis 4152 cells, 0 problems', () => {
     const tc = probeRtlToolchain()
     if (!tc.synthesisAvailable) return
     const env = buildRtlEnv()
@@ -606,12 +606,12 @@ describe('W-07 CP-055 P5 — full verification (hardware evidence, synthesis, re
       const out = execFileSync('yosys', ['-p', script], {
         encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'], env,
       })
-      expect(out).toMatch(/4125\s+cells/)
+      expect(out).toMatch(/4152\s+cells/)
       expect(out).toMatch(/Found and reported 0 problems/)
     } finally { fs.rmSync(tmp, { recursive: true, force: true }) }
   }, 120_000)
 
-  it('P5-synth-sat: SATURATE=1 synthesis 4277 cells, 0 problems', () => {
+  it('P5-synth-sat: SATURATE=1 synthesis 4304 cells, 0 problems', () => {
     const tc = probeRtlToolchain()
     if (!tc.synthesisAvailable) return
     const env = buildRtlEnv()
@@ -633,7 +633,7 @@ describe('W-07 CP-055 P5 — full verification (hardware evidence, synthesis, re
       const out = execFileSync('yosys', ['-p', script], {
         encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'], env,
       })
-      expect(out).toMatch(/4277\s+cells/)
+      expect(out).toMatch(/4304\s+cells/)
       expect(out).toMatch(/Found and reported 0 problems/)
     } finally { fs.rmSync(tmp, { recursive: true, force: true }) }
   }, 120_000)

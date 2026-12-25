@@ -531,7 +531,7 @@ describe('W-07 CP-053 P5 — buildHardwareEvidence and synthesis', () => {
     } finally { fs.rmSync(tmp, { recursive: true, force: true }) }
   }, 120_000)
 
-  it('P5-synth-wrap-cells: SATURATE=0 cell count is 4125 (CP-051 baseline unchanged)', () => {
+  it('P5-synth-wrap-cells: SATURATE=0 cell count is 4152 (CP-051 baseline unchanged)', () => {
     const tc = probeRtlToolchain()
     if (!tc.synthesisAvailable) return
     const env = buildRtlEnv()
@@ -553,7 +553,7 @@ describe('W-07 CP-053 P5 — buildHardwareEvidence and synthesis', () => {
       const out = execFileSync('yosys', ['-p', script], {
         encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'], env,
       })
-      expect(out).toMatch(/4125\s+cells/)
+      expect(out).toMatch(/4152\s+cells/)
     } finally { fs.rmSync(tmp, { recursive: true, force: true }) }
   }, 120_000)
 

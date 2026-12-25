@@ -52,9 +52,10 @@ function perfectTraceLog(plan: CsDbTracePlan, probes: boolean): string {
 // ── P1: the register-accurate SW model (toolchain-free) ─────────────────────
 
 describe('CP-089 SW cycle model', () => {
-  it('harness version is 0.37.0 and model version is cp089-1', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.37.0')
-    expect(CSDB_CYCLE_MODEL_VERSION).toBe('cp089-1')
+  // CP-090: the model was revised with the RTL fixes (cp090-2).
+  it('harness version is 0.38.0 and model version is cp090-2', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.38.0')
+    expect(CSDB_CYCLE_MODEL_VERSION).toBe('cp090-2')
   })
 
   it('rtlMacStep wraps and saturates exactly like goga_mac.sv', () => {
@@ -85,16 +86,17 @@ describe('CP-089 SW cycle model', () => {
   })
 
   for (const c of HW_REQUIRED_CONFIGS) {
-    it(`${c.rows}x${c.cols}x${c.mode}: plan exercises every segment, both hazards, and agrees with the functional reference`, () => {
+    // CP-090: the CP-089 hazards are fixed in the RTL — the plan must now exercise NONE.
+    it(`${c.rows}x${c.cols}x${c.mode}: plan exercises every segment, no hazards, and agrees with the functional reference`, () => {
       const plan = planFor(c.rows, c.cols, c.mode)
       expect(checkPlanCaptures(plan)).toEqual([])
       expect(plan.captures.length).toBeGreaterThanOrEqual(20)
       const segs = plan.segments.map(s => s.segment)
-      for (const s of ['pipelined', 'backpressure-delayed-ack', 'partial-ack', 'premature-start-and-reset-writes',
-        'post-reset-isolation', 'acc-retain-and-reuse', 'stale-ready-partial-reload'])
+      for (const s of ['pipelined', 'backpressure-held-start-delayed-ack', 'partial-ack', 'premature-start-and-reset-writes',
+        'post-reset-isolation', 'acc-retain-fresh-reload', 'stale-and-partial-reload-rejected', 'retain-decided-at-done-exit'])
         expect(segs).toContain(s)
-      expect(plan.hazards.some(h => h.includes('SWITCH-BEFORE-OUTPUT-VALID'))).toBe(true)
-      expect(plan.hazards.some(h => h.includes('STALE-READY'))).toBe(true)
+      expect(plan.hazards).toEqual([])
+      expect(plan.modelProtocol.ok).toBe(true)
       const ev = countTraceEvents(plan.trace, plan.stimulus, true)
       expect(ev.bankSwitches).toBeGreaterThan(10)
       expect(ev.overlapCycles).toBeGreaterThan(0)
@@ -156,7 +158,10 @@ describe('CP-089 genuine overflow plan', () => {
       const crossed = plan.firstOverflowRun.filter(f => f.run >= 0)
       expect(crossed.length).toBeGreaterThanOrEqual(4)
       for (const f of crossed) expect(f.run).toBeGreaterThan(60000) // genuinely retained, not a one-tile event
-      expect(runOverflowOnCycleModel(plan)).toEqual(plan.printed)
+      const m = runOverflowOnCycleModel(plan)
+      expect(m.printed).toEqual(plan.printed)
+      expect(m.states).toEqual(plan.states)
+      expect(m.loads).toEqual(plan.loads)
       const finals = [...plan.final.bank0.acc, ...plan.final.bank1.acc]
       if (mode === 'saturate') { expect(finals).toContain(I32_MAX); expect(finals).toContain(I32_MIN) }
       else { expect(finals).not.toContain(I32_MAX); expect(finals).not.toContain(I32_MIN) }
@@ -185,15 +190,17 @@ describe('CP-089 SW model vs RTL — every field of every cycle', () => {
       expect(r.measuredEvents).toEqual(r.modelEvents)
       expect(r.rtlTraceDigest).toBe(r.expectedTraceDigest)
       expect(r.tbParams).toMatch(/probes=1$/)
-      expect(r.hazards.length).toBeGreaterThan(0)
+      expect(r.hazards).toEqual([])                 // CP-090: fixed
+      expect(r.protocol?.ok).toBe(true)
     }
     expect(computeCsDbTraceFingerprint(runCsDbTraceVerification('rtl'))).toBe(computeCsDbTraceFingerprint(res))
   }, 300_000)
 
-  it.skipIf(!SIM)('MUTATION: closing the switch-before-output_valid window changes the trace and is detected', () => {
+  // CP-090: the window is now closed in the RTL; re-opening it must be detected.
+  it.skipIf(!SIM)('MUTATION: re-opening the switch-before-output_valid window changes the trace and is detected', () => {
     const dir = mutatedRtlDir('goga_double_buffer_accelerator.sv',
-      'assign switch_ok = !active_busy_int && !active_any_pending;',
-      'assign switch_ok = !active_busy_int && !active_any_pending && !(active_bank_r ? b_done : a_done);')
+      'assign switch_ok = !active_busy_int && !active_done_int && !active_any_pending;',
+      'assign switch_ok = !active_busy_int && !active_any_pending;')
     const res = runCsDbTraceVerification('rtl', [{ rows: 4, cols: 4, mode: 'wrap' }], dir)
     expect(res.runs[0].ran).toBe(true)
     expect(res.runs[0].passed).toBe(false)
@@ -234,7 +241,8 @@ describe('CP-089 genuine INT32 overflow on the RTL', () => {
       expect(r.measured.some(c => c.ovf !== 0)).toBe(true)
     }
     const sat = res.runs.find(r => r.mode === 'saturate')!
-    const finals = sat.measured.slice(-2).flatMap(c => c.acc)
+    // CP-090: the driver now ends with post-reset runs; take the main phase's last two runs.
+    const finals = sat.measured.filter(c => c.run >= sat.runs - 2 && c.run < sat.runs).flatMap(c => c.acc)
     expect(finals).toContain(I32_MAX)
     expect(finals).toContain(I32_MIN)
   })
@@ -279,18 +287,18 @@ describe('CP-089 hardware evidence acceptance and reproduction', () => {
     expect(notRunOverflowResult('rtl').allPassed).toBe(false)
   }, 300_000)
 
-  it.skipIf(!SIM_SYNTH)('full evidence is accepted, the GL trace is bound to the GL netlist, and design findings block FPGA', () => {
+  // CP-090: the CP-089 design findings are fixed; FPGA stays blocked because no FPGA evidence exists.
+  it.skipIf(!SIM_SYNTH)('full evidence is accepted, the GL trace is bound to the GL netlist, and FPGA stays blocked', () => {
     const a = e.hardwareAcceptance
     expect(a.blockers).toEqual([])
     expect(a.accepted).toBe(true)
     for (const s of Object.values(a.sections)) expect(s.status).toBe('PASSED')
     expect(a.traceNetlistBinding.every(b => b.bound)).toBe(true)
     expect(a.extended.overflowGl.status).not.toBe('PASSED') // opt-in, not run by default
-    const kinds = a.designFindings.map(f => f.kind).sort()
-    expect(kinds).toEqual(['STALE-READY', 'SWITCH-BEFORE-OUTPUT-VALID'])
-    for (const f of a.designFindings) expect(f.configs).toHaveLength(6)
+    expect(a.designFindings).toEqual([])
     expect(a.fpgaReadiness.ready).toBe(false)
-    expect(a.fpgaReadiness.reasons.join(' ')).toMatch(/SWITCH-BEFORE-OUTPUT-VALID/)
+    expect(a.fpgaReadiness.reasons.join(' ')).toMatch(/FPGA-target synthesis/)
+    expect(a.fpgaReadiness.reasons.join(' ')).not.toMatch(/SWITCH-BEFORE-OUTPUT-VALID|STALE-READY/)
   })
 
   it.skipIf(!SIM_SYNTH)('genuine evidence reproduces', () => {
@@ -302,7 +310,7 @@ describe('CP-089 hardware evidence acceptance and reproduction', () => {
   const tamper: Array<[string, (t: HardwareEvidence) => void]> = [
     ['a trace record claiming a pass it did not earn', t => { t.csDbTraceRtlEvidence.runs[0].simLog = t.csDbTraceRtlEvidence.runs[0].simLog.replace(/acc=(-?\d+)/, (_, v) => `acc=${Number(v) + 1}`) }],
     ['altered trace event counts', t => { const r = t.csDbTraceRtlEvidence.runs[2]; r.measuredEvents!.bankSwitches++; r.modelEvents.bankSwitches++ }],
-    ['a removed hazard', t => { t.csDbTraceRtlEvidence.runs[0].hazards = [] }],
+    ['an injected hazard', t => { t.csDbTraceRtlEvidence.runs[0].hazards = ['pipelined: STALE-READY — injected'] }],
     ['a GL trace run relabelled as RTL', t => { (t.csDbTraceGlEvidence as CsDbTraceResult).level = 'rtl' }],
     ['an overflow record with a forged first-overflow run', t => { t.overflowRtlEvidence.runs[0].firstOverflowRun[0].run = 1 }],
   ]

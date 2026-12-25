@@ -1,4 +1,4 @@
-// goga_mac_output.sv — W-07 CP-051
+// goga_mac_output.sv — W-07 CP-051 / CP-090
 // Output-valid signaling for the Goga-MAC accelerator.
 //
 // output_valid[i] asserts the cycle after done asserts (registered).
@@ -16,12 +16,18 @@
 // even while done remains held. row_acked is cleared on rst_n or when the controller
 // returns to IDLE (signalled by ~done after done was asserted, i.e. done falling edge).
 //
+// CP-090 P3 fix: an acknowledgement is accepted ONLY for a row whose output_valid is
+// asserted. Previously ack[i] set row_acked[i] in any state — an ACK while the bank was
+// computing (or in the DONE cycle before output_valid registers) marked the row acknowledged,
+// so output_valid[i] never asserted for that computation and its result was never presented.
+// Early, repeated and stray acknowledgements are now ignored; unacknowledged rows hold.
+//
 // Priority (highest first):
-//   1. rst_n=0              → clear all (async)
-//   2. done falling edge    → clear row_acked (new computation starting)
-//   3. ack[i]=1             → clear output_valid[i], set row_acked[i]
-//   4. done && !row_acked[i] → set output_valid[i]
-//   5. hold
+//   1. rst_n=0                          → clear all (async)
+//   2. done falling edge                → clear row_acked (new computation starting)
+//   3. ack[i]=1 && output_valid[i]=1    → clear output_valid[i], set row_acked[i]
+//   4. done && !row_acked[i]            → set output_valid[i]
+//   5. hold (ack[i] on a non-valid row is ignored)
 //
 // No hardware latency, throughput, power or area is claimed.
 
@@ -58,8 +64,8 @@ module goga_mac_output #(
       end
 
       for (int i = 0; i < ROWS; i++) begin
-        if (ack[i]) begin
-          // ack: clear output_valid and mark row as acknowledged
+        if (ack[i] && output_valid[i]) begin
+          // CP-090: ack accepted only for a valid row — clear output_valid, mark acknowledged
           output_valid[i] <= 1'b0;
           row_acked[i]    <= 1'b1;
         end else if (done && !row_acked[i]) begin

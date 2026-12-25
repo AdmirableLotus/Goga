@@ -1,4 +1,4 @@
-// goga_accelerator.sv — W-07 CP-059
+// goga_accelerator.sv — W-07 CP-059 / CP-090
 // Top-level integrated Goga-MAC accelerator.
 //
 // CP-045 P2 fixes:
@@ -13,6 +13,12 @@
 //   persist across back-to-back column tiles.  The host asserts acc_retain before the
 //   first tile and deasserts it on the final tile so the array_clr fires on the next IDLE
 //   entry (beginning of the next row-group or standalone MVM).
+// CP-090 P2: fresh-buffer contract — an accepted start (start && ready) consumes the loaded
+//   flags of both buffers, so the next start requires a complete fresh reload (every weight
+//   row and the activation vector). Readiness is consumed ONLY by an accepted start; a start
+//   outside READY changes nothing. A buffer write in the accept cycle itself is not accepted
+//   (the stored data the computation reads cannot change as it launches). acc_retain is
+//   independent of freshness: it only controls whether IDLE clears the accumulators.
 //
 // Connects:
 //   goga_weight_buffer    — ROWS × COLS INT8 weight storage
@@ -103,9 +109,14 @@ module goga_accelerator #(
   // Gate buffer writes when busy OR outputs pending
   // (CP-045 P2: prevent writes during active computation;
   //  CP-051: prevent writes while results are still being consumed)
+  // CP-090: start_accept — the controller is READY and start is asserted (READY→RUNNING).
+  logic ready_int;
+  logic start_accept;
+  assign start_accept = start & ready_int;
+
   logic wt_wr_en_gated, act_wr_en_gated;
-  assign wt_wr_en_gated  = wt_wr_en  & ~busy_int & ~any_pending;
-  assign act_wr_en_gated = act_wr_en & ~busy_int & ~any_pending;
+  assign wt_wr_en_gated  = wt_wr_en  & ~busy_int & ~any_pending & ~start_accept;
+  assign act_wr_en_gated = act_wr_en & ~busy_int & ~any_pending & ~start_accept;
 
   // Weight buffer
   goga_weight_buffer #(.ROWS(ROWS), .COLS(COLS)) wbuf (
@@ -114,6 +125,7 @@ module goga_accelerator #(
     .wr_en     (wt_wr_en_gated),
     .wr_row    (wt_wr_row),
     .wr_data   (wt_wr_data),
+    .consume   (start_accept),
     .col_idx   (col_idx),
     .w_col     (w_col),
     .all_loaded(wt_loaded)
@@ -125,6 +137,7 @@ module goga_accelerator #(
     .rst_n   (rst_n),
     .wr_en   (act_wr_en_gated),
     .wr_data (act_wr_data),
+    .consume (start_accept),
     .col_idx (col_idx),
     .x_out   (x_out),
     .loaded  (act_loaded)
@@ -168,7 +181,7 @@ module goga_accelerator #(
     .ack_all   (ack_all),
     .wt_loaded (wt_loaded),
     .act_loaded(act_loaded),
-    .ready     (ready),
+    .ready     (ready_int),
     .busy      (busy_int),
     .done      (done_pulse),
     .idle      (idle_out),
@@ -176,12 +189,22 @@ module goga_accelerator #(
     .en        (en)
   );
 
+  assign ready = ready_int;
   assign busy = busy_int;
   assign done = done_pulse;
   // CP-059: assert clr only when controller is in IDLE AND acc_retain is not asserted.
   // When acc_retain=1, the accumulators persist into the next column tile.
-  // When acc_retain=0 (default), clr fires on every IDLE entry (original behaviour).
-  assign array_clr = idle_out & rst_n & ~acc_retain;
+  // CP-090 P2: the clear decision is taken in ONE cycle — the first IDLE cycle after the bank
+  // leaves DONE — so retention is independent of buffer freshness: a bank now stays IDLE until
+  // it is completely reloaded, and how long that reload takes must not decide whether the
+  // accumulators survive. (Before CP-090 stale load flags made that IDLE cycle the only one.)
+  // Reset clears the accumulators directly; idle_d resets to 1 so reset release is no IDLE entry.
+  logic idle_d;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) idle_d <= 1'b1;
+    else        idle_d <= idle_out;
+  end
+  assign array_clr = idle_out & rst_n & ~acc_retain & ~idle_d;
 
   // Output-valid
   goga_mac_output #(.ROWS(ROWS)) out_reg (

@@ -54,10 +54,17 @@ import {
   CSDB_CYCLE_MODEL_VERSION, CSDB_TRACE_MIN_DIM, buildCsDbTracePlan, emitTraceStimulus, traceDigest,
   countTraceEvents, verifyTraceOutput, buildOverflowPlan, runOverflowOnCycleModel, emitOverflowVectors,
   verifyOverflowOutput,
-  type CsDbTracePlan, type TraceEventCounts, type OverflowPlan, type OverflowCapture,
+  type CsDbTracePlan, type TraceEventCounts, type OverflowPlan, type OverflowCapture, type OverflowState,
+  type ProtocolReport, type ProtocolCounts,
 } from './csdbcycle'
+import {
+  encodePreservedNetlist, decodePreservedNetlist, deriveFromNetlist, crossCheckSynthEvidence, parseYosysStat,
+  sha256Hex, type NetlistDerivation,
+} from './synthevidence'
 
-export const HARDWARE_HARNESS_VERSION = '0.37.0'
+export { decodePreservedNetlist } from './synthevidence'
+
+export const HARDWARE_HARNESS_VERSION = '0.38.0'
 
 /** CP-086 P4 / CP-088 P2: the authoritative, deep-frozen six-configuration manifest
  *  (alias of HW_REQUIRED_CONFIGS). Reproduction always uses the complete manifest. */
@@ -955,6 +962,8 @@ export interface HardwareEvidence {
   csDbTraceRtlEvidence: CsDbTraceResult
   /** CP-089: cycle-exact SW-model vs synthesized-netlist event trace (all six manifest configs, ports). */
   csDbTraceGlEvidence: CsDbTraceResult
+  /** CP-090 P1: RTL traces on the stress shapes that reach the DONE-before-output-valid window. */
+  csDbTraceStressRtlEvidence: CsDbTraceResult
   /** CP-089: genuine INT32 overflow and saturation on the RTL (4×4, wrap and saturate). */
   overflowRtlEvidence: CsDbOverflowResult
   /** CP-089: extended — genuine overflow on the synthesized netlist (only when opts.glOverflow). */
@@ -1097,8 +1106,8 @@ export function runRtlCsDbVectorComparison(
         blocker: `RTL CsDb vec testbench output failed exact verification: ${exactV.reasons.slice(0, 3).join('; ')}`,
         output: sim.trim(), vectorHash, tbSourceHash }
     }
-    const overlapMatch = sim.match(/OVERLAP_CYCLES:\s*(\d+)/i)
-    const overlapCycles = overlapMatch ? Number(overlapMatch[1]) : 0
+    // CP-090 P4: the bounded, exactly-verified measurement — never a default.
+    const overlapCycles = exactV.overlapCycles
     return {
       ran: true, passed: true, output: sim.trim(), blocker: null, failureKind: null,
       runsAttempted: runs.length, rowComparisons: reportedRows, vectorHash, tbSourceHash,
@@ -1535,6 +1544,14 @@ function glRunInconsistencies(r: CsDbGlMultiDimRunResult): string[] {
   if (r.synthScriptHash !== sha256Text(r.synthScript ?? '')) out.push('synthScriptHash does not match synthScript')
   const sat: 0 | 1 = r.mode === 'saturate' ? 1 : 0
   if (r.synthScript !== buildCsDbGlSynthScript(r.rows, r.cols, sat)) out.push('synthScript is not the authoritative GL synthesis script')
+  // CP-090 P4: synthesis measurements re-derive from the preserved log.
+  if (!r.synthLog) { out.push('passed without a preserved synthesis log'); return out }
+  const fromLog = assessYosysSynth(r.synthLog)
+  if (fromLog.totalCells !== r.totalCells) out.push(`totalCells=${String(r.totalCells)} is not what the preserved synthesis log reports (${fromLog.totalCells})`)
+  if (fromLog.checkPassed !== r.checkPassed) out.push('checkPassed does not derive from the preserved synthesis log')
+  if (extractYosysVersion(r.synthLog) !== r.yosysVersion) out.push(`yosysVersion=${String(r.yosysVersion)} is not what the preserved synthesis log reports`)
+  const st = parseYosysStat(r.synthLog)
+  if (!st.hierarchy || st.hierarchy.cells !== r.totalCells) out.push('preserved synthesis log has no design hierarchy total matching totalCells')
   return out
 }
 
@@ -1601,6 +1618,13 @@ export interface CsDbGlSynthRunResult {
   normalizedStructuralHash: string
   /** CP-086 P1: reasons synthesis was not accepted as VERIFIED (empty when VERIFIED). */
   failureReasons: string[]
+  /**
+   * CP-090 P4: the gate-level netlist itself, preserved as gzip + base64 (decodePreservedNetlist).
+   * Preserved like the log — never part of a fingerprint; rawNetlistHash binds its bytes.
+   */
+  netlist: string
+  /** CP-090 P4: structural measurements re-derived from the preserved netlist (null until synthesized). */
+  derivedFromNetlist: NetlistDerivation | null
 }
 
 export interface CsDbGlSynthResult {
@@ -1644,7 +1668,21 @@ function synthRunInconsistencies(r: CsDbGlSynthRunResult): string[] {
   if (r.synthScript !== buildCsDbGlSynthScript(r.rows, r.cols, sat)) out.push('synthScript is not the authoritative GL synthesis script')
   if (!r.synthParams || r.synthParams.ROWS !== r.rows || r.synthParams.COLS !== r.cols || r.synthParams.SATURATE !== sat)
     out.push('synthParams do not match the declared configuration')
-  if (!r.synthLog) out.push('passed without a preserved synthesis log')
+  if (!r.synthLog) { out.push('passed without a preserved synthesis log'); return out }
+  // CP-090 P4: every measurement re-derives from the preserved log and the preserved netlist.
+  const fromLog = assessYosysSynth(r.synthLog)
+  if (fromLog.totalCells !== r.totalCells) out.push(`totalCells=${String(r.totalCells)} is not what the preserved log reports (${fromLog.totalCells})`)
+  if (fromLog.checkPassed !== r.checkPassed) out.push('checkPassed does not derive from the preserved log')
+  if (fromLog.failureReasons.length > 0) out.push(`preserved log does not pass the structural checks: ${fromLog.failureReasons.join('; ')}`)
+  if (extractYosysVersion(r.synthLog) !== r.yosysVersion) out.push(`yosysVersion=${String(r.yosysVersion)} is not what the preserved log reports`)
+  let net = ''
+  try { net = decodePreservedNetlist(r.netlist) } catch (err) { out.push(`passed without a decodable preserved netlist: ${errText(err)}`); return out }
+  if (sha256Hex(net) !== r.rawNetlistHash) out.push('preserved netlist does not hash to rawNetlistHash')
+  if (sha256Text(normalizeNetlist(net)) !== r.normalizedStructuralHash) out.push('normalizedStructuralHash does not derive from the preserved netlist')
+  let derived: NetlistDerivation | null = null
+  try { derived = deriveFromNetlist(net) } catch (err) { out.push(`preserved netlist cannot be analysed: ${errText(err)}`) }
+  if (derived && JSON.stringify(derived) !== JSON.stringify(r.derivedFromNetlist)) out.push('derivedFromNetlist does not derive from the preserved netlist')
+  for (const x of crossCheckSynthEvidence(r.synthLog, net, r.rows, r.cols)) out.push(`log/netlist cross-check: ${x}`)
   return out
 }
 
@@ -1690,6 +1728,7 @@ export function runRtlCsDbGlSynth(
       synthStatus: 'BLOCKED', sourceHashes, synthScript: '', synthParams,
       yosysVersion: '', exitCode: -1, synthLog: '', synthLogHash: '', synthScriptHash: '',
       rawNetlistHash: '', normalizedStructuralHash: '', failureReasons: ['toolchain not available'],
+      netlist: '', derivedFromNetlist: null,
     }
     if (!tc.synthesisAvailable) { results.push(noRun); continue }
 
@@ -1724,11 +1763,17 @@ export function runRtlCsDbGlSynth(
         continue
       }
       let normalizedStructuralHash = ''
-      try { normalizedStructuralHash = sha256Text(normalizeNetlist(fs.readFileSync(glNetlistPath, 'utf8'))) }
+      let netlistText = ''
+      try { netlistText = fs.readFileSync(glNetlistPath, 'utf8'); normalizedStructuralHash = sha256Text(normalizeNetlist(netlistText)) }
       catch { normalizedStructuralHash = '(error)' }
       const { totalCells, checkPassed, failureReasons } = assessYosysSynth(yosysOut)
+      // CP-090 P4: preserve the netlist and cross-check it against the log and the configuration.
+      const netPart = { netlist: netlistText ? encodePreservedNetlist(netlistText) : '', derivedFromNetlist: null as NetlistDerivation | null }
+      try { netPart.derivedFromNetlist = deriveFromNetlist(netlistText) } catch { netPart.derivedFromNetlist = null }
+      if (sha256Hex(netlistText) !== rawNetlistHash) failureReasons.push('netlist text read back does not match the netlist file hash')
+      for (const x of crossCheckSynthEvidence(yosysOut, netlistText, rows, cols)) failureReasons.push(`log/netlist cross-check: ${x}`)
       if (failureReasons.length > 0) {
-        results.push({ ...noRun, ...scriptPart, ...logPart, ran: true, failureKind: 'runtime-error', synthStatus: 'FAILED',
+        results.push({ ...noRun, ...scriptPart, ...logPart, ...netPart, ran: true, failureKind: 'runtime-error', synthStatus: 'FAILED',
           blocker: `Yosys GL synth did not pass all checks for ${key}: ${failureReasons.join('; ')}`,
           totalCells, glNetlistHash: rawNetlistHash, checkPassed, rawNetlistHash, normalizedStructuralHash, failureReasons })
         continue
@@ -1737,7 +1782,7 @@ export function runRtlCsDbGlSynth(
         rows, cols, mode, ran: true, passed: true,
         totalCells, glNetlistHash: rawNetlistHash, checkPassed: true, blocker: null, failureKind: null,
         synthStatus: 'VERIFIED', sourceHashes, synthParams, ...scriptPart, ...logPart,
-        rawNetlistHash, normalizedStructuralHash, failureReasons: [],
+        rawNetlistHash, normalizedStructuralHash, failureReasons: [], ...netPart,
       })
     } finally {
       try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
@@ -1787,6 +1832,7 @@ function synthRunStable(r: CsDbGlSynthRunResult) {
     rawNetlistHash: r.rawNetlistHash,
     normalizedStructuralHash: r.normalizedStructuralHash,
     failureReasons: r.failureReasons,
+    derivedFromNetlist: r.derivedFromNetlist ?? null,
   }
 }
 
@@ -1874,7 +1920,7 @@ export function reproduceCsDbGlSynthEvidence(
 // ── CP-088: hardware acceptance (derived, never assigned) ───────────────────
 
 export type HwSectionName = 'multiDimRtl' | 'csDbMultiDimRtl' | 'csDbGlMultiDim' | 'csDbGlSynth'
-  | 'csDbTraceRtl' | 'csDbTraceGl' | 'overflowRtl'
+  | 'csDbTraceRtl' | 'csDbTraceGl' | 'csDbTraceStressRtl' | 'overflowRtl'
 
 export interface HardwareAcceptance {
   /** TRUE only when every required section PASSED on the full manifest and every GL netlist is bound. */
@@ -1898,10 +1944,19 @@ export interface HardwareAcceptance {
    * Acceptance means software, RTL and netlist AGREE; it does not mean the design is hazard-free.
    */
   designFindings: Array<{ kind: string; configs: string[]; description: string }>
-  /** CP-089: FPGA implementation must not start while design findings are open. */
+  /**
+   * CP-089/CP-090: FPGA implementation must not start while design findings are open. CP-090:
+   * also never ready while FPGA-specific evidence (target synthesis, place-and-route, timing)
+   * does not exist — acceptance is simulation and generic-gate evidence only.
+   */
   fpgaReadiness: { ready: boolean; reasons: string[] }
   blockers: string[]
 }
+
+/** CP-090: FPGA-specific evidence this harness does not produce (FPGA work is out of scope). */
+export const FPGA_EVIDENCE_NOT_PRESENT: ReadonlyArray<string> = Object.freeze([
+  'no FPGA-target synthesis, place-and-route or static timing analysis evidence exists',
+])
 
 /** CP-088: derive hardware acceptance from the run records of all four sections. */
 export function evaluateHardwareAcceptance(e: {
@@ -1911,6 +1966,7 @@ export function evaluateHardwareAcceptance(e: {
   csDbGlSynthEvidence: CsDbGlSynthResult
   csDbTraceRtlEvidence?: CsDbTraceResult
   csDbTraceGlEvidence?: CsDbTraceResult
+  csDbTraceStressRtlEvidence?: CsDbTraceResult
   overflowRtlEvidence?: CsDbOverflowResult
   overflowGlEvidence?: CsDbOverflowResult
 }): HardwareAcceptance {
@@ -1933,6 +1989,18 @@ export function evaluateHardwareAcceptance(e: {
     csDbGlSynth: derive('csDbGlSynth', e.csDbGlSynthEvidence, synthRunInconsistencies),
     csDbTraceRtl: derive('csDbTraceRtl', e.csDbTraceRtlEvidence ?? { runs: [], rejectedDims: [] }, traceRunInconsistencies),
     csDbTraceGl: derive('csDbTraceGl', e.csDbTraceGlEvidence ?? { runs: [], rejectedDims: [] }, traceRunInconsistencies),
+    csDbTraceStressRtl: (() => {
+      const a = aggregateTraceStress(e.csDbTraceStressRtlEvidence)
+      if (e.csDbTraceStressRtlEvidence && e.csDbTraceStressRtlEvidence.level !== 'rtl') blockers.push('csDbTraceStressRtl: section level is not rtl')
+      if (a.status !== 'PASSED') {
+        const first = (e.csDbTraceStressRtlEvidence?.runs ?? []).find(r => r.passed !== true)?.blocker
+        blockers.push(`csDbTraceStressRtl: ${a.status} (${a.passedCount}/${STRESS_KEYS.length} stress configs passed` +
+          `${a.missingConfigs.length ? `; missing ${a.missingConfigs.join(', ')}` : ''}` +
+          `${a.inconsistencies.length ? `; ${a.inconsistencies[0].slice(0, 200)}` : ''}${first ? `; first blocker: ${String(first).slice(0, 200)}` : ''})`)
+      }
+      return { status: a.status, scope: (a.status === 'PASSED' ? 'acceptance' : 'diagnostic') as HwScope,
+        executedCount: a.executedCount, passedCount: a.passedCount, missingConfigs: a.missingConfigs }
+    })(),
     overflowRtl: (() => {
       const runs = e.overflowRtlEvidence?.runs ?? []
       const a = aggregateOverflow(runs, CSDB_OVERFLOW_RUNS)
@@ -1980,6 +2048,7 @@ export function evaluateHardwareAcceptance(e: {
   const fpgaReasons: string[] = []
   if (!accepted) fpgaReasons.push('hardware evidence is not accepted')
   for (const f of designFindings) fpgaReasons.push(`open design finding ${f.kind} (${f.configs.length} configs)`)
+  for (const x of FPGA_EVIDENCE_NOT_PRESENT) fpgaReasons.push(x)
   return {
     accepted, manifestVersion: HW_MANIFEST_VERSION, requiredConfigs: [...HW_REQUIRED_KEYS],
     sections, netlistBinding, traceNetlistBinding, extended, designFindings,
@@ -3129,9 +3198,8 @@ export function runRtlDoubleBufferVectorComparisonV2(
         blocker: `RTL double-buffer v2 vec testbench output failed exact verification: ${exactV.reasons.slice(0, 3).join('; ')}`,
         output: sim.trim(), vectorHash, tbSourceHash }
     }
-    // Parse overlap cycles from output: "OVERLAP_CYCLES: N"
-    const overlapMatch = sim.match(/OVERLAP_CYCLES:\s*(\d+)/i)
-    const overlapCycles = overlapMatch ? Number(overlapMatch[1]) : 0
+    // CP-090 P4: the bounded, exactly-verified measurement — never a default.
+    const overlapCycles = exactV.overlapCycles
     const tbParamsMatch = sim.match(/TB_PARAMS:[^\n]*/i)
     const tbParams = tbParamsMatch ? tbParamsMatch[0].trim() : ''
     return {
@@ -3238,8 +3306,21 @@ export function runRtlDoubleBufComparison(
         failureKind: 'runtime-error', scenariosPassed: 0, perfTotalCycles: 0, tbSourceHash }
     }
     const scenariosPassed = Number(passMatch[1])
-    const perfMatch = sim.match(/PASS S8:.*?total_cycles=(\d+)/i)
-    const perfTotalCycles = perfMatch ? Number(perfMatch[1]) : 0
+    const perfMatches = [...sim.matchAll(/PASS S8:.*?total_cycles=(\d+)\s+\(ROWS=(\d+)\s+COLS=(\d+)\)/gi)]
+    const perfTotalCycles = perfMatches.length === 1 ? Number(perfMatches[0][1]) : 0
+    // CP-090 P4: S8 runs four tiles; fewer than 4×COLS compute edges plus one complete load is impossible.
+    const perfProblem = perfMatches.length !== 1 ? `expected exactly 1 S8 performance measurement, found ${perfMatches.length}`
+      : (() => {
+        const [r8, c8] = [Number(perfMatches[0][2]), Number(perfMatches[0][3])]
+        const min = 4 * c8 + r8 + 1
+        if (!Number.isSafeInteger(perfTotalCycles) || perfTotalCycles > 0xFFFFFFFF) return `S8 total_cycles=${perfTotalCycles} is not a 32-bit count`
+        if (perfTotalCycles < min) return `S8 total_cycles=${perfTotalCycles} is below the ${min} cycles four ${r8}x${c8} tiles need (impossible measurement)`
+        return ''
+      })()
+    if (perfProblem) {
+      return { ran: true, passed: false, output: sim.trim(), blocker: `RTL double-buffer testbench: ${perfProblem}`,
+        failureKind: 'runtime-error', scenariosPassed, perfTotalCycles: 0, tbSourceHash }
+    }
     if (scenariosPassed !== 8) {
       return { ran: true, passed: false, output: sim.trim(),
         blocker: `RTL double-buffer testbench reported ${scenariosPassed} scenarios (expected 8)`,
@@ -3820,6 +3901,7 @@ export function buildHardwareEvidence(opts: {
       : notRunGlSynthResult(),
     csDbTraceRtlEvidence: opts.runSimulation ? runCsDbTraceVerification('rtl', HW_REQUIRED_CONFIGS, rtlDir) : notRunTraceResult('rtl'),
     csDbTraceGlEvidence: opts.runSimulation ? runCsDbTraceVerification('gl', HW_REQUIRED_CONFIGS, rtlDir) : notRunTraceResult('gl'),
+    csDbTraceStressRtlEvidence: opts.runSimulation ? runCsDbTraceVerification('rtl', CSDB_TRACE_STRESS_CONFIGS, rtlDir) : notRunTraceResult('rtl'),
     overflowRtlEvidence: opts.runSimulation ? runCsDbOverflowVerification('rtl', CSDB_OVERFLOW_REQUIRED_MODES, rtlDir) : notRunOverflowResult('rtl'),
     overflowGlEvidence: opts.runSimulation && opts.glOverflow
       ? runCsDbOverflowVerification('gl', CSDB_OVERFLOW_REQUIRED_MODES, rtlDir)
@@ -4266,6 +4348,7 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     // CP-089: bind trace and overflow evidence.
     csDbTraceRtlFingerprint: e.csDbTraceRtlEvidence ? computeCsDbTraceFingerprint(e.csDbTraceRtlEvidence) : null,
     csDbTraceGlFingerprint: e.csDbTraceGlEvidence ? computeCsDbTraceFingerprint(e.csDbTraceGlEvidence) : null,
+    csDbTraceStressRtlFingerprint: e.csDbTraceStressRtlEvidence ? computeCsDbTraceFingerprint(e.csDbTraceStressRtlEvidence) : null,
     overflowRtlFingerprint: e.overflowRtlEvidence ? computeCsDbOverflowFingerprint(e.overflowRtlEvidence) : null,
     overflowGlFingerprint: e.overflowGlEvidence ? computeCsDbOverflowFingerprint(e.overflowGlEvidence) : null,
     // CP-088: bind the derived hardware acceptance.
@@ -4949,6 +5032,8 @@ export function reproduceHardwareEvidence(
     try { reasons.push(...reproduceTraceSection(label, e[label], level, rtlDir)) }
     catch (err) { reasons.push(`${label} reproduction failed: ${err instanceof Error ? err.message : String(err)}`) }
   }
+  try { reasons.push(...reproduceTraceStressSection('csDbTraceStressRtlEvidence', e.csDbTraceStressRtlEvidence, rtlDir)) }
+  catch (err) { reasons.push(`csDbTraceStressRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`) }
   for (const [label, level] of [['overflowRtlEvidence', 'rtl'], ['overflowGlEvidence', 'gl']] as const) {
     try { reasons.push(...reproduceOverflowSection(label, e[label], level, rtlDir)) }
     catch (err) { reasons.push(`${label} reproduction failed: ${err instanceof Error ? err.message : String(err)}`) }
@@ -5096,8 +5181,10 @@ export interface TraceRunRecord {
   firstMismatchCycle: number
   captures: number
   segments: string[]
-  /** Design hazards the SW model exercised; reproduced by the hardware only if passed. */
+  /** Design hazards the SW model exercised (CP-090: must be empty for a pass). */
   hazards: string[]
+  /** CP-090 P4: independent port-level protocol verdict on the HARDWARE trace (null until it ran). */
+  protocol: ProtocolReport | null
   modelEvents: TraceEventCounts
   /** Events counted from the simulator's own trace (null until it ran). */
   measuredEvents: TraceEventCounts | null
@@ -5170,6 +5257,7 @@ export function runCsDbTraceVerification(
       modelVersion: CSDB_CYCLE_MODEL_VERSION, cyclesSimulated: plan.stimulus.length,
       cyclesCompared: 0, fieldsCompared: 0, mismatchedCycles: -1, firstMismatchCycle: -1,
       captures: plan.captures.length, segments: plan.segments.map(s => s.segment), hazards: [...plan.hazards],
+      protocol: null,
       modelEvents: countTraceEvents(plan.trace, plan.stimulus, probes), measuredEvents: null,
       stimulusHash: sha256Text(stim), expectedTraceDigest: traceDigest(plan, probes), rtlTraceDigest: '',
       tbSourceHash: depHashes[CSDB_TRACE_TB_FILE], depHashes,
@@ -5224,7 +5312,7 @@ export function runCsDbTraceVerification(
         cyclesCompared: v.cyclesCompared, fieldsCompared: v.fieldsCompared,
         mismatchedCycles: v.mismatchedCycles, firstMismatchCycle: v.firstMismatchCycle,
         measuredEvents: v.measuredEvents, rtlTraceDigest: v.rtlTraceDigest, tbParams: v.tbParams,
-        validationReasons: v.reasons, simLog: log, simLogHash: sha256Text(log),
+        protocol: v.protocol, validationReasons: v.reasons, simLog: log, simLogHash: sha256Text(log),
       })
     } catch (err) {
       runs.push({ ...base, failureKind: 'compile-error', blocker: `trace verification could not be prepared for ${key}: ${errText(err)}` })
@@ -5265,7 +5353,12 @@ function traceRunInconsistencies(r: TraceRunRecord): string[] {
       out.push('comparison counts do not derive from the preserved log')
     if (JSON.stringify(v.measuredEvents) !== JSON.stringify(r.measuredEvents)) out.push('measuredEvents do not derive from the preserved log')
     if (v.tbParams !== r.tbParams) out.push('tbParams does not derive from the preserved log')
+    if (JSON.stringify(v.protocol) !== JSON.stringify(r.protocol)) out.push('protocol verdict does not derive from the preserved log')
   }
+  // CP-090 P4: SW/RTL agreement is not enough — the independent protocol checker must pass too.
+  if (!r.protocol || r.protocol.ok !== true || !Array.isArray(r.protocol.violations) || r.protocol.violations.length > 0)
+    out.push('passed without a clean independent protocol verdict')
+  if (Array.isArray(r.hazards) && r.hazards.length > 0) out.push('passed although the SW model exercised design hazards')
   if (r.rtlTraceDigest !== r.expectedTraceDigest) out.push('hardware trace digest differs from the SW model trace digest')
   if (r.mismatchedCycles !== 0 || r.cyclesCompared !== r.cyclesSimulated || !(r.cyclesSimulated > 0)) out.push('passed without comparing every cycle')
   if (Array.isArray(r.validationReasons) && r.validationReasons.length > 0) out.push('passed despite validation reasons')
@@ -5285,6 +5378,53 @@ export function notRunTraceResult(level: HwLevel): CsDbTraceResult {
   const aggregate = aggregateHwRuns([], [])
   return { level, runs: [], allPassed: false, anyRan: false, rejectedDims: [], aggregate,
     manifestVersion: HW_MANIFEST_VERSION, modelVersion: CSDB_CYCLE_MODEL_VERSION }
+}
+
+/**
+ * CP-090 P1: shapes where the DONE-before-output-valid window can coincide with a fresh,
+ * READY load bank (COLS >= ROWS+2). No manifest shape reaches it, so these RTL traces are
+ * required in addition to the manifest — they must observe held starts in that window.
+ */
+export const CSDB_TRACE_STRESS_CONFIGS: ReadonlyArray<{ rows: number; cols: number; mode: 'wrap' | 'saturate' }> = Object.freeze([
+  Object.freeze({ rows: 2, cols: 8, mode: 'wrap' as const }),
+  Object.freeze({ rows: 2, cols: 8, mode: 'saturate' as const }),
+  Object.freeze({ rows: 3, cols: 6, mode: 'wrap' as const }),
+])
+const STRESS_KEYS = CSDB_TRACE_STRESS_CONFIGS.map(c => hwConfigKey(c))
+
+/** CP-090 P1: derive the stress-trace verdict from its run records. */
+export function aggregateTraceStress(res: CsDbTraceResult | undefined): {
+  status: HwAggregateStatus; missingConfigs: string[]; inconsistencies: string[]; executedCount: number; passedCount: number
+} {
+  const runs = Array.isArray(res?.runs) ? res!.runs : []
+  const inconsistencies: string[] = []
+  const counts = new Map<string, number>()
+  for (const r of runs) {
+    const key = hwConfigKey(r)
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+    if (typeof r.ran !== 'boolean' || typeof r.passed !== 'boolean')
+      inconsistencies.push(`${key}: execution flags must be boolean (ran=${JSON.stringify(r.ran)} passed=${JSON.stringify(r.passed)})`)
+    if (!STRESS_KEYS.includes(key)) inconsistencies.push(`${key}: not a stress configuration`)
+    if (r.level !== 'rtl') inconsistencies.push(`${key}: stress trace is not an RTL run`)
+    if (r.passed === true && r.ran !== true) inconsistencies.push(`${key}: passed=true but ran=false`)
+    if (r.passed === true && r.blocker !== null) inconsistencies.push(`${key}: passed=true but blocker is set`)
+    if (r.passed !== true && r.blocker === null) inconsistencies.push(`${key}: passed=false without a blocker`)
+    for (const x of traceRunInconsistencies(r)) inconsistencies.push(`${key}: ${x}`)
+    if (r.passed === true && !((r.protocol?.counts?.startsHeldInDoneWindow ?? 0) > 0))
+      inconsistencies.push(`${key}: passed without observing a start held in the DONE-before-output-valid window`)
+  }
+  const dups = [...counts].filter(([, n]) => n > 1).map(([k]) => k)
+  if (dups.length) inconsistencies.push(`duplicate stress configs: ${dups.join(', ')}`)
+  const missingConfigs = STRESS_KEYS.filter(k => !counts.has(k))
+  let status: HwAggregateStatus
+  if (runs.length === 0) status = 'EMPTY'
+  else if (inconsistencies.length > 0) status = 'INCONSISTENT'
+  else if (runs.some(r => (r.ran === true && r.passed !== true) || (r.passed !== true && r.failureKind !== null && r.failureKind !== 'toolchain-missing'))) status = 'FAILED'
+  else if (runs.some(r => r.ran !== true)) status = 'BLOCKED'
+  else if (missingConfigs.length > 0) status = 'INCOMPLETE'
+  else status = 'PASSED'
+  return { status, missingConfigs, inconsistencies,
+    executedCount: runs.filter(r => r.ran === true).length, passedCount: runs.filter(r => r.ran === true && r.passed === true).length }
 }
 
 /** CP-089: deterministic fingerprint of a trace section (raw logs excluded). */
@@ -5321,7 +5461,18 @@ export interface OverflowRunRecord {
   swModelAgrees: boolean
   /** Captures printed by the testbench (first/last 4 runs and every overflow-mask change). */
   measured: OverflowCapture[]
+  /** CP-090 P5: every computation the testbench performs (N main + 1 pending + 2 after reset). */
+  totalRuns: number
+  /** CP-090 P5: held / cleared / reset port states measured by the testbench. */
+  states: OverflowState[]
+  /** CP-090 P5: load accounting measured by the testbench (null until it ran). */
+  measuredLoads: {
+    starts: number; completeReloads: number; startsWithoutReload: number; weightRowWrites: number; activationWrites: number
+  } | null
+  /** Rising edges since the last reset release (= DUT free_cyc). */
   clockEdges: number
+  /** CP-090: rising edges with rst_n=1 over the whole simulation. */
+  totalEdges: number
   freeCyc: number
   vectorHash: string
   tbSourceHash: string
@@ -5346,18 +5497,48 @@ export interface CsDbOverflowResult {
   note: string
 }
 
-function overflowSemantics(plan: OverflowPlan): { genuine: number; ok: boolean } {
-  let genuine = 0, ok = true
+/**
+ * CP-089/CP-090 P5: what the plan demonstrates. Genuine positive AND negative INT32 overflow;
+ * saturate clamps / wrap wraps every overflowed accumulator; the overflow flags are sticky
+ * (still set in the held state and carried by the retained pending run); clearing and reset
+ * recover (zero accumulators and flags); computations after reset start from zero.
+ */
+function overflowSemantics(plan: OverflowPlan): { genuine: number; positive: number; negative: number; ok: boolean; reasons: string[] } {
+  let genuine = 0, positive = 0, negative = 0
+  const reasons: string[] = []
   for (const f of plan.firstOverflowRun) {
     if (f.run < 0) continue
     genuine++
+    const tile = f.bank === 0 ? plan.tileA : plan.tileB
+    let step = 0
+    for (let c = 0; c < tile.x.length; c++) step += tile.W[f.row][c] * tile.x[c]
+    if (step > 0) positive++; else if (step < 0) negative++
     const fin = f.bank === 0 ? plan.final.bank0 : plan.final.bank1
     const acc = fin.acc[f.row]
     const clamped = acc === 2147483647 || acc === -2147483648
-    if (plan.saturate === 1 ? !clamped : clamped) ok = false
-    if (((fin.ovf >> f.row) & 1) !== 1) ok = false
+    if (plan.saturate === 1 ? !clamped : clamped) reasons.push(`bank ${f.bank} row ${f.row} is not ${plan.saturate === 1 ? 'clamped' : 'wrapped'}`)
+    if (((fin.ovf >> f.row) & 1) !== 1) reasons.push(`bank ${f.bank} row ${f.row} overflow flag is not set at the end of the main phase`)
   }
-  return { genuine, ok: ok && genuine > 0 }
+  if (genuine === 0) reasons.push('no accumulator overflowed')
+  if (positive === 0) reasons.push('no positive overflow')
+  if (negative === 0) reasons.push('no negative overflow')
+  const held = plan.states.find(x => x.phase === 'held'), cleared = plan.states.find(x => x.phase === 'cleared'), reset = plan.states.find(x => x.phase === 'reset')
+  const heldBank = held ? (held.ab === 0 ? plan.final.bank0 : plan.final.bank1) : null
+  if (!held || !heldBank || held.of !== heldBank.ovf || held.of === 0) reasons.push('overflow flags are not held (sticky) after the main phase')
+  if ((plan.pending.ovf & plan.final.bank1.ovf) !== plan.final.bank1.ovf || plan.final.bank1.ovf === 0)
+    reasons.push('retained run does not carry the sticky overflow flags')
+  if (!cleared || cleared.of !== 0 || cleared.acc.some(v => v !== 0)) reasons.push('clearing (acc_retain=0) does not recover zero accumulators and flags')
+  if (!reset || reset.of !== 0 || reset.lr !== 0 || reset.acc.some(v => v !== 0)) reasons.push('reset does not recover the idle state')
+  if (plan.afterReset.length !== 2 || plan.afterReset.some(c => c.ovf !== 0)) reasons.push('computations after reset do not start from a clean state')
+  return { genuine, positive, negative, ok: reasons.length === 0, reasons }
+}
+
+function measuredLoadsOf(v: { loads: { starts: number; weightRows: number; act: number; incompleteStarts: number } | null }): OverflowRunRecord['measuredLoads'] {
+  if (!v.loads) return null
+  return {
+    starts: v.loads.starts, completeReloads: v.loads.starts - v.loads.incompleteStarts, startsWithoutReload: v.loads.incompleteStarts,
+    weightRowWrites: v.loads.weightRows, activationWrites: v.loads.act,
+  }
 }
 
 /**
@@ -5391,7 +5572,8 @@ export function runCsDbOverflowVerification(
       blocker: toolsOk ? null : (tc.blockerMessage || 'RTL simulation/synthesis toolchain unavailable'),
       failureKind: toolsOk ? null : 'toolchain-missing',
       runs: nRuns, predictedCaptures: 0, printedCompared: 0, firstOverflowRun: [], genuineOverflowRows: 0,
-      overflowSemanticsVerified: false, swModelAgrees: false, measured: [], clockEdges: -1, freeCyc: -1,
+      overflowSemanticsVerified: false, swModelAgrees: false, measured: [], totalRuns: 0, states: [], measuredLoads: null,
+      clockEdges: -1, totalEdges: -1, freeCyc: -1,
       vectorHash: '', tbSourceHash: depHashes[CSDB_OVERFLOW_TB_FILE], depHashes,
       params: { ROWS: rows, COLS: cols, SATURATE: sat }, gl: emptyGlBinding(),
       tbParams: '', validationReasons: [], simLog: '', simLogHash: '',
@@ -5405,11 +5587,10 @@ export function runCsDbOverflowVerification(
     const vec = emitOverflowVectors(plan)
     Object.assign(base, {
       predictedCaptures: plan.printed.length, firstOverflowRun: plan.firstOverflowRun,
-      genuineOverflowRows: sem.genuine, vectorHash: sha256Text(vec),
+      genuineOverflowRows: sem.genuine, vectorHash: sha256Text(vec), totalRuns: plan.totalRuns,
     })
     if (!toolsOk) { runs.push(base); continue }
-    let swModelAgrees = false
-    try { swModelAgrees = JSON.stringify(runOverflowOnCycleModel(plan)) === JSON.stringify(plan.printed) } catch { swModelAgrees = false }
+    const swModelAgrees = overflowModelAgrees(plan)
     base.swModelAgrees = swModelAgrees
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `goga-ovf-${level}-${mode}-`))
     try {
@@ -5453,14 +5634,18 @@ export function runCsDbOverflowVerification(
       const v = verifyOverflowOutput(log, plan)
       const reasons = [...v.reasons]
       if (!swModelAgrees) reasons.push('register-accurate SW model disagrees with the BigInt overflow reference')
-      if (!sem.ok) reasons.push(`plan does not demonstrate ${mode === 'saturate' ? 'saturation' : 'wrap-around'} of every overflowed accumulator`)
+      if (!sem.ok) reasons.push(`plan does not demonstrate the required overflow semantics: ${sem.reasons.slice(0, 3).join('; ')}`)
+      const measuredLoads = measuredLoadsOf(v)
+      if (!measuredLoads || measuredLoads.startsWithoutReload !== 0 || measuredLoads.completeReloads !== measuredLoads.starts)
+        reasons.push('a computation started without a complete fresh reload')
       const ok = reasons.length === 0
       runs.push({
         ...base, ran: true, passed: ok,
         blocker: ok ? null : `${level.toUpperCase()} overflow (${mode}) failed exact verification: ${reasons.slice(0, 3).join('; ')}`,
         failureKind: ok ? null : 'runtime-error',
         printedCompared: v.printedCompared, overflowSemanticsVerified: ok && sem.ok, measured: v.measured,
-        clockEdges: v.clockEdges, freeCyc: v.freeCyc, tbParams: v.tbParams, validationReasons: reasons,
+        states: v.states, measuredLoads,
+        clockEdges: v.clockEdges, totalEdges: v.totalEdges, freeCyc: v.freeCyc, tbParams: v.tbParams, validationReasons: reasons,
         simLog: log, simLogHash: sha256Text(log),
       })
     } catch (err) {
@@ -5485,17 +5670,24 @@ function overflowRunInconsistencies(r: OverflowRunRecord): string[] {
     if (JSON.stringify(r.firstOverflowRun) !== JSON.stringify(plan.firstOverflowRun)) out.push('firstOverflowRun does not derive from the BigInt reference')
     if (r.genuineOverflowRows !== overflowSemantics(plan).genuine) out.push('genuineOverflowRows does not derive from the BigInt reference')
     if (r.vectorHash !== sha256Text(emitOverflowVectors(plan))) out.push('vectorHash does not derive from the overflow plan')
+    if (r.totalRuns !== 0 && r.totalRuns !== plan.totalRuns) out.push('totalRuns does not derive from the overflow plan')
   }
-  if (!r.passed) return out
+  if (r.passed !== true) return out
+  if (r.totalRuns !== plan?.totalRuns) out.push('passed without the full computation count')
   if (!r.simLog) { out.push('passed without a preserved simulator log'); return out }
   if (plan) {
     const v = verifyOverflowOutput(r.simLog, plan)
     if (!v.ok) out.push(`preserved simulator log does not verify: ${v.reasons.slice(0, 2).join('; ')}`)
     if (JSON.stringify(v.measured) !== JSON.stringify(r.measured)) out.push('measured captures do not derive from the preserved log')
-    if (v.clockEdges !== r.clockEdges || v.freeCyc !== r.freeCyc) out.push('clock measurements do not derive from the preserved log')
+    if (v.clockEdges !== r.clockEdges || v.freeCyc !== r.freeCyc || v.totalEdges !== r.totalEdges) out.push('clock measurements do not derive from the preserved log')
     if (v.printedCompared !== r.printedCompared) out.push('printedCompared does not derive from the preserved log')
+    if (JSON.stringify(v.states) !== JSON.stringify(r.states)) out.push('held/cleared/reset states do not derive from the preserved log')
+    if (JSON.stringify(measuredLoadsOf(v)) !== JSON.stringify(r.measuredLoads)) out.push('measuredLoads do not derive from the preserved log')
     if (!overflowSemantics(plan).ok) out.push('plan does not demonstrate the claimed overflow semantics')
+    if (r.swModelAgrees !== overflowModelAgrees(plan)) out.push('swModelAgrees does not derive from the SW model')
   }
+  if (!r.measuredLoads || r.measuredLoads.startsWithoutReload !== 0 || r.measuredLoads.completeReloads !== r.measuredLoads.starts)
+    out.push('passed although a computation started without a complete fresh reload')
   if (!r.swModelAgrees) out.push('passed although the SW model disagrees with the BigInt reference')
   if (!r.overflowSemanticsVerified) out.push('passed without verified overflow semantics')
   if (!(r.genuineOverflowRows > 0)) out.push('passed without any genuine overflow')
@@ -5505,6 +5697,22 @@ function overflowRunInconsistencies(r: OverflowRunRecord): string[] {
   return out
 }
 
+/** CP-090: the register-accurate SW model reproduces the BigInt plan (captures, states, loads). */
+const overflowModelCache = new Map<string, boolean>()
+function overflowModelAgrees(plan: OverflowPlan): boolean {
+  const key = `${plan.saturate}:${plan.runs}:${sha256Text(emitOverflowVectors(plan))}`
+  const hit = overflowModelCache.get(key)
+  if (hit !== undefined) return hit
+  let ok = false
+  try {
+    const m = runOverflowOnCycleModel(plan)
+    ok = JSON.stringify(m.printed) === JSON.stringify(plan.printed) && JSON.stringify(m.states) === JSON.stringify(plan.states) &&
+      JSON.stringify(m.loads) === JSON.stringify(plan.loads)
+  } catch { ok = false }
+  overflowModelCache.set(key, ok)
+  return ok
+}
+
 /** CP-089: derive the overflow section verdict from its run records. */
 function aggregateOverflow(runs: ReadonlyArray<OverflowRunRecord>, nRuns: number) {
   const list = Array.isArray(runs) ? runs : []
@@ -5512,6 +5720,8 @@ function aggregateOverflow(runs: ReadonlyArray<OverflowRunRecord>, nRuns: number
   const counts = new Map<string, number>()
   for (const r of list) {
     counts.set(r.mode, (counts.get(r.mode) ?? 0) + 1)
+    if (typeof r.ran !== 'boolean' || typeof r.passed !== 'boolean')
+      inconsistencies.push(`${r.mode}: execution flags must be boolean (ran=${JSON.stringify(r.ran)} passed=${JSON.stringify(r.passed)})`)
     if (r.passed && !r.ran) inconsistencies.push(`${r.mode}: passed=true but ran=false`)
     if (r.passed && r.blocker !== null) inconsistencies.push(`${r.mode}: passed=true but blocker is set`)
     if (r.passed && r.failureKind !== null) inconsistencies.push(`${r.mode}: passed=true but failureKind=${r.failureKind}`)
@@ -5523,12 +5733,12 @@ function aggregateOverflow(runs: ReadonlyArray<OverflowRunRecord>, nRuns: number
   let status: HwAggregateStatus
   if (list.length === 0) status = 'EMPTY'
   else if (inconsistencies.length > 0 || dups.length > 0) status = 'INCONSISTENT'
-  else if (list.some(r => (r.ran && !r.passed) || (!r.passed && r.failureKind !== null && r.failureKind !== 'toolchain-missing'))) status = 'FAILED'
-  else if (list.some(r => !r.ran)) status = 'BLOCKED'
+  else if (list.some(r => (r.ran === true && r.passed !== true) || (r.passed !== true && r.failureKind !== null && r.failureKind !== 'toolchain-missing'))) status = 'FAILED'
+  else if (list.some(r => r.ran !== true)) status = 'BLOCKED'
   else if (missingModes.length > 0 || nRuns !== CSDB_OVERFLOW_RUNS || list.some(r => r.runs !== CSDB_OVERFLOW_RUNS)) status = 'INCOMPLETE'
   else status = 'PASSED'
   if (dups.length > 0) inconsistencies.push(`duplicate modes: ${dups.join(', ')}`)
-  return { allPassed: status === 'PASSED', anyRan: list.some(r => r.ran), status, missingModes: [...missingModes], inconsistencies }
+  return { allPassed: status === 'PASSED', anyRan: list.some(r => r.ran === true), status, missingModes: [...missingModes], inconsistencies }
 }
 
 export function notRunOverflowResult(level: HwLevel, note = ''): CsDbOverflowResult {
@@ -5556,6 +5766,32 @@ function reproduceTraceSection(label: string, stored: CsDbTraceResult | undefine
   if (stored.modelVersion !== CSDB_CYCLE_MODEL_VERSION) reasons.push(`${label}.modelVersion=${String(stored.modelVersion)} is not ${CSDB_CYCLE_MODEL_VERSION}`)
   reasons.push(...reproduceMultiDimSection(label, stored, traceRunInconsistencies,
     () => runCsDbTraceVerification(level, HW_REQUIRED_CONFIGS, rtlDir), computeCsDbTraceFingerprint, traceRunStable))
+  return reasons
+}
+
+/** CP-090 P1: the stress trace section — derived verdict + re-execution on the stress shapes. */
+function reproduceTraceStressSection(label: string, stored: CsDbTraceResult | undefined, rtlDir: string): string[] {
+  if (!stored || !Array.isArray(stored.runs)) return [`${label} is malformed or missing`]
+  const reasons: string[] = []
+  if (stored.level !== 'rtl') reasons.push(`${label}.level=${String(stored.level)} is not rtl`)
+  if (stored.modelVersion !== CSDB_CYCLE_MODEL_VERSION) reasons.push(`${label}.modelVersion=${String(stored.modelVersion)} is not ${CSDB_CYCLE_MODEL_VERSION}`)
+  const derivedAgg = aggregateHwRuns(stored.runs, stored.rejectedDims ?? [], traceRunInconsistencies)
+  reasons.push(...checkStoredAggregate(`${label}.aggregate`, stored.aggregate ?? {}, derivedAgg))
+  const st = aggregateTraceStress(stored)
+  if (st.inconsistencies.length > 0) reasons.push(`${label} run records are inconsistent: ${st.inconsistencies.slice(0, 3).join('; ')}`)
+  if (derivedAgg.anyRan) {
+    const fresh = runCsDbTraceVerification('rtl', CSDB_TRACE_STRESS_CONFIGS, rtlDir)
+    if (computeCsDbTraceFingerprint(fresh) !== computeCsDbTraceFingerprint(stored)) {
+      reasons.push(`${label} does not reproduce on re-execution`)
+      for (const key of STRESS_KEYS) {
+        const sr = stored.runs.find(r => hwConfigKey(r) === key), fr = fresh.runs.find(r => hwConfigKey(r) === key)
+        if (!sr || !fr) { reasons.push(`${label} ${key}: ${!sr ? 'absent from stored evidence' : 'absent from fresh run'}`); continue }
+        const ss = traceRunStable(sr) as Record<string, unknown>, fs2 = traceRunStable(fr) as Record<string, unknown>
+        const diff = Object.keys(fs2).filter(k => JSON.stringify(ss[k]) !== JSON.stringify(fs2[k]))
+        if (diff.length > 0) reasons.push(`${label} ${key}: fields differ on re-execution: ${diff.join(', ')}`)
+      }
+    }
+  }
   return reasons
 }
 

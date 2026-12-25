@@ -1,10 +1,11 @@
-// goga_activation_buffer.sv — W-07 CP-044
+// goga_activation_buffer.sv — W-07 CP-044 / CP-090
 // Activation input buffer: COLS signed INT8 cells.
 //
 // Loading protocol (one cycle with wr_en=1):
 //   - Drive wr_data with COLS bytes of INT8 activations.
 //   - Assert wr_en for one cycle. All cells are registered on the rising clock edge.
 //   - loaded asserts the cycle after wr_en.
+//   - CP-090 P2: `consume` (an accepted start) clears loaded; the stored activations are kept.
 //
 // Read protocol (combinational):
 //   - Drive col_idx with the column index.
@@ -16,8 +17,8 @@
 //   - Loading: 1 cycle.
 //   - Read: combinational (zero additional cycles).
 //
-// Not simulated on this host (no RTL toolchain). Arithmetic verified via macbuffer.ts.
-// Toolchain blocker: iverilog/verilator/yosys not installed.
+// Simulated with Icarus Verilog and synthesized with Yosys as part of the double-buffer
+// evidence (CP-070 onward); see docs/engineering/W07-goga-mac-hardware.md.
 
 `timescale 1ns/1ps
 module goga_activation_buffer #(
@@ -28,6 +29,8 @@ module goga_activation_buffer #(
   // Write port
   input  logic                              wr_en,
   input  logic signed [COLS-1:0][7:0]      wr_data,
+  // CP-090: clear loaded (accepted start consumed this data)
+  input  logic                              consume,
   // Read port (combinational)
   input  logic [$clog2(COLS)-1:0]          col_idx,
   output logic signed [7:0]                x_out,
@@ -41,6 +44,8 @@ module goga_activation_buffer #(
     if (!rst_n) begin
       mem    <= '0;
       loaded <= 1'b0;
+    end else if (consume) begin
+      loaded <= 1'b0;                    // data kept; freshness consumed
     end else if (wr_en) begin
       mem    <= wr_data;
       loaded <= 1'b1;

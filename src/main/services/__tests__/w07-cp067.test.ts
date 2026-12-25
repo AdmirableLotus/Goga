@@ -3,7 +3,7 @@
  *
  * P1 (10): Synthesis runner — wrap (SATURATE=0) passes or BLOCKED, cell count > 0,
  *          no errors, script hash, RTL source hash, no fabrication, synthesis-available guard.
- * P2 (10): Cell count evidence — wrap=4125, sat=4277, sat > wrap, deterministic,
+ * P2 (10): Cell count evidence — wrap=4152, sat=4304, sat > wrap, deterministic,
  *          bound in hw fingerprint, in output.
  * P3 (10): Hash evidence — synthScriptHash matches disk file, rtlSourceHash matches
  *          disk file, wrap and sat script hashes differ, deterministic, bound in fingerprint.
@@ -106,14 +106,14 @@ describe('W-07 CP-067 P1 — synthesis runner SATURATE=0', () => {
 // ── P2: Cell count evidence ───────────────────────────────────────────────────
 
 describe('W-07 CP-067 P2 — cell count evidence', () => {
-  it('P2-wrap-cell-count-4125: totalCells is 4125 for SATURATE=0', () => {
+  it('P2-wrap-cell-count-4152: totalCells is 4152 for SATURATE=0', () => {
     const r = runYosysAcceleratorSynthesis(0)
-    if (r.passed) expect(r.totalCells).toBe(4125)
+    if (r.passed) expect(r.totalCells).toBe(4152)
   })
 
-  it('P2-sat-cell-count-4277: totalCells is 4277 for SATURATE=1', () => {
+  it('P2-sat-cell-count-4304: totalCells is 4304 for SATURATE=1', () => {
     const r = runYosysAcceleratorSynthesis(1)
-    if (r.passed) expect(r.totalCells).toBe(4277)
+    if (r.passed) expect(r.totalCells).toBe(4304)
   })
 
   it('P2-sat-greater-than-wrap: SATURATE=1 has more cells than SATURATE=0', () => {
@@ -160,16 +160,16 @@ describe('W-07 CP-067 P2 — cell count evidence', () => {
 
   it('P2-wrap-cell-count-in-output: output contains the wrap cell count string', () => {
     const r = runYosysAcceleratorSynthesis(0)
-    if (r.passed) expect(r.output).toMatch(/4125\s+cells/)
+    if (r.passed) expect(r.output).toMatch(/4152\s+cells/)
   })
 
   it('P2-sat-cell-count-in-output: output contains the sat cell count string', () => {
     const r = runYosysAcceleratorSynthesis(1)
-    if (r.passed) expect(r.output).toMatch(/4277\s+cells/)
+    if (r.passed) expect(r.output).toMatch(/4304\s+cells/)
   })
 
   it('P2-wrap-cell-count-less-than-tile-dispatch: wrap accelerator has fewer cells than tile-dispatch', () => {
-    // tile-dispatch wraps the accelerator with dispatch logic: 5202 > 4125
+    // tile-dispatch wraps the accelerator with dispatch logic: 5202 > 4152
     const r = runYosysAcceleratorSynthesis(0)
     if (r.passed) expect(r.totalCells).toBeLessThan(5202)
   })
@@ -293,7 +293,7 @@ describe('W-07 CP-067 P4 — HardwareEvidence integration', () => {
 
 describe('W-07 CP-067 P5 — full verification', () => {
   it('P5-version-is-0.16.0: HARDWARE_HARNESS_VERSION is exactly 0.16.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.37.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.38.0')
   })
 
   it('P5-wrap-synthesis-passes-when-available: SATURATE=0 synthesis passes when yosys is available', () => {
@@ -301,7 +301,7 @@ describe('W-07 CP-067 P5 — full verification', () => {
     if (tc.synthesisAvailable) {
       const r = runYosysAcceleratorSynthesis(0)
       expect(r.passed).toBe(true)
-      expect(r.totalCells).toBe(4125)
+      expect(r.totalCells).toBe(4152)
     }
   })
 
@@ -310,7 +310,7 @@ describe('W-07 CP-067 P5 — full verification', () => {
     if (tc.synthesisAvailable) {
       const r = runYosysAcceleratorSynthesis(1)
       expect(r.passed).toBe(true)
-      expect(r.totalCells).toBe(4277)
+      expect(r.totalCells).toBe(4304)
     }
   })
 

@@ -4,13 +4,57 @@ This file maps each checkpoint requirement to its implementation, its tests, and
 produce. It was created at CP-088; earlier checkpoints are recorded in their own engineering
 documents and commit messages, not here.
 
-## Standing constraints (verified at CP-089)
+## Standing constraints (verified at CP-090)
 
 | Constraint | Status | How verified |
 |---|---|---|
-| W-01 risk-state baseline preserved at `760763f` | Preserved | `feature/risk-state-hardening` and `origin/feature/risk-state-hardening` both at `760763f` (checked at CP-089); CP-088 and CP-089 touch no trading code |
-| `GOGA_SELFDEV_ACCEPTED` unset | Unset | Checked in the CP-088 and CP-089 shell environments (bash and PowerShell); not set by any change |
-| No broker execution, real-money trading, external scanning, uncontained model-code execution, automatic self-installation, deployment, or merge to main | Respected | CP-088 and CP-089 changes are limited to `maclab/`, its tests, docs, `scripts/copy-rtl-assets.js` and the `build:main` script; the only tools run were local Icarus Verilog and Yosys, on local RTL |
+| W-01 risk-state baseline preserved at `760763f` | Preserved | `feature/risk-state-hardening`, `origin/feature/risk-state-hardening` and the live remote (`git ls-remote`) all at `760763f`, checked at CP-090. CP-088 to CP-090 touch no trading code |
+| `GOGA_SELFDEV_ACCEPTED` unset | Unset | Checked in the CP-090 bash and PowerShell environments. No change sets it |
+| No broker execution, real-money trading, external scanning, uncontained model-code execution, automatic self-installation, deployment, or merge to main | Respected | CP-090 changes are limited to `maclab/` (TS and RTL), its tests and docs. The only tools run were local Icarus Verilog and Yosys, on local RTL |
+| No FPGA implementation | Respected | No FPGA-target synthesis, place-and-route or timing was run. `fpgaReadiness.ready = false` |
+
+## W-07 CP-090 — safe bank switching, fresh buffers, valid-row ack, evidence integrity
+
+Branch `feature/w07-goga-mac`, base `85a7b02`, harness `0.38.0`, manifest `cp088-1` (unchanged),
+cycle model `cp090-2`. Acceptance record:
+[W07-goga-mac-hardware.md](W07-goga-mac-hardware.md) (CP-090 section).
+
+**Overall: ACCEPTED on this host for the stated scope.**
+
+- All eight sections are `PASSED` and `designFindings` is empty.
+- The evidence reproduces from the source tree and from `dist/`.
+- **FPGA readiness: NOT READY.** No FPGA-target synthesis, place-and-route or STA evidence exists.
+- The work is pending independent review.
+
+| Req | Requirement | Implementation (`src/main/services/maclab/`) | Tests (`src/main/services/__tests__/`) | Evidence |
+|---|---|---|---|---|
+| P1 | No switch in the DONE → output-valid transition, or with outputs unacknowledged | `rtl/goga_double_buffer_accelerator.sv` `switch_ok = !active_busy && !active_done && !active_any_pending` | regression R1 (6 configs + 3 window configs); `w07-cp090.test.ts` mutations, stress section | 2×8 and 3×6: `startsHeldInDoneWindow = 2`; 0 mismatches |
+| P1 | No lost, duplicated or misrouted results; delayed and partial acks; consecutive MVMs | `csdbprotocol.ts` `checkCsDbProtocol` (per-bank expected results, BigInt) | "model protocol on 6 manifest + 3 stress configs", port-trace tamper cases | 4×4: 33 runs verified, 34 delayed-ack cycles, 6 partial-ack cycles |
+| P2 | Separate fresh weight and activation validity per bank; reject no or partial reload; consume only on accepted start | `rtl/goga_weight_buffer.sv`, `rtl/goga_activation_buffer.sv` `consume`; `rtl/goga_accelerator.sv` `start_accept`, write gating | regression R2 (6 configs); mutations "freshness never consumed", "writes in accept cycle" | 4×4: 7 starts rejected (no reload), 16 rejected (partial), 7 writes dropped in the accept cycle |
+| P2 | Retention independent of freshness; no reuse exceptions | `rtl/goga_accelerator.sv` `array_clr = idle_out & rst_n & ~acc_retain & ~idle_d`; `csdbcycle.ts` `retainDecisionIndependentOfReload` | mutation "retention decided over the whole IDLE window"; legacy Scenario I | 3 retained runs, 11 cycles with retain low while a result is retained |
+| P3 | Premature ACK reproduced on the RTL, then fixed; ack only valid rows; outputs stable | `rtl/goga_mac_output.sv` `if (ack[i] && output_valid[i])` | regression R3 (6 configs); mutation "ack of non-valid rows"; fault `ackAnyRow` | 4×4: 48 early and 4 repeated acks ignored |
+| P4 | Non-boolean execution flags rejected | `hwmanifest.ts` `aggregateHwRuns`; `hardware.ts` `aggregateOverflow`, `aggregateTraceStress` | regression R4 | `"false"`, `"true"`, `1` and mixed values → not PASSED |
+| P4 | Impossible cycle measurements rejected in legacy parsers | `verifyVecTbOutput` bounds; strict S8 `total_cycles`; `exactV.overlapCycles` | regression R5 | — |
+| P4 | Synthesis measurements derived from preserved logs and netlists | `synthevidence.ts`; `synthRunInconsistencies`, `glRunInconsistencies` | regression R6; "synthesis evidence is derived…" | Netlist preserved and re-hashed; one-flop cut, forged cells and wrong dims rejected |
+| P4 | Independent protocol assertions, not only RTL/SW agreement | `checkCsDbProtocol`, `PROTOCOL_REQUIRED_COVERAGE`; `traceRunInconsistencies` | regression R7; fault replay (4 faults × 2 configs) | 6 + 3 configs `protocol.ok` |
+| P5 | Overflow driver meets the fresh-buffer contract | `rtl/csdb_overflow_tb.sv` (reload while the other bank computes), `measuredLoads` | regression R8; `w07-cp089.test.ts` overflow | 66 203 starts = 66 203 complete reloads, 0 without reload |
+| P5 | Positive and negative overflow, wrap and saturate; sticky flags, recovery, reset | `overflowSemantics`, `overflowModelAgrees`, `overflowRunInconsistencies` | `w07-cp089.test.ts`, `w07-cp089-gl-overflow.slow.test.ts` | Held of=3 and pending ovf=5; cleared and reset states zero; saturate clamps at ±INT32 limits; GL wrap + saturate passed (1646 s) |
+| P6 | Regression tests at `85a7b02` written before the fix | `w07-cp090-regression.test.ts` | — | At `85a7b02`: 36 failed / 5 passed (41). After: 41/41 |
+| P6 | All configs, Icarus, Yosys, GL; source and packaged reproduction; suite, typechecks, build | — | full suite | 4197 passed / 1 skipped (190 files + 1 skipped); both `tsc` clean; `npm run build` exit 0; `dist/` reproduces (45.5 s) |
+
+### CP-089 open design findings: status
+
+- **SWITCH-BEFORE-OUTPUT-VALID**: **closed** (P1).
+- **STALE-READY**: **closed** (P2).
+- **Premature ACK** (found in CP-090): **closed** (P3).
+
+### Remaining limitations
+
+- The retention decision changed. It is now taken once, at the first IDLE cycle after DONE.
+- Agreement is shown by simulation, not proven formally.
+- The P1 window is covered at RTL level only (3 stress configs).
+- GL overflow is opt-in.
+- No FPGA evidence exists.
 
 ## W-07 CP-089 — clock-stepped trace verification, genuine overflow, packaged reproduction
 

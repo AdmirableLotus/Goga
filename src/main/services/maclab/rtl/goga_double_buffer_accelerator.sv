@@ -1,4 +1,4 @@
-// goga_double_buffer_accelerator.sv — W-07 CP-070
+// goga_double_buffer_accelerator.sv — W-07 CP-070 / CP-090
 //
 // Double-buffered accelerator: two independent goga_accelerator banks (A and B).
 // While bank A computes, bank B can be loaded with the next tile's weights and
@@ -26,18 +26,30 @@
 //     to the active bank automatically.
 //
 // Backpressure / overwrite prevention:
-//   - load_bank_ready: load_bank has both buffers loaded and is waiting for start.
-//   - switch_ok: active_bank is not busy and not holding output_valid (ack_all fired).
+//   - load_bank_ready: load_bank has a complete FRESH load (CP-090) and is waiting for start.
+//   - switch_ok: the active bank's previous transaction is fully complete — not busy, not
+//     DONE, and no output_valid row pending (every row acknowledged).
 //   - start_to_load: start is forwarded to load_bank only when switch_ok.
 //   - If !switch_ok, start is suppressed; load_bank stays READY; host must retry.
+//
+// CP-090 P1 fix: switch_ok previously omitted the DONE state. In the cycle the active bank
+//   enters DONE its output_valid has not registered yet (it is registered from done), so
+//   switch_ok was 1 for exactly that cycle: a held start switched banks, the finished
+//   results were never presented, and the orphaned bank could never be acknowledged.
+//   switch_ok now also requires !active_done, so a switch waits for the complete
+//   acknowledgement (DONE exits only on ack_all).
 //
 // Reset isolation:
 //   - rst_n resets both banks independently.
 //   - active_bank register resets to 0.
 //
-// Accumulator retention:
-//   - acc_retain is forwarded to the active bank (the one computing).
-//   - The load bank ignores acc_retain (it is idle).
+// Accumulator retention (CP-090):
+//   - acc_retain is applied to BOTH banks: while it is 1, neither bank clears its
+//     accumulators in IDLE; while it is 0, an IDLE bank clears. Retention is therefore
+//     independent of buffer freshness and of which bank is active. (Previously only the
+//     active bank saw acc_retain; retention across alternating banks survived only because
+//     stale loaded flags moved the idle bank out of IDLE after one cycle.)
+//   - Retention never permits a start without a complete fresh reload.
 //
 // No hardware latency, throughput, power or silicon area is claimed.
 // Functional equivalence verified by double_buffer_tb.sv against BigInt reference.
@@ -130,7 +142,10 @@ module goga_double_buffer_accelerator #(
   assign active_any_pending = active_bank_r ? |b_output_valid : |a_output_valid;
   logic active_busy_int;
   assign active_busy_int = active_bank_r ? b_busy : a_busy;
-  assign switch_ok = !active_busy_int && !active_any_pending;
+  logic active_done_int;
+  assign active_done_int = active_bank_r ? b_done : a_done;
+  // CP-090 P1: the previous transaction must be complete — not busy, not DONE, nothing pending.
+  assign switch_ok = !active_busy_int && !active_done_int && !active_any_pending;
 
   // load_bank_ready: load bank is READY (both buffers loaded, waiting for start)
   logic load_bank_ready_int;
@@ -162,10 +177,10 @@ module goga_double_buffer_accelerator #(
   assign a_ack = active_bank_r ? '0 : ack;
   assign b_ack = active_bank_r ? ack : '0;
 
-  // ── acc_retain routing: to active bank ─────────────────────────────────────
+  // ── acc_retain routing: to both banks (CP-090) ─────────────────────────────
   logic a_acc_retain, b_acc_retain;
-  assign a_acc_retain = acc_retain & ~active_bank_r;
-  assign b_acc_retain = acc_retain &  active_bank_r;
+  assign a_acc_retain = acc_retain;
+  assign b_acc_retain = acc_retain;
 
   // ── bank A instance ─────────────────────────────────────────────────────────
   goga_accelerator #(
@@ -216,6 +231,6 @@ module goga_double_buffer_accelerator #(
   assign ovf          = active_bank_r ? b_ovf          : a_ovf;
   assign output_valid = active_bank_r ? b_output_valid : a_output_valid;
   assign active_busy  = active_busy_int;
-  assign active_done  = active_bank_r ? b_done         : a_done;
+  assign active_done  = active_done_int;
 
 endmodule

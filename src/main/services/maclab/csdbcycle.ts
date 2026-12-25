@@ -1,5 +1,5 @@
 /**
- * W-07 CP-089 — register-accurate, clock-stepped software model of
+ * W-07 CP-089 / CP-090 — register-accurate, clock-stepped software model of
  * goga_double_buffer_accelerator, a closed-loop stimulus driver, and exact
  * software-versus-RTL event-trace verification.
  *
@@ -27,8 +27,28 @@
  */
 
 import crypto from 'crypto'
+import { checkCsDbProtocol, PROTOCOL_REQUIRED_COVERAGE, protocolCoverageGaps, type ProtocolReport, type ProtocolCounts } from './csdbprotocol'
 
-export const CSDB_CYCLE_MODEL_VERSION = 'cp089-1'
+export { checkCsDbProtocol, PROTOCOL_REQUIRED_COVERAGE, protocolCoverageGaps } from './csdbprotocol'
+export type { ProtocolReport, ProtocolCounts, ProtocolInput, ProtocolPost } from './csdbprotocol'
+
+export const CSDB_CYCLE_MODEL_VERSION = 'cp090-2'
+
+/**
+ * CP-090: optional re-enabling of the CP-089 RTL defects, for negative testing only.
+ * Each fault restores one corrected behaviour exactly as goga_*.sv behaved at 85a7b02.
+ * The verified model (no faults) is what the RTL is compared with.
+ */
+export interface CsDbModelFaults {
+  /** P1: switch_ok omits DONE (a start is accepted in the DONE-before-output_valid cycle). */
+  switchInDone?: boolean
+  /** P2: loaded flags never clear (a bank stays READY on consumed data). */
+  staleReady?: boolean
+  /** P3: ack is accepted for any row in any state (premature ack suppresses output_valid). */
+  ackAnyRow?: boolean
+  /** Pre-CP-090-fix retention: clear on EVERY IDLE cycle with acc_retain=0 (depends on reload time). */
+  idleWindowClear?: boolean
+}
 
 const I32_MIN = -2147483648
 const I32_MAX = 2147483647
@@ -84,6 +104,8 @@ interface Bank {
   acc: number[]; ovf: boolean[]
   ov: boolean[]; rowAcked: boolean[]
   donePrev: boolean; doneD1: boolean
+  /** CP-090: controller was IDLE on the previous cycle (retention decision only on IDLE entry). */
+  idleD: boolean
 }
 
 function clog2(n: number): number { let b = 0; while ((1 << b) < n) b++; return b }
@@ -110,7 +132,7 @@ function resetBank(rows: number, cols: number): Bank {
     amem: Array(cols).fill(0), actLoaded: false,
     acc: Array(rows).fill(0), ovf: Array(rows).fill(false),
     ov: Array(rows).fill(false), rowAcked: Array(rows).fill(false),
-    donePrev: false, doneD1: false,
+    donePrev: false, doneD1: false, idleD: true,
   }
 }
 
@@ -130,14 +152,16 @@ export class CsDbCycleModel {
   private fc = 0
   private readonly cntMask: number
   private readonly colsMinus1: number
+  readonly faults: Readonly<CsDbModelFaults>
 
-  constructor(rows: number, cols: number, saturate: boolean) {
+  constructor(rows: number, cols: number, saturate: boolean, faults: CsDbModelFaults = {}) {
     for (const [k, v] of [['rows', rows], ['cols', cols]] as const) {
       if (!isInt(v) || v < CSDB_TRACE_MIN_DIM || v > CSDB_TRACE_MAX_DIM)
         throw new Error(`CsDbCycleModel: ${k}=${String(v)} is not a supported integer in [${CSDB_TRACE_MIN_DIM},${CSDB_TRACE_MAX_DIM}]`)
     }
     if (typeof saturate !== 'boolean') throw new Error('CsDbCycleModel: saturate must be boolean')
     this.rows = rows; this.cols = cols; this.saturate = saturate
+    this.faults = Object.freeze({ ...faults })
     this.cntMask = (1 << clog2(cols)) - 1
     this.colsMinus1 = (cols - 1) & this.cntMask
     this.resetRegs()
@@ -168,8 +192,11 @@ export class CsDbCycleModel {
   private comb(k: Bank, i: BankIn) {
     const busy = k.state === RUNNING, done = k.state === DONE, idle = k.state === IDLE
     const pend = k.ov.some(Boolean)
-    const wtG = i.wt && !busy && !pend
-    const actG = i.act && !busy && !pend
+    // CP-090 P2: an accepted start (READY && start) consumes freshness; writes in that cycle are not accepted.
+    const startAccept = i.start && k.state === READY
+    const blockInAccept = startAccept && !this.faults.staleReady
+    const wtG = i.wt && !busy && !pend && !blockInAccept
+    const actG = i.act && !busy && !pend && !blockInAccept
     const wtLoaded = k.rowLoaded.every(Boolean)
     let ackAll = k.doneD1
     for (let r = 0; r < this.rows && ackAll; r++) if (k.ov[r] && !((i.ack >> r) & 1)) ackAll = false
@@ -181,7 +208,9 @@ export class CsDbCycleModel {
       case RUNNING: if (k.colCnt === this.colsMinus1) next = DONE; break
       case DONE: if (ackAll) next = IDLE; break
     }
-    return { busy, done, idle, wtG, actG, next, clr: idle && !i.retain }
+    // CP-090 P2: the clear decision is taken only in the first IDLE cycle after DONE.
+    const clr = idle && !i.retain && (!k.idleD || !!this.faults.idleWindowClear)
+    return { busy, done, idle, wtG, actG, next, clr, consume: startAccept && !this.faults.staleReady }
   }
 
   private advance(k: Bank, i: BankIn, c: ReturnType<CsDbCycleModel['comb']>, row: number, wd: number[], ad: number[]): Bank {
@@ -192,17 +221,21 @@ export class CsDbCycleModel {
       amem: [...k.amem], actLoaded: k.actLoaded,
       acc: [...k.acc], ovf: [...k.ovf],
       ov: [...k.ov], rowAcked: (k.donePrev && !c.done) ? Array(this.rows).fill(false) : [...k.rowAcked],
-      donePrev: c.done, doneD1: c.done,
+      donePrev: c.done, doneD1: c.done, idleD: c.idle,
     }
-    if (c.wtG) { n.mem[row] = [...wd]; n.rowLoaded[row] = true }
-    if (c.actG) { n.amem = [...ad]; n.actLoaded = true }
+    if (c.consume) { n.rowLoaded = Array(this.rows).fill(false); n.actLoaded = false }
+    else {
+      if (c.wtG) { n.mem[row] = [...wd]; n.rowLoaded[row] = true }
+      if (c.actG) { n.amem = [...ad]; n.actLoaded = true }
+    }
     for (let r = 0; r < this.rows; r++) {
       if (c.clr) { n.acc[r] = 0; n.ovf[r] = false }
       else if (c.busy) {
         const s = rtlMacStep(k.acc[r], k.mem[r][k.colCnt], k.amem[k.colCnt], this.saturate)
         n.acc[r] = s.acc; n.ovf[r] = k.ovf[r] || s.ovfNow
       }
-      if ((i.ack >> r) & 1) { n.ov[r] = false; n.rowAcked[r] = true }
+      // CP-090 P3: an acknowledgement is accepted only for a valid row.
+      if (((i.ack >> r) & 1) && (k.ov[r] || this.faults.ackAnyRow)) { n.ov[r] = false; n.rowAcked[r] = true }
       else if (c.done && !k.rowAcked[r]) n.ov[r] = true
     }
     return n
@@ -216,8 +249,9 @@ export class CsDbCycleModel {
     const load = this.ab ? this.a : this.b
     const bz = act.state === RUNNING
     const pend = act.ov.some(Boolean)
+    const dn = act.state === DONE && !this.faults.switchInDone
     return {
-      ab: this.ab, lr: load.state === READY ? 1 : 0, sok: !bz && !pend ? 1 : 0,
+      ab: this.ab, lr: load.state === READY ? 1 : 0, sok: !bz && !dn && !pend ? 1 : 0,
       bz: bz ? 1 : 0, dn: act.state === DONE ? 1 : 0,
       ov: this.mask(act.ov), of: this.mask(act.ovf), fc: this.fc, acc: [...act.acc],
     }
@@ -230,11 +264,15 @@ export class CsDbCycleModel {
     const ab = this.ab
     const A = this.a, B = this.b
     const actBank = ab ? B : A
-    const sok = actBank.state !== RUNNING && !actBank.ov.some(Boolean)
+    // CP-090 P1: switch only when the active transaction is complete (not busy, not DONE, nothing pending).
+    const sok = actBank.state !== RUNNING && (actBank.state !== DONE || !!this.faults.switchInDone) && !actBank.ov.some(Boolean)
     const lr = (ab ? A : B).state === READY
     const ds = !!i.start && lr && sok
-    const ia: BankIn = { wt: !!i.wt_wr_en && ab === 1, act: !!i.act_wr_en && ab === 1, start: ds && ab === 1, retain: !!i.acc_retain && ab === 0, ack: ab ? 0 : i.ack }
-    const ib: BankIn = { wt: !!i.wt_wr_en && ab === 0, act: !!i.act_wr_en && ab === 0, start: ds && ab === 0, retain: !!i.acc_retain && ab === 1, ack: ab ? i.ack : 0 }
+    // CP-090: acc_retain reaches both banks.
+    const retA = !!i.acc_retain
+    const retB = !!i.acc_retain
+    const ia: BankIn = { wt: !!i.wt_wr_en && ab === 1, act: !!i.act_wr_en && ab === 1, start: ds && ab === 1, retain: retA, ack: ab ? 0 : i.ack }
+    const ib: BankIn = { wt: !!i.wt_wr_en && ab === 0, act: !!i.act_wr_en && ab === 0, start: ds && ab === 0, retain: retB, ack: ab ? i.ack : 0 }
     const ca = this.comb(A, ia), cb = this.comb(B, ib)
     const pre: TracePre = {
       sa: A.state, sb: B.state,
@@ -301,8 +339,12 @@ export interface CsDbTracePlan {
   trace: TraceRecord[]
   captures: TraceCapture[]
   segments: SegmentEvents[]
-  /** Hazards the model observed and the RTL is expected to reproduce. */
+  /** Protocol hazards the model observed (CP-090: must be empty — the RTL is corrected). */
   hazards: string[]
+  /** CP-090: the independent protocol checker's verdict on the SW model's own trace. */
+  modelProtocol: ProtocolReport
+  /** CP-090: protocol coverage counters the hardware trace must reach (non-zero). */
+  requiredCoverage: Array<keyof ProtocolCounts>
 }
 
 interface SegmentOpts {
@@ -311,14 +353,17 @@ interface SegmentOpts {
   retain?: 0 | 1
   ackDelay?: number
   partialAck?: boolean
-  /** Hold start from load completion until the switch fires (exercises backpressure). */
+  /** Acknowledge row 0 three times before the other rows (repeated acknowledgements). */
+  repeatedAck?: boolean
+  /** Hold start from load completion until the switch fires (exercises switch_ok backpressure). */
   aggressiveStart?: boolean
   /** Assert start during the first tile's load (bank not READY — must be ignored). */
   startDuringFirstLoad?: boolean
-  /** After the tiles, start the stale-READY load bank this many times without reloading. */
-  reuseStarts?: number
-  /** After the tiles, rewrite only row 0 of this tile into the load bank and start it. */
-  partialReload?: TraceTile
+  /** Premature acknowledgements: every row while computing, every row in the DONE cycle before
+   *  output_valid registers, or row 0 only while computing. All must be ignored. */
+  earlyAck?: 'running' | 'firstDone' | 'partialRunning'
+  /** Drive a (junk) weight write in the cycle the start is accepted — it must not be accepted. */
+  writeInAcceptCycle?: boolean
 }
 
 class TraceDriver {
@@ -331,13 +376,17 @@ class TraceDriver {
   private obs: TracePost
   private bankMem: Array<{ W: number[][]; x: number[] }> = []
   private bankAcc: Array<{ acc: bigint[]; ovf: boolean[] }> = []
-  /** Rows / activation written into each bank since its last start (freshness of its data). */
+  /** Rows / activation accepted into each bank since its last start (freshness of its data). */
   private fresh: Array<{ rows: Set<number>; act: boolean }> = []
   private segName = 'reset'
+  private readonly all: number
+  /** CP-090: bank whose retention decision falls in the next cycle (first IDLE cycle after DONE). */
+  private decideNext: 0 | 1 | null = null
 
   constructor(readonly rows: number, readonly cols: number, readonly saturate: boolean) {
     this.model = new CsDbCycleModel(rows, cols, saturate)
     this.obs = this.model.post()
+    this.all = (1 << rows) - 1
     this.clearIntent()
   }
 
@@ -346,6 +395,7 @@ class TraceDriver {
     this.bankMem = [{ W: zW(), x: Array(this.cols).fill(0) }, { W: zW(), x: Array(this.cols).fill(0) }]
     this.bankAcc = [0, 1].map(() => ({ acc: Array(this.rows).fill(0n), ovf: Array(this.rows).fill(false) }))
     this.fresh = [0, 1].map(() => ({ rows: new Set<number>(), act: false }))
+    this.decideNext = null
   }
 
   idle(): CycleInputs {
@@ -364,23 +414,32 @@ class TraceDriver {
     this.trace.push({ c, ...post, pre })
     if (!inp.rst_n) this.clearIntent()
     else {
+      // CP-090 P2: retention is decided in the bank's first IDLE cycle (seen at the ports as
+      // the cycle after active_done fell); acc_retain at any other time does not matter.
+      if (this.decideNext !== null) {
+        if (!inp.acc_retain) this.bankAcc[this.decideNext] = { acc: Array(this.rows).fill(0n), ovf: Array(this.rows).fill(false) }
+        this.decideNext = null
+      }
+      if (before.dn === 1 && post.dn === 0) this.decideNext = before.ab
       const loadBank = before.ab ? 0 : 1
-      if (inp.wt_wr_en) { this.bankMem[loadBank].W[inp.wt_wr_row] = [...inp.wt_wr_data]; this.fresh[loadBank].rows.add(inp.wt_wr_row) }
-      if (inp.act_wr_en) { this.bankMem[loadBank].x = [...inp.act_wr_data]; this.fresh[loadBank].act = true }
+      // Intent follows what each bank's buffer actually accepted (gated write enables).
+      const wAcc = loadBank === 0 ? pre.wa : pre.wb
+      const xAcc = loadBank === 0 ? pre.xa : pre.xb
+      if (inp.wt_wr_en && wAcc) { this.bankMem[loadBank].W[inp.wt_wr_row] = [...inp.wt_wr_data]; this.fresh[loadBank].rows.add(inp.wt_wr_row) }
+      if (inp.act_wr_en && xAcc) { this.bankMem[loadBank].x = [...inp.act_wr_data]; this.fresh[loadBank].act = true }
       if (pre.ds) {
         const activeState = before.ab ? pre.sb : pre.sa
         if (activeState === DONE) this.hazards.push(
           `${this.segName}: SWITCH-BEFORE-OUTPUT-VALID — start accepted at cycle ${c} while the active bank was DONE ` +
-          `with results not yet acknowledged (switch_ok is 1 for the cycle before output_valid registers); ` +
-          `the results are orphaned and that bank can never be acknowledged`)
+          `with results not yet acknowledged`)
         const f = this.fresh[loadBank]
         if (f.rows.size !== this.rows || !f.act) this.hazards.push(
           `${this.segName}: STALE-READY — start accepted at cycle ${c} on a bank that received ${f.rows.size}/${this.rows} weight rows ` +
-          `and ${f.act ? 1 : 0}/1 activation writes since its last computation (loaded flags never clear, so the bank stays READY)`)
+          `and ${f.act ? 1 : 0}/1 activation writes since its last computation`)
+        if ((inp.wt_wr_en && wAcc) || (inp.act_wr_en && xAcc)) this.hazards.push(
+          `${this.segName}: WRITE-IN-ACCEPT-CYCLE — a buffer write was accepted at cycle ${c} as the start was accepted`)
         this.fresh[loadBank] = { rows: new Set<number>(), act: false }
-        const st = inp.acc_retain ? this.bankAcc[loadBank]
-          : { acc: Array(this.rows).fill(0n), ovf: Array(this.rows).fill(false) }
-        this.bankAcc[loadBank] = bigAccumulate(st, this.bankMem[loadBank].W, this.bankMem[loadBank].x, this.saturate)
+        this.bankAcc[loadBank] = bigAccumulate(this.bankAcc[loadBank], this.bankMem[loadBank].W, this.bankMem[loadBank].x, this.saturate)
       }
     }
     this.obs = post
@@ -401,25 +460,29 @@ class TraceDriver {
     }
   }
 
+  private capture(seg: string, bank: 0 | 1): void {
+    const exp = this.bankAcc[bank]
+    if (this.obs.ov !== this.all) this.hazards.push(`${seg}: OUTPUT-VALID-SUPPRESSED — output_valid=${this.obs.ov} when the result was presented`)
+    this.captures.push({
+      segment: seg, bank, cycle: this.stimulus.length - 1, acc: [...this.obs.acc], ovf: this.obs.of,
+      expectedAcc: exp.acc.map(Number), expectedOvf: exp.ovf.reduce((m, b, r) => m | (b ? 1 << r : 0), 0),
+    })
+  }
+
   /** Run one closed-loop segment. Observes only port outputs, like a testbench. */
   segment(o: SegmentOpts): void {
     const first = this.stimulus.length
     this.segName = o.name
     const retain = o.retain ?? 0
     const ackDelay = o.ackDelay ?? 0
-    // Work list: normal tiles, then reuse starts, then a partial reload.
-    type Job = { kind: 'load'; tile: TraceTile } | { kind: 'reuse' } | { kind: 'partial'; tile: TraceTile }
-    const jobs: Job[] = o.tiles.map(tile => ({ kind: 'load' as const, tile }))
-    for (let k = 0; k < (o.reuseStarts ?? 0); k++) jobs.push({ kind: 'reuse' })
-    if (o.partialReload) jobs.push({ kind: 'partial', tile: o.partialReload })
-
+    const jobs = o.tiles
     let ji = 0                // next job to load/start
     let loadStep = -1         // -1 = not loading
     let awaitingStart = false
     let startedJobs = 0
     let firstLoad = true
     const pendingBanks: Array<0 | 1> = []
-    let consumer: 'wait' | 'delay' | 'partial' | 'drain' = 'wait'
+    let consumer: 'wait' | 'delay' | 'partial' | 'repeat' | 'drain' = 'wait'
     let delayLeft = 0
     let partialLeft = 0
     let captured = 0
@@ -431,100 +494,149 @@ class TraceDriver {
       const obs = this.obs
 
       // Loader.
-      if (!awaitingStart && loadStep < 0 && ji < jobs.length && startedJobs === ji) {
-        const j = jobs[ji]
-        if (j.kind === 'reuse') awaitingStart = true
-        else loadStep = 0
-      }
+      if (!awaitingStart && loadStep < 0 && ji < jobs.length && startedJobs === ji) loadStep = 0
       if (loadStep >= 0) {
-        const j = jobs[ji] as { kind: 'load' | 'partial'; tile: TraceTile }
-        const lastRow = j.kind === 'partial' ? 0 : this.rows - 1
-        if (loadStep <= lastRow) {
-          inp.wt_wr_en = 1; inp.wt_wr_row = loadStep; inp.wt_wr_data = [...j.tile.W[loadStep]]
+        const tile = jobs[ji]
+        if (loadStep < this.rows) {
+          inp.wt_wr_en = 1; inp.wt_wr_row = loadStep; inp.wt_wr_data = [...tile.W[loadStep]]
           if (o.startDuringFirstLoad && firstLoad) inp.start = 1
           loadStep++
-          if (j.kind === 'partial' && loadStep > lastRow) { loadStep = -1; awaitingStart = true }
         } else {
-          inp.act_wr_en = 1; inp.act_wr_data = [...j.tile.x]
+          inp.act_wr_en = 1; inp.act_wr_data = [...tile.x]
           if (o.startDuringFirstLoad && firstLoad) inp.start = 1
           loadStep = -1; awaitingStart = true; firstLoad = false
         }
       } else if (awaitingStart) {
-        // Safe protocol: never start while a started result is still uncaptured (see the
-        // SWITCH-BEFORE-OUTPUT-VALID hazard). Aggressive mode then HOLDS start through the
-        // unacknowledged-result window, so switch_ok backpressure must suppress it.
-        const uncaptured = pendingBanks.length > 0
-        inp.start = o.aggressiveStart ? (uncaptured ? 0 : 1) : (obs.lr && obs.sok && !uncaptured && consumer === 'wait' ? 1 : 0)
+        if (o.aggressiveStart) inp.start = 1          // held through every switch_ok=0 cycle
+        else if (obs.lr && obs.sok && consumer === 'wait' && pendingBanks.length === 0) {
+          inp.start = 1
+          if (o.writeInAcceptCycle) { inp.wt_wr_en = 1; inp.wt_wr_row = 0; inp.wt_wr_data = Array(this.cols).fill(I8_MAX) }
+        }
+      }
+
+      // Premature acknowledgements (must be ignored by the hardware).
+      if (consumer === 'wait' && pendingBanks.length > 0) {
+        if (o.earlyAck === 'running' && obs.bz) inp.ack = this.all
+        if (o.earlyAck === 'partialRunning' && obs.bz) inp.ack = 1
+        if (o.earlyAck === 'firstDone' && obs.dn && obs.ov === 0) inp.ack = this.all
       }
 
       // Consumer.
       if (consumer === 'wait' && obs.ov !== 0) {
         const bank = pendingBanks.shift()
         if (bank === undefined) throw new Error(`segment ${o.name}: output_valid without a started job`)
-        const exp = this.bankAcc[bank]
-        this.captures.push({
-          segment: o.name, bank, cycle: this.stimulus.length - 1, acc: [...obs.acc], ovf: obs.of,
-          expectedAcc: exp.acc.map(Number), expectedOvf: exp.ovf.reduce((m, b, r) => m | (b ? 1 << r : 0), 0),
-        })
+        this.capture(o.name, bank)
         consumer = 'delay'; delayLeft = ackDelay
       }
       if (consumer === 'delay') {
         if (delayLeft > 0) delayLeft--
+        else if (o.repeatedAck) { inp.ack = 1; consumer = 'repeat'; partialLeft = 2 }
         else if (o.partialAck) { inp.ack = 1; consumer = 'partial'; partialLeft = 2 }
-        else { inp.ack = (1 << this.rows) - 1; consumer = 'drain' }
+        else { inp.ack = this.all; consumer = 'drain' }
+      } else if (consumer === 'repeat') {
+        if (partialLeft > 0) { inp.ack = 1; partialLeft-- }        // row 0 again: already acknowledged
+        else { inp.ack = this.all & ~1; consumer = 'drain' }
       } else if (consumer === 'partial') {
         if (partialLeft > 0) partialLeft--
-        else { inp.ack = ((1 << this.rows) - 1) & ~1; consumer = 'drain' }
+        else { inp.ack = this.all & ~1; consumer = 'drain' }
       } else if (consumer === 'drain' && obs.ov === 0) {
         consumer = 'wait'; captured++
       }
 
       const before = obs
-      const p = this.cycle(inp)
+      this.cycle(inp)
       if (this.trace[this.trace.length - 1].pre.ds) {
         if (!awaitingStart) throw new Error(`segment ${o.name}: start accepted at cycle ${this.stimulus.length - 1} while the driver was not requesting one`)
         pendingBanks.push(before.ab ? 0 : 1)
         awaitingStart = false; startedJobs++; ji++
       }
-      void p
     }
     for (let k = 0; k < 2; k++) this.cycle({ ...this.idle(), acc_retain: retain })
     this.segments.push({ segment: o.name, firstCycle: first, lastCycle: this.stimulus.length - 1 })
   }
 
-  /**
-   * Deliberately hold start through the cycle in which the active bank is DONE but its
-   * output_valid has not registered yet. The SW model predicts the switch is accepted and
-   * the results are orphaned; the RTL must reproduce this cycle-exactly.
-   */
-  switchBeforeOutputValid(t1: TraceTile, t2: TraceTile): void {
-    const first = this.stimulus.length
-    this.segName = 'hazard-switch-before-output-valid'
-    const load = (t: TraceTile) => {
-      for (let r = 0; r < this.rows; r++) this.cycle({ ...this.idle(), wt_wr_en: 1, wt_wr_row: r, wt_wr_data: [...t.W[r]] })
-      this.cycle({ ...this.idle(), act_wr_en: 1, act_wr_data: [...t.x] })
-    }
-    load(t1)
+  private waitFor(cond: () => boolean, what: string, inp: () => CycleInputs = () => this.idle()): void {
     let g = 0
-    while (!(this.obs.lr && this.obs.sok)) { this.cycle(this.idle()); if (++g > 50) throw new Error('hazard segment: bank never READY') }
-    this.cycle({ ...this.idle(), start: 1 })
-    load(t2)
-    // Consume t1 normally, then start t2: bank B (holding t1) is left stale-READY.
-    g = 0
-    while (this.obs.ov === 0) { this.cycle(this.idle()); if (++g > 50) throw new Error('hazard segment: no output_valid') }
-    this.cycle({ ...this.idle(), ack: (1 << this.rows) - 1 })
-    g = 0
-    while (!(this.obs.lr && this.obs.sok)) { this.cycle(this.idle()); if (++g > 50) throw new Error('hazard segment: bank A never READY') }
-    this.cycle({ ...this.idle(), start: 1 })
-    // Hold start while bank A computes: it is accepted in the DONE-before-output_valid cycle.
-    g = 0
-    for (;;) {
+    while (!cond()) { this.cycle(inp()); if (++g > 80) throw new Error(`${this.segName}: ${what} never happened`) }
+  }
+
+  /** Hold start for n cycles; the hardware must not accept it (stale or partial load). */
+  private holdStartRejected(n: number): void {
+    for (let k = 0; k < n; k++) {
       this.cycle({ ...this.idle(), start: 1 })
-      if (this.trace[this.trace.length - 1].pre.ds) break
-      if (++g > 50) throw new Error('hazard segment: held start never accepted')
+      if (this.trace[this.trace.length - 1].pre.ds) this.hazards.push(`${this.segName}: STALE-START-ACCEPTED at cycle ${this.stimulus.length - 1}`)
     }
-    // Acknowledge every row every cycle: acks reach only the (new) active bank.
-    for (let k = 0; k < this.cols + 10; k++) this.cycle({ ...this.idle(), ack: (1 << this.rows) - 1 })
+  }
+
+  /**
+   * CP-090 P2: after two consumed computations, the load bank holds consumed data. Starts after
+   * no reload, after one weight row, and after one weight row + the activations must all be
+   * rejected; completing the reload makes the bank READY and the start is accepted.
+   */
+  staleAndPartialReload(t0: TraceTile, t1: TraceTile, t2: TraceTile): void {
+    this.segment({ name: 'stale-reload-setup', tiles: [t0, t1] })
+    const first = this.stimulus.length
+    this.segName = 'stale-and-partial-reload-rejected'
+    this.holdStartRejected(6)                                                   // no reload at all
+    this.cycle({ ...this.idle(), wt_wr_en: 1, wt_wr_row: 0, wt_wr_data: [...t2.W[0]] })
+    this.cycle(this.idle()); this.cycle(this.idle())
+    this.holdStartRejected(6)                                                   // one weight row
+    this.cycle({ ...this.idle(), act_wr_en: 1, act_wr_data: [...t2.x] })
+    this.cycle(this.idle()); this.cycle(this.idle())
+    this.holdStartRejected(6)                                                   // row 0 + activations
+    for (let r = 1; r < this.rows; r++) this.cycle({ ...this.idle(), wt_wr_en: 1, wt_wr_row: r, wt_wr_data: [...t2.W[r]] })
+    this.waitFor(() => !!(this.obs.lr && this.obs.sok), 'complete reload READY')
+    const bank: 0 | 1 = this.obs.ab ? 0 : 1
+    this.cycle({ ...this.idle(), start: 1 })
+    if (!this.trace[this.trace.length - 1].pre.ds) throw new Error(`${this.segName}: start after a complete reload was not accepted`)
+    this.waitFor(() => this.obs.ov !== 0, 'output_valid')
+    this.capture(this.segName, bank)
+    this.cycle({ ...this.idle(), ack: this.all })
+    this.waitFor(() => this.obs.dn === 0, 'DONE exit')
+    this.cycle(this.idle()); this.cycle(this.idle())
+    this.segments.push({ segment: this.segName, firstCycle: first, lastCycle: this.stimulus.length - 1 })
+  }
+
+  /**
+   * CP-090 P2: retention is independent of buffer freshness. Bank B's run is acknowledged with
+   * acc_retain=1 (retain decided), then acc_retain is held 0 for the rest of the segment while
+   * bank A computes and bank B is reloaded slowly. B's next run must accumulate onto its
+   * retained result; it is then acknowledged with acc_retain=0 and clears.
+   */
+  retainDecisionIndependentOfReload(t0: TraceTile, t1: TraceTile, t2: TraceTile): void {
+    const first = this.stimulus.length
+    this.segName = 'retain-decided-at-done-exit'
+    const R = (ret: 0 | 1, o: Partial<CycleInputs> = {}): CycleInputs => ({ ...this.idle(), acc_retain: ret, ...o })
+    const startNow = (ret: 0 | 1): 0 | 1 => {
+      this.waitFor(() => !!(this.obs.lr && this.obs.sok), 'load bank READY', () => R(ret))
+      const bank: 0 | 1 = this.obs.ab ? 0 : 1
+      this.cycle(R(ret, { start: 1 }))
+      if (!this.trace[this.trace.length - 1].pre.ds) throw new Error(`${this.segName}: start was not accepted`)
+      return bank
+    }
+    for (let r = 0; r < this.rows; r++) this.cycle(R(1, { wt_wr_en: 1, wt_wr_row: r, wt_wr_data: [...t0.W[r]] }))
+    this.cycle(R(1, { act_wr_en: 1, act_wr_data: [...t0.x] }))
+    const bankB = startNow(1)
+    for (let r = 0; r < this.rows; r++) this.cycle(R(1, { wt_wr_en: 1, wt_wr_row: r, wt_wr_data: [...t1.W[r]] }))
+    this.cycle(R(1, { act_wr_en: 1, act_wr_data: [...t1.x] }))
+    this.waitFor(() => this.obs.ov === this.all, 'output_valid', () => R(1))
+    this.capture(this.segName, bankB)
+    this.cycle(R(1, { ack: this.all }))
+    this.cycle(R(1))                                     // B's first IDLE cycle: retain decided
+    const bankA = startNow(0)                            // acc_retain=0 from here on
+    for (let r = 0; r < this.rows; r++) { this.cycle(R(0, { wt_wr_en: 1, wt_wr_row: r, wt_wr_data: [...t2.W[r]] })); this.cycle(R(0)) }
+    this.cycle(R(0, { act_wr_en: 1, act_wr_data: [...t2.x] }))
+    this.waitFor(() => this.obs.ov === this.all, 'output_valid', () => R(0))
+    this.capture(this.segName, bankA)
+    this.cycle(R(0, { ack: this.all }))
+    this.waitFor(() => this.obs.dn === 0, 'DONE exit', () => R(0))
+    const again = startNow(0)
+    if (again !== bankB) throw new Error(`${this.segName}: expected bank ${bankB} to run again, got ${again}`)
+    this.waitFor(() => this.obs.ov === this.all, 'output_valid', () => R(0))
+    this.capture(this.segName, bankB)                    // t0 retained + t2
+    this.cycle(R(0, { ack: this.all }))
+    this.waitFor(() => this.obs.dn === 0, 'DONE exit', () => R(0))
+    this.cycle(R(0)); this.cycle(R(0))
     this.segments.push({ segment: this.segName, firstCycle: first, lastCycle: this.stimulus.length - 1 })
   }
 
@@ -534,8 +646,7 @@ class TraceDriver {
     this.segName = 'reset-mid-compute'
     for (let r = 0; r < this.rows; r++) this.cycle({ ...this.idle(), wt_wr_en: 1, wt_wr_row: r, wt_wr_data: [...tile.W[r]] })
     this.cycle({ ...this.idle(), act_wr_en: 1, act_wr_data: [...tile.x] })
-    let guard = 0
-    while (!(this.obs.lr && this.obs.sok)) { this.cycle(this.idle()); if (++guard > 50) throw new Error('reset-mid-compute: bank never READY') }
+    this.waitFor(() => !!(this.obs.lr && this.obs.sok), 'bank READY')
     this.cycle({ ...this.idle(), start: 1 })
     if (this.obs.bz !== 1) this.cycle(this.idle())
     if (this.obs.bz !== 1) throw new Error('reset-mid-compute: bank did not enter RUNNING')
@@ -545,9 +656,18 @@ class TraceDriver {
   }
 }
 
+/** CP-090: protocol coverage every trace plan must exercise (P1 window only where reachable). */
+export function requiredCoverageFor(rows: number, cols: number): Array<keyof ProtocolCounts> {
+  const req = [...PROTOCOL_REQUIRED_COVERAGE]
+  // The DONE-before-output_valid cycle can coincide with a fresh READY load bank only when
+  // the load (ROWS+1 writes, +1 to become READY) completes within the COLS compute cycles.
+  if (cols >= rows + 2) req.push('startsHeldInDoneWindow')
+  return req
+}
+
 /**
  * Build the complete trace plan for one configuration: stimulus, SW-model trace,
- * captured results with independent expectations, and observed hazards.
+ * captured results with independent expectations, and the protocol verdict on the model.
  */
 export function buildCsDbTracePlan(
   rows: number, cols: number, mode: 'wrap' | 'saturate', tiles: TraceTile[],
@@ -565,27 +685,49 @@ export function buildCsDbTracePlan(
   const t = (k: number) => tiles[k % tiles.length]
 
   d.reset(3)
-  d.segment({ name: 'pipelined', tiles })
+  d.segment({ name: 'pipelined', tiles, writeInAcceptCycle: true })
   d.reset(2)
-  d.segment({ name: 'backpressure-delayed-ack', tiles: [t(0), t(1), t(2)], aggressiveStart: true, ackDelay: 6 })
+  d.segment({ name: 'backpressure-held-start-delayed-ack', tiles: [t(0), t(1), t(2)], aggressiveStart: true, ackDelay: 6 })
   d.reset(2)
   d.segment({ name: 'partial-ack', tiles: [t(1), t(2)], partialAck: true })
+  d.reset(2)
+  d.segment({ name: 'repeated-ack', tiles: [t(2), t(0)], repeatedAck: true, ackDelay: 2 })
+  d.reset(2)
+  d.segment({ name: 'early-ack-while-computing', tiles: [t(0), t(1)], earlyAck: 'running' })
+  d.reset(2)
+  d.segment({ name: 'early-ack-before-output-valid', tiles: [t(1), t(2)], earlyAck: 'firstDone' })
+  d.reset(2)
+  d.segment({ name: 'early-partial-ack', tiles: [t(2), t(0)], earlyAck: 'partialRunning', partialAck: true })
   d.reset(3, { writes: t(2), start: true })
   d.segment({ name: 'premature-start-and-reset-writes', tiles: [t(0), t(1)], startDuringFirstLoad: true })
   d.reset(2)
   d.resetMidCompute(t(1), t(2))
   d.reset(2)
-  d.segment({ name: 'acc-retain-and-reuse', tiles: [t(0), t(1), t(2), t(3)], retain: 1, reuseStarts: 2 })
+  d.segment({ name: 'acc-retain-fresh-reload', tiles: [t(0), t(1), t(2), t(3)], retain: 1 })
   d.reset(2)
-  d.segment({ name: 'stale-ready-partial-reload', tiles: [t(0), t(1)], partialReload: t(2) })
+  d.staleAndPartialReload(t(0), t(1), t(2))
   d.reset(2)
-  d.switchBeforeOutputValid(t(0), t(1))
+  d.retainDecisionIndependentOfReload(t(1), t(2), t(3))
   d.reset(2)
 
+  const modelProtocol = checkCsDbProtocol({ rows, cols, saturate: sat }, d.stimulus, d.trace)
   return {
     modelVersion: CSDB_CYCLE_MODEL_VERSION, rows, cols, saturate: sat ? 1 : 0,
     stimulus: d.stimulus, trace: d.trace, captures: d.captures, segments: d.segments, hazards: d.hazards,
+    modelProtocol, requiredCoverage: requiredCoverageFor(rows, cols),
   }
+}
+
+/**
+ * CP-090: replay a stimulus open-loop on the SW model (optionally with CP-089 faults
+ * re-enabled) and return its trace. Used to show that agreement between a design and the
+ * model is not sufficient: the independent protocol checker still rejects a faulty design.
+ */
+export function replayCsDbStimulus(
+  rows: number, cols: number, saturate: boolean, stimulus: ReadonlyArray<CycleInputs>, faults: CsDbModelFaults = {},
+): TraceRecord[] {
+  const m = new CsDbCycleModel(rows, cols, saturate, faults)
+  return stimulus.map((inp, c) => { const { pre, post } = m.step(inp); return { c, ...post, pre } })
 }
 
 /** Reasons the SW model's own captures disagree with the independent functional model. */
@@ -650,6 +792,8 @@ export interface TraceVerification {
   modelEvents: TraceEventCounts
   rtlTraceDigest: string
   tbParams: string
+  /** CP-090: independent port-level protocol verdict on the HARDWARE trace (null if not parsed). */
+  protocol: ProtocolReport | null
 }
 
 const TRACE_RE =
@@ -705,7 +849,7 @@ export function verifyTraceOutput(
   const out: TraceVerification = {
     ok: false, reasons, cyclesCompared: 0, fieldsCompared: 0, mismatchedCycles: 0, firstMismatchCycle: -1,
     measuredEvents: { ...modelEvents, acceptedWeightWrites: -1, acceptedActivationWrites: -1, bankSwitches: -1, computeCycles: -1, completions: -1, acknowledgedRows: -1, overlapCycles: -1 },
-    modelEvents, rtlTraceDigest: '', tbParams: '',
+    modelEvents, rtlTraceDigest: '', tbParams: '', protocol: null,
   }
   if (typeof sim !== 'string' || sim.length === 0) { reasons.push('empty simulator output'); return out }
   const lines = sim.split(/\r?\n/).map(l => l.trimEnd())
@@ -765,24 +909,54 @@ export function verifyTraceOutput(
   if (capReasons.length) reasons.push(...capReasons.slice(0, 3).map(r => `SW model vs functional reference: ${r}`))
   if (plan.captures.length === 0) reasons.push('trace plan captured no results')
 
+  // CP-090 P4: independent protocol assertions on the hardware's own port trace. Agreement
+  // with the SW model is necessary but not sufficient — the contract is checked directly.
+  if (Array.isArray(plan.hazards) && plan.hazards.length > 0) reasons.push(`SW model exercised protocol hazards: ${plan.hazards.slice(0, 2).join('; ')}`)
+  if (!plan.modelProtocol?.ok) reasons.push(`SW model trace violates the protocol contract: ${(plan.modelProtocol?.violations ?? ['no verdict']).slice(0, 2).join('; ')}`)
+  if (parsed.length === plan.trace.length) {
+    const proto = checkCsDbProtocol({ rows: plan.rows, cols: plan.cols, saturate: plan.saturate === 1 }, plan.stimulus, parsed)
+    out.protocol = proto
+    if (!proto.ok) reasons.push(`hardware trace violates the protocol contract: ${proto.violations.slice(0, 3).join('; ')}`)
+    const gaps = protocolCoverageGaps(proto.counts, (plan.requiredCoverage ?? []).filter(k => !PROTOCOL_REQUIRED_COVERAGE.includes(k)))
+    if (gaps.length) reasons.push(`hardware trace does not reach the required protocol coverage: ${gaps.join(', ')}`)
+  } else reasons.push('protocol contract not checked: the hardware trace is incomplete')
+
   out.ok = reasons.length === 0
   return out
 }
 
-// ── Genuine INT32 overflow (retained accumulation) ───────────────────────────
+// ── Genuine INT32 overflow (retained accumulation, fresh reload every run) ────
 
 export interface OverflowCapture { run: number; bank: 0 | 1; acc: number[]; ovf: number }
 
+/** Port state sampled by csdb_overflow_tb.sv between phases (OVF_STATE lines). */
+export interface OverflowState { phase: 'held' | 'cleared' | 'reset'; ab: 0 | 1; ov: number; of: number; lr: 0 | 1; acc: number[] }
+
+/** Load accounting printed by the testbench (OVF_LOADS). */
+export interface OverflowLoads { starts: number; weightRows: number; act: number; incompleteStarts: number }
+
 export interface OverflowPlan {
   rows: number; cols: number; saturate: 0 | 1
+  /** Retained-accumulation runs in the main phase (N). */
   runs: number
+  /** Every computation the testbench performs: N main + 1 pending + 2 after reset. */
+  totalRuns: number
   /** Tile loaded into bank B (runs 0, 2, 4, …) and bank A (runs 1, 3, 5, …). */
   tileB: TraceTile; tileA: TraceTile
-  /** Captures the testbench prints: first/last 4 runs and every run whose overflow mask changed for its bank. */
+  /** Captures the testbench prints: runs < 4, runs ≥ N-4 (every phase-2 run) and every overflow-mask change. */
   printed: OverflowCapture[]
-  /** First run at which each (bank,row) overflow flag became set; -1 if never. */
+  /** First main-phase run at which each (bank,row) overflow flag became set; -1 if never. */
   firstOverflowRun: Array<{ bank: 0 | 1; row: number; run: number }>
+  /** Main-phase final captures per bank (the overflowed accumulators). */
   final: { bank0: OverflowCapture; bank1: OverflowCapture }
+  /** held / cleared / reset port states. */
+  states: OverflowState[]
+  /** Run N (bank B, retained; acknowledged with acc_retain=0 to demonstrate the clear). */
+  pending: OverflowCapture
+  /** Runs N+1 (B) and N+2 (A) after reset: single-tile results. */
+  afterReset: OverflowCapture[]
+  /** Expected testbench load accounting: one complete fresh reload per start. */
+  loads: OverflowLoads
 }
 
 /** Default overflow tiles: x = −128; rows give +65536/run, −65024/run, and two small controls. */
@@ -798,72 +972,128 @@ export function overflowPrinted(run: number, runs: number, ovfChanged: boolean):
   return run < 4 || run >= runs - 4 || ovfChanged
 }
 
-/** Independent BigInt prediction of the overflow testbench's captures. */
+const maskOf = (ovf: boolean[]) => ovf.reduce((m, b, r) => m | (b ? 1 << r : 0), 0)
+
+/** Independent BigInt prediction of every value the overflow testbench prints. */
 export function buildOverflowPlan(mode: 'wrap' | 'saturate', runs: number, tiles = defaultOverflowTiles()): OverflowPlan {
   if (!isInt(runs) || runs < 8 || runs % 2 !== 0) throw new Error('overflow runs must be an even integer ≥ 8')
   const sat = mode === 'saturate'
   const rows = tiles.tileB.W.length, cols = tiles.tileB.x.length
-  const st = [0, 1].map(() => ({ acc: Array(rows).fill(0n) as bigint[], ovf: Array(rows).fill(false) as boolean[] }))
+  const zero = () => ({ acc: Array(rows).fill(0n) as bigint[], ovf: Array(rows).fill(false) as boolean[] })
+  const st = [zero(), zero()]
   const lastMask = [0, 0]
   const printed: OverflowCapture[] = []
   const firstOverflowRun: OverflowPlan['firstOverflowRun'] = []
   for (const bank of [0, 1] as const) for (let r = 0; r < rows; r++) firstOverflowRun.push({ bank, row: r, run: -1 })
   const finals: OverflowCapture[] = []
-  for (let k = 0; k < runs; k++) {
-    // Runs alternate B (bank index 1) then A (bank index 0), starting with B.
-    const bank: 0 | 1 = k % 2 === 0 ? 1 : 0
-    const tile = bank === 1 ? tiles.tileB : tiles.tileA
-    st[bank] = bigAccumulate(st[bank], tile.W, tile.x, sat)
-    const mask = st[bank].ovf.reduce((m, b, r) => m | (b ? 1 << r : 0), 0)
+  const tileOf = (bank: 0 | 1) => (bank === 1 ? tiles.tileB : tiles.tileA)
+  const runOn = (k: number, bank: 0 | 1, base: { acc: bigint[]; ovf: boolean[] }) => {
+    st[bank] = bigAccumulate(base, tileOf(bank).W, tileOf(bank).x, sat)
+    const mask = maskOf(st[bank].ovf)
     const cap: OverflowCapture = { run: k, bank, acc: st[bank].acc.map(Number), ovf: mask }
-    for (let r = 0; r < rows; r++) {
-      const f = firstOverflowRun.find(e => e.bank === bank && e.row === r)!
-      if (f.run < 0 && ((mask >> r) & 1)) f.run = k
-    }
     if (overflowPrinted(k, runs, mask !== lastMask[bank])) printed.push(cap)
     lastMask[bank] = mask
+    return cap
+  }
+  // main: runs alternate B (bank index 1) then A (bank index 0), starting with B, retained.
+  for (let k = 0; k < runs; k++) {
+    const bank: 0 | 1 = k % 2 === 0 ? 1 : 0
+    const cap = runOn(k, bank, st[bank])
+    for (let r = 0; r < rows; r++) {
+      const f = firstOverflowRun.find(e => e.bank === bank && e.row === r)!
+      if (f.run < 0 && ((cap.ovf >> r) & 1)) f.run = k
+    }
     finals[bank] = cap
   }
-  return { rows, cols, saturate: sat ? 1 : 0, runs, tileB: tiles.tileB, tileA: tiles.tileA, printed, firstOverflowRun, final: { bank0: finals[0], bank1: finals[1] } }
+  const states: OverflowState[] = []
+  // held: bank A (active, idle, acc_retain=1) keeps its overflowed accumulators and sticky flags.
+  states.push({ phase: 'held', ab: 0, ov: 0, of: maskOf(st[0].ovf), lr: 1, acc: st[0].acc.map(Number) })
+  // retained: run N on bank B accumulates onto its retained state (sticky flags carry).
+  const pending = runOn(runs, 1, st[1])
+  // cleared: run N acknowledged with acc_retain=0 — bank B clears in its first IDLE cycle.
+  // Bank A (IDLE since run N-1, not reloaded) leaves load_ready low.
+  st[1] = zero()
+  states.push({ phase: 'cleared', ab: 1, ov: 0, of: 0, lr: 0, acc: Array(rows).fill(0) })
+  // reset clears everything.
+  states.push({ phase: 'reset', ab: 0, ov: 0, of: 0, lr: 0, acc: Array(rows).fill(0) })
+  st[0] = zero(); st[1] = zero()
+  const afterReset = [runOn(runs + 1, 1, st[1]), runOn(runs + 2, 0, st[0])]
+  const totalRuns = runs + 3
+  return {
+    rows, cols, saturate: sat ? 1 : 0, runs, totalRuns, tileB: tiles.tileB, tileA: tiles.tileA, printed, firstOverflowRun,
+    final: { bank0: finals[0], bank1: finals[1] }, states, pending, afterReset,
+    loads: { starts: totalRuns, weightRows: totalRuns * rows, act: totalRuns, incompleteStarts: 0 },
+  }
 }
 
+export interface OverflowModelRun { printed: OverflowCapture[]; states: OverflowState[]; loads: OverflowLoads }
+
 /**
- * Run the same retained-accumulation procedure on the register-accurate SW model
- * (values only — the cycle schedule of this TS driver is not claimed to match the TB).
+ * Run the same procedure as csdb_overflow_tb.sv on the register-accurate SW model, one clock
+ * cycle per step, with a fresh reload before every computation (values and load accounting
+ * are compared; the exact cycle schedule of this TS driver is not claimed to match the TB).
  */
-export function runOverflowOnCycleModel(plan: OverflowPlan): OverflowCapture[] {
-  const m = new CsDbCycleModel(plan.rows, plan.cols, plan.saturate === 1)
-  const idle = (): CycleInputs => ({ rst_n: 1, wt_wr_en: 0, wt_wr_row: 0, wt_wr_data: Array(plan.cols).fill(0), act_wr_en: 0, act_wr_data: Array(plan.cols).fill(0), start: 0, acc_retain: 1, ack: 0 })
-  m.step({ ...idle(), rst_n: 0 })
+export function runOverflowOnCycleModel(plan: OverflowPlan, faults: CsDbModelFaults = {}): OverflowModelRun {
+  const m = new CsDbCycleModel(plan.rows, plan.cols, plan.saturate === 1, faults)
+  let retain: 0 | 1 = 1
+  const idle = (): CycleInputs => ({ rst_n: 1, wt_wr_en: 0, wt_wr_row: 0, wt_wr_data: Array(plan.cols).fill(0), act_wr_en: 0, act_wr_data: Array(plan.cols).fill(0), start: 0, acc_retain: retain, ack: 0 })
+  const wr = [0, 0], wa = [0, 0]
+  const loads: OverflowLoads = { starts: 0, weightRows: 0, act: 0, incompleteStarts: 0 }
+  for (let k = 0; k < 3; k++) m.step({ ...idle(), rst_n: 0 })
   const load = (t: TraceTile) => {
-    for (let r = 0; r < plan.rows; r++) m.step({ ...idle(), wt_wr_en: 1, wt_wr_row: r, wt_wr_data: [...t.W[r]] })
-    m.step({ ...idle(), act_wr_en: 1, act_wr_data: [...t.x] })
+    for (let r = 0; r < plan.rows; r++) {
+      const lb = m.post().ab ? 0 : 1
+      m.step({ ...idle(), wt_wr_en: 1, wt_wr_row: r, wt_wr_data: [...t.W[r]] }); wr[lb]++; loads.weightRows++
+    }
+    const lb = m.post().ab ? 0 : 1
+    m.step({ ...idle(), act_wr_en: 1, act_wr_data: [...t.x] }); wa[lb]++; loads.act++
   }
   const startWhenReady = () => {
     let g = 0
     for (;;) {
       const p = m.post()
-      if (p.lr && p.sok) { const ab = p.ab; m.step({ ...idle(), start: 1 }); if (m.post().ab !== ab) return }
-      else m.step(idle())
+      if (p.lr && p.sok) {
+        const ab = p.ab
+        m.step({ ...idle(), start: 1 })
+        const nb = m.post().ab
+        if (nb !== ab) { loads.starts++; if (wr[nb] < plan.rows || wa[nb] < 1) loads.incompleteStarts++; wr[nb] = 0; wa[nb] = 0; return }
+      } else m.step(idle())
       if (++g > 100) throw new Error('overflow model: start never accepted')
     }
   }
+  const waitValid = () => { let g = 0; while (m.post().ov === 0) { m.step(idle()); if (++g > 100) throw new Error('overflow model: output_valid never asserted') } }
+  const ackAll = () => m.step({ ...idle(), ack: (1 << plan.rows) - 1 })
+  const lastMask = [0, 0]
+  const printed: OverflowCapture[] = []
+  const capture = (k: number) => {
+    const p = m.post()
+    if (overflowPrinted(k, plan.runs, p.of !== lastMask[p.ab])) printed.push({ run: k, bank: p.ab, acc: [...p.acc], ovf: p.of })
+    lastMask[p.ab] = p.of
+  }
+  const state = (phase: OverflowState['phase']): OverflowState => { const p = m.post(); return { phase, ab: p.ab, ov: p.ov, of: p.of, lr: p.lr, acc: [...p.acc] } }
+  const states: OverflowState[] = []
+
   load(plan.tileB)
   startWhenReady()
   load(plan.tileA)
-  const lastMask = [0, 0]
-  const printed: OverflowCapture[] = []
   for (let k = 0; k < plan.runs; k++) {
-    let g = 0
-    while (m.post().ov === 0) { m.step(idle()); if (++g > 100) throw new Error('overflow model: output_valid never asserted') }
-    const p = m.post()
-    const cap: OverflowCapture = { run: k, bank: p.ab, acc: [...p.acc], ovf: p.of }
-    if (overflowPrinted(k, plan.runs, p.of !== lastMask[p.ab])) printed.push(cap)
-    lastMask[p.ab] = p.of
-    m.step({ ...idle(), ack: (1 << plan.rows) - 1 })
-    if (k + 1 < plan.runs) startWhenReady()
+    waitValid(); capture(k); ackAll()
+    if (k + 1 < plan.runs) { startWhenReady(); load(k % 2 === 0 ? plan.tileB : plan.tileA) }
   }
-  return printed
+  m.step(idle()); m.step(idle())
+  states.push(state('held'))
+  startWhenReady(); waitValid(); capture(plan.runs)
+  retain = 0
+  ackAll()
+  m.step(idle()); m.step(idle())
+  states.push(state('cleared'))
+  m.step({ ...idle(), rst_n: 0 }); m.step({ ...idle(), rst_n: 0 })
+  wr[0] = wr[1] = wa[0] = wa[1] = 0
+  states.push({ ...state('reset'), lr: 0 })
+  load(plan.tileB); startWhenReady(); load(plan.tileA)
+  waitValid(); capture(plan.runs + 1); ackAll()
+  startWhenReady(); waitValid(); capture(plan.runs + 2); ackAll()
+  return { printed, states, loads }
 }
 
 export function emitOverflowVectors(plan: OverflowPlan): string {
@@ -876,7 +1106,12 @@ export interface OverflowVerification {
   reasons: string[]
   printedCompared: number
   measured: OverflowCapture[]
+  states: OverflowState[]
+  loads: OverflowLoads | null
+  /** Rising edges since the last reset release (= DUT free_cyc). */
   clockEdges: number
+  /** Rising edges with rst_n=1 over the whole simulation. */
+  totalEdges: number
   freeCyc: number
   tbParams: string
 }
@@ -884,7 +1119,7 @@ export interface OverflowVerification {
 /** Verify csdb_overflow_tb.sv output exactly against the BigInt plan. */
 export function verifyOverflowOutput(sim: string, plan: OverflowPlan): OverflowVerification {
   const reasons: string[] = []
-  const out: OverflowVerification = { ok: false, reasons, printedCompared: 0, measured: [], clockEdges: -1, freeCyc: -1, tbParams: '' }
+  const out: OverflowVerification = { ok: false, reasons, printedCompared: 0, measured: [], states: [], loads: null, clockEdges: -1, totalEdges: -1, freeCyc: -1, tbParams: '' }
   if (typeof sim !== 'string' || sim.length === 0) { reasons.push('empty simulator output'); return out }
   const lines = sim.split(/\r?\n/).map(l => l.trimEnd())
   if (lines.some(l => /(?:^|[^A-Za-z])(?:FAIL|MISMATCH|ERROR)(?![A-Za-z])/i.test(l))) reasons.push('simulator output contains FAIL/MISMATCH/ERROR')
@@ -901,14 +1136,39 @@ export function verifyOverflowOutput(sim: string, plan: OverflowPlan): OverflowV
     out.tbParams = p[0]
     if (Number(p[1]) !== plan.rows || Number(p[2]) !== plan.cols || Number(p[3]) !== plan.saturate) reasons.push(`TB_PARAMS "${p[0]}" do not match the plan`)
   }
-  const s = one('OVF_SUMMARY', /^OVF_SUMMARY: runs=(\d+) captures=(\d+)$/)
-  if (s && (Number(s[1]) !== plan.runs || Number(s[2]) !== plan.runs)) reasons.push(`OVF_SUMMARY "${s[0]}" does not report ${plan.runs} runs and captures`)
+  const s = one('OVF_SUMMARY', /^OVF_SUMMARY: runs=(\d+) total=(\d+) captures=(\d+)$/)
+  if (s && (Number(s[1]) !== plan.runs || Number(s[2]) !== plan.totalRuns || Number(s[3]) !== plan.totalRuns))
+    reasons.push(`OVF_SUMMARY "${s[0]}" does not report runs=${plan.runs} total=${plan.totalRuns} captures=${plan.totalRuns}`)
+  const ld = one('OVF_LOADS', /^OVF_LOADS: starts=(\d+) weight_rows=(\d+) act=(\d+) incomplete_starts=(\d+)$/)
+  if (ld) {
+    out.loads = { starts: Number(ld[1]), weightRows: Number(ld[2]), act: Number(ld[3]), incompleteStarts: Number(ld[4]) }
+    if (JSON.stringify(out.loads) !== JSON.stringify(plan.loads))
+      reasons.push(`OVF_LOADS ${JSON.stringify(out.loads)} differ from one complete fresh reload per start ${JSON.stringify(plan.loads)}`)
+  }
+  const te = one('TOTAL_EDGES', /^TOTAL_EDGES: (\d+)$/)
   const e = one('CLOCK_EDGES', /^CLOCK_EDGES: (\d+)$/)
   const f = one('FREE_CYC', /^FREE_CYC: (\d+)$/)
+  if (te) out.totalEdges = Number(te[1])
   if (e) out.clockEdges = Number(e[1])
   if (f) out.freeCyc = Number(f[1])
-  if (e && f && out.clockEdges !== out.freeCyc) reasons.push(`DUT free_cyc=${out.freeCyc} disagrees with testbench clock-edge count ${out.clockEdges}`)
-  if (e && out.clockEdges < plan.runs * (plan.cols + 2)) reasons.push(`only ${out.clockEdges} clock edges for ${plan.runs} runs — too few to have computed them`)
+  if (e && f && out.clockEdges !== out.freeCyc) reasons.push(`DUT free_cyc=${out.freeCyc} disagrees with testbench clock-edge count ${out.clockEdges} since reset`)
+  if (te && e && out.clockEdges >= out.totalEdges) reasons.push(`edges since reset (${out.clockEdges}) not fewer than total edges (${out.totalEdges}) although reset was asserted mid-run`)
+  // A computation needs COLS busy edges plus DONE and output_valid edges; loads overlap compute.
+  if (te && out.totalEdges < plan.totalRuns * (plan.cols + 2)) reasons.push(`only ${out.totalEdges} clock edges for ${plan.totalRuns} computations — too few to have computed them`)
+  if (e && out.clockEdges < 2 * (plan.rows + 1 + plan.cols + 2)) reasons.push(`only ${out.clockEdges} edges after the final reset for two reloaded computations`)
+
+  const stLines = lines.filter(l => l.startsWith('OVF_STATE'))
+  let stMalformed = 0
+  for (const l of stLines) {
+    const m = /^OVF_STATE: phase=(held|cleared|reset) ab=([01]) ov=(\d+) of=(\d+) lr=([01]) acc=(-?\d+(?:,-?\d+)*)$/.exec(l)
+    if (!m) { stMalformed++; continue }
+    const acc = m[6].split(',').map(Number)
+    if (acc.length !== plan.rows || acc.some(v => v < I32_MIN || v > I32_MAX)) { stMalformed++; continue }
+    out.states.push({ phase: m[1] as OverflowState['phase'], ab: Number(m[2]) as 0 | 1, ov: Number(m[3]), of: Number(m[4]), lr: Number(m[5]) as 0 | 1, acc })
+  }
+  if (stMalformed) reasons.push(`${stMalformed} malformed OVF_STATE line(s)`)
+  if (JSON.stringify(out.states) !== JSON.stringify(plan.states))
+    reasons.push(`OVF_STATE ${JSON.stringify(out.states)} differ from the reference ${JSON.stringify(plan.states)}`)
 
   const rowLines = lines.filter(l => l.startsWith('OVF_ROW'))
   const byRun = new Map<string, OverflowCapture>()

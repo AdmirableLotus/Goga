@@ -173,6 +173,10 @@ export function aggregateHwRuns(
   for (const r of list) {
     const key = hwConfigKey(r)
     counts.set(key, (counts.get(key) ?? 0) + 1)
+    // CP-090 P4: execution flags are booleans. A string such as "false" is truthy and must
+    // never count as a run or a pass; any non-boolean flag makes the collection INCONSISTENT.
+    if (typeof r.ran !== 'boolean' || typeof r.passed !== 'boolean')
+      inconsistencies.push(`${key}: execution flags must be boolean (ran=${JSON.stringify(r.ran)} passed=${JSON.stringify(r.passed)})`)
     if (r.passed && !r.ran) inconsistencies.push(`${key}: passed=true but ran=false`)
     if (r.passed && r.blocker !== null) inconsistencies.push(`${key}: passed=true but blocker is set`)
     if (r.passed && r.failureKind !== null) inconsistencies.push(`${key}: passed=true but failureKind=${r.failureKind}`)
@@ -183,8 +187,8 @@ export function aggregateHwRuns(
   const present = new Set(counts.keys())
   const missingConfigs = HW_REQUIRED_KEYS.filter(k => !present.has(k))
   const unexpectedConfigs = [...present].filter(k => !HW_REQUIRED_KEYS.includes(k))
-  const executedCount = list.filter(r => r.ran).length
-  const passedCount = list.filter(r => r.ran && r.passed).length
+  const executedCount = list.filter(r => r.ran === true).length
+  const passedCount = list.filter(r => r.ran === true && r.passed === true).length
   const rejected = Array.isArray(rejectedDims) ? rejectedDims.length : 1
   const scope: HwScope =
     missingConfigs.length === 0 && duplicateConfigs.length === 0 && unexpectedConfigs.length === 0 &&
@@ -193,9 +197,9 @@ export function aggregateHwRuns(
   let status: HwAggregateStatus
   if (list.length === 0) status = 'EMPTY'
   else if (inconsistencies.length > 0 || duplicateConfigs.length > 0) status = 'INCONSISTENT'
-  else if (list.some(r => (r.ran && !r.passed) ||
-    (!r.passed && r.failureKind !== null && r.failureKind !== 'toolchain-missing'))) status = 'FAILED'
-  else if (list.some(r => !r.ran)) status = 'BLOCKED'
+  else if (list.some(r => (r.ran === true && r.passed !== true) ||
+    (r.passed !== true && r.failureKind !== null && r.failureKind !== 'toolchain-missing'))) status = 'FAILED'
+  else if (list.some(r => r.ran !== true)) status = 'BLOCKED'
   else if (scope !== 'acceptance') status = 'INCOMPLETE'
   else status = 'PASSED'
 
@@ -361,6 +365,26 @@ export function verifyVecTbOutput(
   for (let i = 1; i < out.runTiming.length; i++)
     if (out.runTiming[i].startEdge <= out.runTiming[i - 1].startEdge)
       reasons.push(`run ${out.runTiming[i].run} started at edge ${out.runTiming[i].startEdge}, not after run ${out.runTiming[i - 1].run}`)
+
+  // CP-090 P4: physical bounds from the RTL timing contract. A start is sampled one edge after
+  // it is driven, the bank is busy COLS cycles, and output_valid follows DONE by one cycle, so a
+  // capture can never come less than COLS+1 edges after its start (one edge of sampling
+  // tolerance). The testbench starts a run only after the previous result was captured, a bank
+  // must be completely loaded (ROWS weight rows + 1 activation write) before its first start,
+  // and writes overlap computation for at most COLS cycles per run.
+  const minLatency = p.cols + 1
+  for (const t of out.runTiming)
+    if (t.latency < minLatency) reasons.push(`run ${t.run}: latency ${t.latency} is below the minimum ${minLatency} edges the compute pipeline needs (impossible measurement)`)
+  for (let i = 1; i < out.runTiming.length; i++)
+    if (out.runTiming[i].startEdge <= out.runTiming[i - 1].captureEdge)
+      reasons.push(`run ${out.runTiming[i].run} started at edge ${out.runTiming[i].startEdge}, before run ${out.runTiming[i - 1].run} was captured at edge ${out.runTiming[i - 1].captureEdge} (impossible measurement)`)
+  if (out.runTiming.length > 0 && out.runTiming[0].run === 0 && out.runTiming[0].startEdge < p.rows + 1)
+    reasons.push(`run 0 started at edge ${out.runTiming[0].startEdge}, before one complete load of ${p.rows + 1} writes was possible (impossible measurement)`)
+  if (overlap.length === 1 && nRuns > 0 && out.overlapCycles > nRuns * p.cols)
+    reasons.push(`OVERLAP_CYCLES ${out.overlapCycles} exceeds the ${nRuns * p.cols} compute cycles of ${nRuns} runs (impossible measurement)`)
+  const minEdges = nRuns * (p.cols + 1) + p.rows + 1
+  if (edges.length === 1 && nRuns > 0 && out.clockEdges < minEdges)
+    reasons.push(`CLOCK_EDGES ${out.clockEdges} is below the ${minEdges} edges ${nRuns} runs need (impossible measurement)`)
 
   // CP-089: every recognised key line must be well-formed. A malformed duplicate next to a
   // well-formed line (e.g. a second "TB_PARAMS: rows=x") is rejected, never silently ignored.

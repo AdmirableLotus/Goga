@@ -21,6 +21,15 @@ describe('CP-089 gate-level genuine overflow (extended, opt-in)', () => {
       expect(r.genuineOverflowRows).toBeGreaterThanOrEqual(4)
       expect(r.overflowSemanticsVerified).toBe(true)
       expect(r.clockEdges).toBe(r.freeCyc)
+      // CP-090 P5: every computation on the netlist follows a complete fresh reload; flags are
+      // sticky, cleared by acc_retain=0 at DONE exit, and reset recovers.
+      expect(r.measuredLoads?.startsWithoutReload).toBe(0)
+      expect(r.measuredLoads?.completeReloads).toBe(r.measuredLoads?.starts)
+      expect(r.measuredLoads?.starts).toBe(CSDB_OVERFLOW_RUNS + 3)
+      expect(r.states.map(s => s.phase)).toEqual(['held', 'cleared', 'reset'])
+      expect(r.states[0].of).not.toBe(0)
+      expect(r.states[1].of).toBe(0)
+      expect(r.states[2].of).toBe(0)
     }
   }, 900_000)
 })

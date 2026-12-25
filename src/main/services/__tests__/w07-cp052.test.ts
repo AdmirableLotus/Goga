@@ -714,7 +714,7 @@ describe('W-07 CP-052 P6 — parameterized RTL, vector validation, overflow, net
     } finally { fs.rmSync(tmp, { recursive: true, force: true }) }
   }, 120_000)
 
-  it('P6-synth-cells: cell count is 4125 (CP-051 baseline, no RTL changes in CP-052)', () => {
+  it('P6-synth-cells: cell count is 4152 (CP-051 baseline, no RTL changes in CP-052)', () => {
     const tc = probeRtlToolchain()
     if (!tc.synthesisAvailable) return
     const env = buildRtlEnv()
@@ -736,7 +736,7 @@ describe('W-07 CP-052 P6 — parameterized RTL, vector validation, overflow, net
       const out = execFileSync('yosys', ['-p', script], {
         encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'], env,
       })
-      expect(out).toMatch(/4125\s+cells/)
+      expect(out).toMatch(/4152\s+cells/)
     } finally { fs.rmSync(tmp, { recursive: true, force: true }) }
   }, 120_000)
 
