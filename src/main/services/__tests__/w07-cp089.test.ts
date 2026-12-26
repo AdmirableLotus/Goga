@@ -52,10 +52,10 @@ function perfectTraceLog(plan: CsDbTracePlan, probes: boolean): string {
 // ── P1: the register-accurate SW model (toolchain-free) ─────────────────────
 
 describe('CP-089 SW cycle model', () => {
-  // CP-090: the model was revised with the RTL fixes (cp090-2).
-  it('harness version is 0.38.0 and model version is cp090-2', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.38.0')
-    expect(CSDB_CYCLE_MODEL_VERSION).toBe('cp090-2')
+  // CP-090: the model was revised with the RTL fixes (cp091-1).
+  it('harness version is 0.39.0 and model version is cp091-1', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(CSDB_CYCLE_MODEL_VERSION).toBe('cp091-1')
   })
 
   it('rtlMacStep wraps and saturates exactly like goga_mac.sv', () => {

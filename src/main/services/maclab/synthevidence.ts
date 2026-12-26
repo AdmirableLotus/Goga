@@ -237,3 +237,189 @@ export function crossCheckSynthEvidence(log: string, netlist: string, rows: numb
   }
   return out
 }
+
+
+// ── CP-091 P3: machine-readable synthesis evidence (Yosys write_json + stat -json) ──────────
+//
+// The JSON netlist is analysed independently of the Verilog netlist and of the text log:
+//   cells     per-module cell counts by type, hierarchical totals through the instance tree
+//   ports     direction and width of every top-level port
+//   wiring    every cell input / module output bit is driven exactly once (port input, cell
+//             output or constant); undefined constants are counted
+//   library   every leaf cell is a Yosys generic gate or flop; anything else (a coarse $add,
+//             an unmapped $mul, an unknown module) is rejected
+// and cross-checked against stat -json, the text stat log and the Verilog netlist.
+
+const GATE_CELL = /^\$_(?:BUF|NOT|AND|OR|XOR|XNOR|NAND|NOR|ANDNOT|ORNOT|MUX|NMUX|AOI3|OAI3|AOI4|OAI4)_$/
+
+export interface PortSpec { direction: 'input' | 'output' | 'inout'; width: number }
+
+export interface JsonNetlistDerivation {
+  top: string
+  modules: number
+  instances: number
+  /** Σ (leaf cells of each module — submodule instances excluded) × instance multiplicity. */
+  totalCells: number
+  /** Generic flop cells × multiplicity (one cell = one bit after techmap). */
+  flopBits: number
+  /** Leaf cell types over the whole hierarchy (× multiplicity), sorted by type. */
+  cellsByType: Record<string, number>
+  topPorts: Record<string, PortSpec>
+  /** Consumed bits (cell inputs, module outputs) that nothing drives. */
+  undrivenBits: number
+  /** Bits with more than one driver. */
+  multiplyDrivenBits: number
+  /** Constant x/z bits feeding cell inputs (don't-care values left by synthesis). */
+  undefinedConstantBits: number
+  /** Cells whose type is neither a generic gate/flop nor a module of the design. */
+  unknownCellTypes: string[]
+  /** Cells without port directions (their connectivity cannot be checked). */
+  cellsWithoutDirections: number
+}
+
+export interface YosysStatJson {
+  designCells: number
+  modules: Record<string, { cells: number; byType: Record<string, number> }>
+}
+
+type JsonBit = number | string
+interface JsonCell { type: string; port_directions?: Record<string, string>; connections: Record<string, JsonBit[]> }
+interface JsonModule { ports: Record<string, { direction: string; bits: JsonBit[] }>; cells: Record<string, JsonCell> }
+
+function sortedRecord(o: Record<string, number>): Record<string, number> {
+  return Object.fromEntries(sortKeys(o))
+}
+
+/** Analyse a Yosys `write_json` netlist. Throws on malformed JSON. */
+export function analyzeJsonNetlist(text: string, top: string = CSDB_GL_TOP): JsonNetlistDerivation {
+  const j = JSON.parse(text) as { modules?: Record<string, JsonModule> }
+  if (!j || typeof j !== 'object' || !j.modules || typeof j.modules !== 'object') throw new Error('JSON netlist has no modules')
+  const mods = j.modules
+  if (!mods[top]) throw new Error(`JSON netlist does not define the top module ${top}`)
+  const multiplicity: Record<string, number> = {}
+  const visit = (m: string, k: number, depth: number) => {
+    if (depth > 32) throw new Error('JSON netlist hierarchy is cyclic or too deep')
+    multiplicity[m] = (multiplicity[m] ?? 0) + k
+    for (const c of Object.values(mods[m].cells ?? {})) if (mods[c.type]) visit(c.type, k, depth + 1)
+  }
+  visit(top, 1, 0)
+  let totalCells = 0, flopBits = 0, instances = 0, undriven = 0, multi = 0, undef = 0, noDir = 0
+  const byType: Record<string, number> = {}
+  const unknown = new Set<string>()
+  for (const [name, m] of Object.entries(mods)) {
+    const k = multiplicity[name] ?? 0
+    const cells = Object.values(m.cells ?? {})
+    totalCells += cells.filter(c => !mods[c.type]).length * k
+    const drivers = new Map<number, number>()
+    const drive = (b: JsonBit) => { if (typeof b === 'number') drivers.set(b, (drivers.get(b) ?? 0) + 1) }
+    const consumed: JsonBit[] = []
+    for (const p of Object.values(m.ports ?? {})) {
+      if (p.direction === 'input' || p.direction === 'inout') p.bits.forEach(drive)
+      if (p.direction === 'output' || p.direction === 'inout') consumed.push(...p.bits)
+    }
+    for (const c of cells) {
+      if (mods[c.type]) { if (name !== top || k > 0) instances += k }
+      else if (FLOP_CELL.test(c.type)) { flopBits += k; byType[c.type] = (byType[c.type] ?? 0) + k }
+      else if (GATE_CELL.test(c.type)) byType[c.type] = (byType[c.type] ?? 0) + k
+      else unknown.add(c.type)
+      const dirs = c.port_directions
+      if (!dirs) { noDir++; continue }
+      for (const [port, bits] of Object.entries(c.connections ?? {})) {
+        const d = dirs[port]
+        if (d === 'output') bits.forEach(drive)
+        else if (d === 'input') consumed.push(...bits)
+        else noDir++
+      }
+    }
+    for (const b of consumed) {
+      if (typeof b === 'number') { if (!drivers.has(b)) undriven++ }
+      else if (b !== '0' && b !== '1') undef++
+    }
+    for (const n of drivers.values()) if (n > 1) multi++
+  }
+  const topPorts: Record<string, PortSpec> = {}
+  for (const [pn, p] of Object.entries(mods[top].ports ?? {}))
+    topPorts[pn] = { direction: p.direction as PortSpec['direction'], width: p.bits.length }
+  return {
+    top, modules: Object.keys(multiplicity).length, instances, totalCells, flopBits,
+    cellsByType: sortedRecord(byType), topPorts, undrivenBits: undriven, multiplyDrivenBits: multi,
+    undefinedConstantBits: undef, unknownCellTypes: [...unknown].sort(), cellsWithoutDirections: noDir,
+  }
+}
+
+/** Parse Yosys `stat -json` output. Throws on malformed JSON. */
+export function parseYosysStatJson(text: string): YosysStatJson {
+  const j = JSON.parse(text) as { design?: { num_cells?: number }; modules?: Record<string, { num_cells?: number; num_cells_by_type?: Record<string, number> }> }
+  if (!j || !j.design || typeof j.design.num_cells !== 'number' || !j.modules) throw new Error('stat JSON has no design totals')
+  const modules: YosysStatJson['modules'] = {}
+  for (const [n, m] of Object.entries(j.modules)) modules[unescape(n)] = { cells: Number(m.num_cells), byType: sortedRecord(m.num_cells_by_type ?? {}) }
+  return { designCells: j.design.num_cells, modules }
+}
+
+/** Expected direction and width of every top-level port for a configuration. */
+export function expectedTopPortSpec(rows: number, cols: number): Record<string, PortSpec> {
+  const rowBits = Math.max(1, Math.ceil(Math.log2(Math.max(rows, 2))))
+  const i = (width: number): PortSpec => ({ direction: 'input', width })
+  const o = (width: number): PortSpec => ({ direction: 'output', width })
+  return {
+    clk: i(1), rst_n: i(1), wt_wr_en: i(1), wt_wr_row: i(rowBits), wt_wr_data: i(cols * 8), act_wr_en: i(1),
+    act_wr_data: i(cols * 8), start: i(1), load_ready: o(1), active_busy: o(1), active_done: o(1), acc_retain: i(1),
+    acc: o(rows * 32), ovf: o(rows), output_valid: o(rows), ack: i(rows), active_bank: o(1), switch_ok: o(1), free_cyc: o(32),
+  }
+}
+
+/**
+ * Cross-check the machine-readable netlist against stat -json, the text log, the Verilog
+ * netlist and the declared configuration. Returns reasons; empty means consistent.
+ */
+export function crossCheckJsonSynthEvidence(
+  jsonNetlist: string, statJson: string, log: string, verilog: string, rows: number, cols: number,
+): string[] {
+  const out: string[] = []
+  let d: JsonNetlistDerivation, st: YosysStatJson
+  try { d = analyzeJsonNetlist(jsonNetlist) } catch (err) { return [`JSON netlist cannot be analysed: ${err instanceof Error ? err.message : String(err)}`] }
+  try { st = parseYosysStatJson(statJson) } catch (err) { return [`stat JSON cannot be parsed: ${err instanceof Error ? err.message : String(err)}`] }
+  const exp = expectedTopPortSpec(rows, cols)
+  for (const [pn, spec] of Object.entries(exp)) {
+    const got = d.topPorts[pn]
+    if (!got) out.push(`top-level port ${pn} is absent from the JSON netlist`)
+    else if (got.direction !== spec.direction || got.width !== spec.width)
+      out.push(`top-level port ${pn} is ${got.direction} ${got.width}, ${rows}x${cols} requires ${spec.direction} ${spec.width}`)
+  }
+  for (const pn of Object.keys(d.topPorts)) if (!(pn in exp)) out.push(`unexpected top-level port ${pn}`)
+  if (d.undrivenBits !== 0) out.push(`${d.undrivenBits} consumed bit(s) have no driver`)
+  if (d.multiplyDrivenBits !== 0) out.push(`${d.multiplyDrivenBits} bit(s) have more than one driver`)
+  if (d.unknownCellTypes.length > 0) out.push(`cells outside the generic gate/flop library: ${d.unknownCellTypes.join(', ')}`)
+  if (d.cellsWithoutDirections !== 0) out.push(`${d.cellsWithoutDirections} cell connection(s) have no port direction`)
+  if (!(d.flopBits > 0)) out.push('JSON netlist contains no flip-flops')
+  if (d.totalCells !== st.designCells) out.push(`JSON netlist has ${d.totalCells} cells, stat -json reports ${st.designCells}`)
+  const j = JSON.parse(jsonNetlist) as { modules: Record<string, JsonModule> }
+  for (const [n, m] of Object.entries(j.modules)) {
+    const sm = st.modules[n]
+    if (!sm) { out.push(`stat -json has no entry for module ${n}`); continue }
+    const counts: Record<string, number> = {}
+    for (const c of Object.values(m.cells ?? {})) counts[c.type] = (counts[c.type] ?? 0) + 1
+    const leaf = Object.values(m.cells ?? {}).filter(c => !j.modules[c.type]).length
+    if (sm.cells !== leaf) out.push(`module ${n}: stat -json reports ${sm.cells} cells, JSON netlist has ${leaf} leaf cells`)
+    if (JSON.stringify(sortedRecord(counts)) !== JSON.stringify(sm.byType)) out.push(`module ${n}: cell types differ between the JSON netlist and stat -json`)
+  }
+  for (const n of Object.keys(st.modules)) if (!j.modules[n]) out.push(`stat -json reports module ${n} that the JSON netlist does not define`)
+  const textStat = parseYosysStat(log)
+  if (textStat.hierarchy && textStat.hierarchy.cells !== d.totalCells) out.push(`text log reports ${textStat.hierarchy.cells} cells, JSON netlist has ${d.totalCells}`)
+  if (textStat.hierarchy && textStat.hierarchy.flops !== d.flopBits) out.push(`text log reports ${textStat.hierarchy.flops} flip-flops, JSON netlist has ${d.flopBits}`)
+  try {
+    const v = analyzeNetlist(verilog)
+    if (v.flopBits !== d.flopBits) out.push(`Verilog netlist has ${v.flopBits} flop bits, JSON netlist has ${d.flopBits}`)
+    for (const [pn, w] of Object.entries(v.topPorts)) if (d.topPorts[pn]?.width !== w) out.push(`port ${pn}: Verilog netlist width ${w} differs from the JSON netlist`)
+  } catch (err) { out.push(`Verilog netlist cannot be analysed: ${err instanceof Error ? err.message : String(err)}`) }
+  return out
+}
+
+/**
+ * Design source files Yosys actually read, from its log (Verilog frontend invocations).
+ * Yosys's own cell library (share/yosys/*.v, read by techmap) is not a design dependency.
+ */
+export function yosysFilesRead(log: string): string[] {
+  const reads = [...String(log ?? '').matchAll(/Executing Verilog(?:-2005)? frontend: ([^\r\n]+)/g)].map(m => m[1].trim())
+  return [...new Set(reads.filter(f => !/[\\/]share[\\/]yosys[\\/]/i.test(f)).map(f => f.replace(/^.*[\\/]/, '')))].sort()
+}

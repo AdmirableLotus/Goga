@@ -51,7 +51,7 @@ const AT = '2026-12-23T00:00:00.000Z'
 // ── version ─────────────────────────────────────────────────────────────────────
 
 describe('CP-088 version', () => {
-  it('HARDWARE_HARNESS_VERSION is 0.38.0', () => { expect(HARDWARE_HARNESS_VERSION).toBe('0.38.0') })
+  it('HARDWARE_HARNESS_VERSION is 0.39.0', () => { expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0') })
 })
 
 // ── P2: manifest ────────────────────────────────────────────────────────────────
@@ -421,8 +421,8 @@ describe.runIf(BOTH)('CP-088 full hardware evidence acceptance (runSimulation)',
 
   it('all four sections executed all six configs and PASSED', () => {
     // CP-089 adds csDbTraceRtl/csDbTraceGl (six configs) and overflowRtl (two modes);
-    // CP-090 adds csDbTraceStressRtl (three stress shapes).
-    const expected = (name: string) => (name === 'overflowRtl' ? 2 : name === 'csDbTraceStressRtl' ? 3 : 6)
+    // CP-090 adds csDbTraceStressRtl (three stress shapes); CP-091 adds csDbTraceStressGl (same three).
+    const expected = (name: string) => (name === 'overflowRtl' ? 2 : /^csDbTraceStress/.test(name) ? 3 : 6)
     for (const [name, s] of Object.entries(e.hardwareAcceptance.sections))
       expect({ name, status: s.status, passed: s.passedCount }).toEqual({ name, status: 'PASSED', passed: expected(name) })
   })

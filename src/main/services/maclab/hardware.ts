@@ -1,5 +1,5 @@
 ﻿import crypto from 'crypto'
-import { execFileSync } from 'child_process'
+import { execFileSync, spawnSync } from 'child_process'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
@@ -45,7 +45,7 @@ import {
 } from './macaccelerator'
 import {
   HW_REQUIRED_CONFIGS, HW_REQUIRED_KEYS, HW_MANIFEST_VERSION,
-  hwConfigKey, screenConfigs, aggregateHwRuns, checkStoredAggregate, verifyManifestIntegrity,
+  hwConfigKey, screenConfigs, aggregateHwRuns, checkStoredAggregate, verifyManifestIntegrity, hwRecordShapeIssue,
   manifestConfigsWithRuns, manifestRunsFor, referenceRowOutputs, verifyVecTbOutput,
   type HwAggregate, type HwAggregateStatus, type HwScope, type HwRun, type HwConfigWithRuns,
   type RowResult, type RunTiming,
@@ -57,14 +57,11 @@ import {
   type CsDbTracePlan, type TraceEventCounts, type OverflowPlan, type OverflowCapture, type OverflowState,
   type ProtocolReport, type ProtocolCounts,
 } from './csdbcycle'
-import {
-  encodePreservedNetlist, decodePreservedNetlist, deriveFromNetlist, crossCheckSynthEvidence, parseYosysStat,
-  sha256Hex, type NetlistDerivation,
-} from './synthevidence'
+import { encodePreservedNetlist, decodePreservedNetlist, deriveFromNetlist, crossCheckSynthEvidence, parseYosysStat, sha256Hex, type NetlistDerivation, analyzeJsonNetlist, crossCheckJsonSynthEvidence, yosysFilesRead, JsonNetlistDerivation } from './synthevidence'
 
-export { decodePreservedNetlist } from './synthevidence'
+export { decodePreservedNetlist, encodePreservedNetlist } from './synthevidence'
 
-export const HARDWARE_HARNESS_VERSION = '0.38.0'
+export const HARDWARE_HARNESS_VERSION = '0.39.0'
 
 /** CP-086 P4 / CP-088 P2: the authoritative, deep-frozen six-configuration manifest
  *  (alias of HW_REQUIRED_CONFIGS). Reproduction always uses the complete manifest. */
@@ -964,6 +961,10 @@ export interface HardwareEvidence {
   csDbTraceGlEvidence: CsDbTraceResult
   /** CP-090 P1: RTL traces on the stress shapes that reach the DONE-before-output-valid window. */
   csDbTraceStressRtlEvidence: CsDbTraceResult
+  /** CP-091 P1: the same stress traces replayed on the synthesized gate-level netlist. */
+  csDbTraceStressGlEvidence: CsDbTraceResult
+  /** CP-091 P4: SymbiYosys proofs, bounded checks and covers of the protocol (release evidence only). */
+  formalEvidence: CsDbFormalResult
   /** CP-089: genuine INT32 overflow and saturation on the RTL (4×4, wrap and saturate). */
   overflowRtlEvidence: CsDbOverflowResult
   /** CP-089: extended — genuine overflow on the synthesized netlist (only when opts.glOverflow). */
@@ -1221,8 +1222,10 @@ export function buildCsDbGlSynthScript(rows: number, cols: number, saturate: 0 |
     `chparam -set ROWS ${rows} -set COLS ${cols} -set SATURATE ${saturate} goga_double_buffer_accelerator`,
     `hierarchy -top goga_double_buffer_accelerator`,
     `proc`, `opt`, `fsm`, `opt`, `memory`, `opt`, `techmap`, `opt`, `stat`,
+    `tee -q -o goga_double_buffer_stat.json stat -json`,
     `check -assert`,
     `write_verilog -noattr goga_double_buffer_gl.v`,
+    `write_json goga_double_buffer_gl.json`,
   ].join('\n') + '\n'
 }
 
@@ -1625,6 +1628,19 @@ export interface CsDbGlSynthRunResult {
   netlist: string
   /** CP-090 P4: structural measurements re-derived from the preserved netlist (null until synthesized). */
   derivedFromNetlist: NetlistDerivation | null
+  /** CP-091 P3: Yosys write_json netlist, preserved as gzip + base64 (never fingerprinted). */
+  jsonNetlist: string
+  /** CP-091 P3: SHA-256 of the JSON netlist text. */
+  jsonNetlistHash: string
+  /** CP-091 P3: Yosys `stat -json` output, preserved (never fingerprinted). */
+  statJson: string
+  statJsonHash: string
+  /** CP-091 P3: cells, flops, port directions, connectivity and cell library derived from the JSON netlist. */
+  derivedFromJson: JsonNetlistDerivation | null
+  /** CP-091 P3: source files Yosys actually read, from the preserved log. */
+  filesRead: string[]
+  /** CP-091 P3: SHA-256 over the sorted (file, hash) dependency list. */
+  rtlDependencyHash: string
 }
 
 export interface CsDbGlSynthResult {
@@ -1649,6 +1665,30 @@ function normalizeNetlist(src: string): string {
     .replace(/\/\/[^\n]*/g, ' ')         // line comments
     .replace(/\s+/g, ' ')
     .trim()
+}
+
+/** CP-091 P3: canonical hash over a (file -> sha256) dependency map. */
+export function rtlDependencyHash(hashes: Record<string, string> | undefined | null): string {
+  const entries = Object.entries(hashes ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+  return sha256Text(JSON.stringify(entries))
+}
+
+/** CP-091 P3: a dependency map must name exactly the RTL sources, each with a SHA-256. */
+export function dependencyIssues(hashes: unknown, required: ReadonlyArray<string>, filesRead?: ReadonlyArray<string>): string[] {
+  const out: string[] = []
+  if (!hashes || typeof hashes !== 'object' || Array.isArray(hashes)) return ['dependency hashes are missing']
+  const h = hashes as Record<string, unknown>
+  for (const f of required) {
+    if (!(f in h)) out.push(`dependency ${f} has no recorded hash`)
+    else if (typeof h[f] !== 'string' || !/^[0-9a-f]{64}$/.test(h[f] as string)) out.push(`dependency ${f} hash ${JSON.stringify(h[f])} is not a SHA-256`)
+  }
+  for (const f of Object.keys(h)) if (!required.includes(f)) out.push(`unexpected dependency ${f}`)
+  if (filesRead) {
+    const want = [...required].sort()
+    for (const f of want) if (!filesRead.includes(f)) out.push(`Yosys did not read dependency ${f}`)
+    for (const f of filesRead) if (!want.includes(f)) out.push(`Yosys read ${f}, which is not a recorded dependency`)
+  }
+  return out
 }
 
 /** CP-088: synthesis-specific per-run consistency rules. */
@@ -1683,8 +1723,23 @@ function synthRunInconsistencies(r: CsDbGlSynthRunResult): string[] {
   try { derived = deriveFromNetlist(net) } catch (err) { out.push(`preserved netlist cannot be analysed: ${errText(err)}`) }
   if (derived && JSON.stringify(derived) !== JSON.stringify(r.derivedFromNetlist)) out.push('derivedFromNetlist does not derive from the preserved netlist')
   for (const x of crossCheckSynthEvidence(r.synthLog, net, r.rows, r.cols)) out.push(`log/netlist cross-check: ${x}`)
+  // CP-091 P3: dependencies, and the machine-readable netlist and statistics.
+  for (const x of dependencyIssues(r.sourceHashes, CSDB_RTL_SOURCE_FILES, r.filesRead)) out.push(x)
+  if (JSON.stringify(yosysFilesRead(r.synthLog)) !== JSON.stringify(r.filesRead)) out.push('filesRead does not derive from the preserved log')
+  if (r.rtlDependencyHash !== rtlDependencyHash(r.sourceHashes)) out.push('rtlDependencyHash does not derive from sourceHashes')
+  let json = ''
+  try { json = decodePreservedNetlist(r.jsonNetlist) } catch (err) { out.push(`passed without a decodable machine-readable netlist: ${errText(err)}`); return out }
+  if (sha256Hex(json) !== r.jsonNetlistHash) out.push('preserved JSON netlist does not hash to jsonNetlistHash')
+  if (typeof r.statJson !== 'string' || !r.statJson) { out.push('passed without preserved stat -json output'); return out }
+  if (sha256Hex(r.statJson) !== r.statJsonHash) out.push('preserved stat -json does not hash to statJsonHash')
+  let dj: JsonNetlistDerivation | null = null
+  try { dj = analyzeJsonNetlist(json) } catch (err) { out.push(`preserved JSON netlist cannot be analysed: ${errText(err)}`) }
+  if (dj && JSON.stringify(dj) !== JSON.stringify(r.derivedFromJson)) out.push('derivedFromJson does not derive from the preserved JSON netlist')
+  if (dj && dj.totalCells !== r.totalCells) out.push(`totalCells=${String(r.totalCells)} differs from the JSON netlist (${dj.totalCells})`)
+  for (const x of crossCheckJsonSynthEvidence(json, r.statJson, r.synthLog, net, r.rows, r.cols)) out.push(`machine-readable cross-check: ${x}`)
   return out
 }
+
 
 function synthCompleteness(runs: CsDbGlSynthRunResult[]): { allConfigsPresent: boolean; missingConfigs: string[] } {
   const passedKeys = new Set(runs.filter(r => r.passed).map(r => hwConfigKey(r)))
@@ -1729,6 +1784,8 @@ export function runRtlCsDbGlSynth(
       yosysVersion: '', exitCode: -1, synthLog: '', synthLogHash: '', synthScriptHash: '',
       rawNetlistHash: '', normalizedStructuralHash: '', failureReasons: ['toolchain not available'],
       netlist: '', derivedFromNetlist: null,
+      jsonNetlist: '', jsonNetlistHash: '', statJson: '', statJsonHash: '', derivedFromJson: null, filesRead: [],
+      rtlDependencyHash: rtlDependencyHash(sourceHashes),
     }
     if (!tc.synthesisAvailable) { results.push(noRun); continue }
 
@@ -1772,8 +1829,23 @@ export function runRtlCsDbGlSynth(
       try { netPart.derivedFromNetlist = deriveFromNetlist(netlistText) } catch { netPart.derivedFromNetlist = null }
       if (sha256Hex(netlistText) !== rawNetlistHash) failureReasons.push('netlist text read back does not match the netlist file hash')
       for (const x of crossCheckSynthEvidence(yosysOut, netlistText, rows, cols)) failureReasons.push(`log/netlist cross-check: ${x}`)
+      // CP-091 P3: machine-readable netlist + statistics, cross-checked; dependencies verified.
+      let jsonText = '', statText = ''
+      try { jsonText = fs.readFileSync(path.join(tmp, 'goga_double_buffer_gl.json'), 'utf8') } catch { jsonText = '' }
+      try { statText = fs.readFileSync(path.join(tmp, 'goga_double_buffer_stat.json'), 'utf8') } catch { statText = '' }
+      const jsonPart = {
+        jsonNetlist: jsonText ? encodePreservedNetlist(jsonText) : '', jsonNetlistHash: jsonText ? sha256Hex(jsonText) : '',
+        statJson: statText, statJsonHash: statText ? sha256Hex(statText) : '',
+        derivedFromJson: null as JsonNetlistDerivation | null, filesRead: yosysFilesRead(yosysOut),
+      }
+      if (!jsonText) failureReasons.push('machine-readable JSON netlist was not produced')
+      if (!statText) failureReasons.push('stat -json output was not produced')
+      try { jsonPart.derivedFromJson = analyzeJsonNetlist(jsonText) } catch { jsonPart.derivedFromJson = null }
+      if (jsonText && statText) for (const x of crossCheckJsonSynthEvidence(jsonText, statText, yosysOut, netlistText, rows, cols)) failureReasons.push(`machine-readable cross-check: ${x}`)
+      if (jsonPart.derivedFromJson && jsonPart.derivedFromJson.totalCells !== totalCells) failureReasons.push('JSON netlist cell count differs from the log')
+      for (const x of dependencyIssues(sourceHashes, CSDB_RTL_SOURCE_FILES, jsonPart.filesRead)) failureReasons.push(x)
       if (failureReasons.length > 0) {
-        results.push({ ...noRun, ...scriptPart, ...logPart, ...netPart, ran: true, failureKind: 'runtime-error', synthStatus: 'FAILED',
+        results.push({ ...noRun, ...scriptPart, ...logPart, ...netPart, ...jsonPart, ran: true, failureKind: 'runtime-error', synthStatus: 'FAILED',
           blocker: `Yosys GL synth did not pass all checks for ${key}: ${failureReasons.join('; ')}`,
           totalCells, glNetlistHash: rawNetlistHash, checkPassed, rawNetlistHash, normalizedStructuralHash, failureReasons })
         continue
@@ -1782,7 +1854,8 @@ export function runRtlCsDbGlSynth(
         rows, cols, mode, ran: true, passed: true,
         totalCells, glNetlistHash: rawNetlistHash, checkPassed: true, blocker: null, failureKind: null,
         synthStatus: 'VERIFIED', sourceHashes, synthParams, ...scriptPart, ...logPart,
-        rawNetlistHash, normalizedStructuralHash, failureReasons: [], ...netPart,
+        rawNetlistHash, normalizedStructuralHash, failureReasons: [], ...netPart, ...jsonPart,
+        rtlDependencyHash: rtlDependencyHash(sourceHashes),
       })
     } finally {
       try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
@@ -1833,6 +1906,11 @@ function synthRunStable(r: CsDbGlSynthRunResult) {
     normalizedStructuralHash: r.normalizedStructuralHash,
     failureReasons: r.failureReasons,
     derivedFromNetlist: r.derivedFromNetlist ?? null,
+    jsonNetlistHash: r.jsonNetlistHash ?? '',
+    statJsonHash: r.statJsonHash ?? '',
+    derivedFromJson: r.derivedFromJson ?? null,
+    filesRead: r.filesRead ?? [],
+    rtlDependencyHash: r.rtlDependencyHash ?? '',
   }
 }
 
@@ -1920,11 +1998,18 @@ export function reproduceCsDbGlSynthEvidence(
 // ── CP-088: hardware acceptance (derived, never assigned) ───────────────────
 
 export type HwSectionName = 'multiDimRtl' | 'csDbMultiDimRtl' | 'csDbGlMultiDim' | 'csDbGlSynth'
-  | 'csDbTraceRtl' | 'csDbTraceGl' | 'csDbTraceStressRtl' | 'overflowRtl'
+  | 'csDbTraceRtl' | 'csDbTraceGl' | 'csDbTraceStressRtl' | 'csDbTraceStressGl' | 'overflowRtl'
 
 export interface HardwareAcceptance {
-  /** TRUE only when every required section PASSED on the full manifest and every GL netlist is bound. */
+  /**
+   * TRUE only when every required section PASSED on the full manifest and every GL netlist is bound.
+   * CP-091: this is QUICK (diagnostic) acceptance — see `release` for hardware release acceptance.
+   */
   accepted: boolean
+  /** CP-091 P3: quick diagnostic acceptance (simulation + synthesis sections; formal and GL overflow not required). */
+  quick: { accepted: boolean; blockers: string[] }
+  /** CP-091 P3: full hardware release acceptance — quick acceptance + formal proofs + gate-level overflow. */
+  release: { accepted: boolean; blockers: string[] }
   manifestVersion: string
   requiredConfigs: string[]
   sections: Record<HwSectionName, {
@@ -1938,7 +2023,11 @@ export interface HardwareAcceptance {
   /** CP-089: the GL trace replayed the same netlist bytes as the GL equivalence evidence. */
   traceNetlistBinding: Array<{ key: string; glNetlistHash: string; traceNetlistHash: string; bound: boolean }>
   /** CP-089: extended evidence (reported, not required). */
-  extended: { overflowGl: { status: HwAggregateStatus; note: string } }
+  extended: {
+    overflowGl: { status: HwAggregateStatus; note: string }
+    /** CP-091 P4: formal verification verdict (required for release acceptance). */
+    formal: { status: HwAggregateStatus; passedCount: number; requiredCount: number; missingConfigs: string[]; note: string }
+  }
   /**
    * CP-089: RTL design hazards exercised by the SW model and reproduced cycle-exactly by the RTL.
    * Acceptance means software, RTL and netlist AGREE; it does not mean the design is hazard-free.
@@ -1958,6 +2047,46 @@ export const FPGA_EVIDENCE_NOT_PRESENT: ReadonlyArray<string> = Object.freeze([
   'no FPGA-target synthesis, place-and-route or static timing analysis evidence exists',
 ])
 
+/** CP-090/CP-091: a stress-trace section (RTL or GL) as an acceptance section. */
+function stressSection(name: HwSectionName, res: CsDbTraceResult | undefined, level: HwLevel, blockers: string[]) {
+  const a = aggregateTraceStress(res, level)
+  if (res && res.level !== level) blockers.push(`${name}: section level is not ${level}`)
+  if (a.status !== 'PASSED') {
+    const first = (Array.isArray(res?.runs) ? res!.runs : []).find(r => r && typeof r === 'object' && r.passed !== true)?.blocker
+    blockers.push(`${name}: ${a.status} (${a.passedCount}/${STRESS_KEYS.length} stress configs passed` +
+      `${a.missingConfigs.length ? `; missing ${a.missingConfigs.join(', ')}` : ''}` +
+      `${a.inconsistencies.length ? `; ${a.inconsistencies[0].slice(0, 200)}` : ''}${first ? `; first blocker: ${String(first).slice(0, 200)}` : ''})`)
+  }
+  return { status: a.status, scope: (a.status === 'PASSED' ? 'acceptance' : 'diagnostic') as HwScope,
+    executedCount: a.executedCount, passedCount: a.passedCount, missingConfigs: a.missingConfigs }
+}
+
+/** CP-091 P3: each RTL source must carry one hash across every run of every section that executed. */
+function crossSectionDependencyIssues(sections: ReadonlyArray<[string, ReadonlyArray<unknown>, string]>): string[] {
+  const seen = new Map<string, Map<string, string[]>>()
+  for (const [name, runs, field] of sections) {
+    for (const r of Array.isArray(runs) ? runs : []) {
+      if (!r || typeof r !== 'object') continue
+      const rec = r as Record<string, any>
+      if (rec.ran !== true) continue
+      const h = rec[field]
+      if (!h || typeof h !== 'object') continue
+      for (const f of CSDB_RTL_SOURCE_FILES) {
+        if (!(f in h)) continue
+        const v = String(h[f])
+        if (!seen.has(f)) seen.set(f, new Map())
+        const m = seen.get(f)!
+        if (!m.has(v)) m.set(v, [])
+        if (!m.get(v)!.includes(name)) m.get(v)!.push(name)
+      }
+    }
+  }
+  const out: string[] = []
+  for (const [f, m] of seen) if (m.size > 1)
+    out.push(`${f} has ${m.size} different hashes across sections (${[...m.values()].map(v => v.join('+')).join(' vs ')})`)
+  return out
+}
+
 /** CP-088: derive hardware acceptance from the run records of all four sections. */
 export function evaluateHardwareAcceptance(e: {
   multiDimRtlEvidence: MultiDimRtlResult
@@ -1967,8 +2096,10 @@ export function evaluateHardwareAcceptance(e: {
   csDbTraceRtlEvidence?: CsDbTraceResult
   csDbTraceGlEvidence?: CsDbTraceResult
   csDbTraceStressRtlEvidence?: CsDbTraceResult
+  csDbTraceStressGlEvidence?: CsDbTraceResult
   overflowRtlEvidence?: CsDbOverflowResult
   overflowGlEvidence?: CsDbOverflowResult
+  formalEvidence?: CsDbFormalResult
 }): HardwareAcceptance {
   const blockers: string[] = []
   for (const r of verifyManifestIntegrity()) blockers.push(`manifest: ${r}`)
@@ -1989,36 +2120,40 @@ export function evaluateHardwareAcceptance(e: {
     csDbGlSynth: derive('csDbGlSynth', e.csDbGlSynthEvidence, synthRunInconsistencies),
     csDbTraceRtl: derive('csDbTraceRtl', e.csDbTraceRtlEvidence ?? { runs: [], rejectedDims: [] }, traceRunInconsistencies),
     csDbTraceGl: derive('csDbTraceGl', e.csDbTraceGlEvidence ?? { runs: [], rejectedDims: [] }, traceRunInconsistencies),
-    csDbTraceStressRtl: (() => {
-      const a = aggregateTraceStress(e.csDbTraceStressRtlEvidence)
-      if (e.csDbTraceStressRtlEvidence && e.csDbTraceStressRtlEvidence.level !== 'rtl') blockers.push('csDbTraceStressRtl: section level is not rtl')
-      if (a.status !== 'PASSED') {
-        const first = (e.csDbTraceStressRtlEvidence?.runs ?? []).find(r => r.passed !== true)?.blocker
-        blockers.push(`csDbTraceStressRtl: ${a.status} (${a.passedCount}/${STRESS_KEYS.length} stress configs passed` +
-          `${a.missingConfigs.length ? `; missing ${a.missingConfigs.join(', ')}` : ''}` +
-          `${a.inconsistencies.length ? `; ${a.inconsistencies[0].slice(0, 200)}` : ''}${first ? `; first blocker: ${String(first).slice(0, 200)}` : ''})`)
-      }
-      return { status: a.status, scope: (a.status === 'PASSED' ? 'acceptance' : 'diagnostic') as HwScope,
-        executedCount: a.executedCount, passedCount: a.passedCount, missingConfigs: a.missingConfigs }
-    })(),
+    csDbTraceStressRtl: stressSection('csDbTraceStressRtl', e.csDbTraceStressRtlEvidence, 'rtl', blockers),
+    csDbTraceStressGl: stressSection('csDbTraceStressGl', e.csDbTraceStressGlEvidence, 'gl', blockers),
     overflowRtl: (() => {
       const runs = e.overflowRtlEvidence?.runs ?? []
       const a = aggregateOverflow(runs, CSDB_OVERFLOW_RUNS)
       const missingConfigs = a.missingModes.map(m => `${CSDB_OVERFLOW_SHAPE.rows}x${CSDB_OVERFLOW_SHAPE.cols}x${m}`)
       if (e.overflowRtlEvidence && e.overflowRtlEvidence.level !== 'rtl') blockers.push('overflowRtl: section level is not rtl')
+      const ok = (r: any) => r !== null && typeof r === 'object'
       if (a.status !== 'PASSED') {
-        const first = runs.find(r => !r.passed)?.blocker
-        blockers.push(`overflowRtl: ${a.status} (${runs.filter(r => r.passed).length}/${CSDB_OVERFLOW_REQUIRED_MODES.length} modes passed` +
-          `${missingConfigs.length ? `; missing ${missingConfigs.join(', ')}` : ''}${first ? `; first blocker: ${String(first).slice(0, 200)}` : ''})`)
+        const first = runs.find(r => ok(r) && r.passed !== true)?.blocker
+        blockers.push(`overflowRtl: ${a.status} (${runs.filter(r => ok(r) && r.passed === true).length}/${CSDB_OVERFLOW_REQUIRED_MODES.length} modes passed` +
+          `${missingConfigs.length ? `; missing ${missingConfigs.join(', ')}` : ''}` +
+          `${a.inconsistencies.length ? `; ${a.inconsistencies[0].slice(0, 200)}` : ''}${first ? `; first blocker: ${String(first).slice(0, 200)}` : ''})`)
       }
       return { status: a.status, scope: (a.status === 'PASSED' ? 'acceptance' : 'diagnostic') as HwScope,
-        executedCount: runs.filter(r => r.ran).length, passedCount: runs.filter(r => r.ran && r.passed).length, missingConfigs }
+        executedCount: runs.filter(r => ok(r) && r.ran === true).length,
+        passedCount: runs.filter(r => ok(r) && r.ran === true && r.passed === true).length, missingConfigs }
     })(),
   }
   if (e.csDbTraceRtlEvidence && e.csDbTraceRtlEvidence.level !== 'rtl') blockers.push('csDbTraceRtl: section level is not rtl')
   if (e.csDbTraceGlEvidence && e.csDbTraceGlEvidence.level !== 'gl') blockers.push('csDbTraceGl: section level is not gl')
-  for (const r of e.csDbTraceRtlEvidence?.runs ?? []) if (r.level !== 'rtl') blockers.push(`csDbTraceRtl: run ${hwConfigKey(r)} is not an RTL run`)
-  for (const r of e.csDbTraceGlEvidence?.runs ?? []) if (r.level !== 'gl') blockers.push(`csDbTraceGl: run ${hwConfigKey(r)} is not a gate-level run`)
+  for (const r of e.csDbTraceRtlEvidence?.runs ?? []) if (r && r.level !== 'rtl') blockers.push(`csDbTraceRtl: run ${hwConfigKey(r)} is not an RTL run`)
+  for (const r of e.csDbTraceGlEvidence?.runs ?? []) if (r && r.level !== 'gl') blockers.push(`csDbTraceGl: run ${hwConfigKey(r)} is not a gate-level run`)
+  // CP-091 P3: every section must have been produced from the same RTL sources.
+  for (const x of crossSectionDependencyIssues([
+    ['csDbGlSynth', e.csDbGlSynthEvidence?.runs ?? [], 'sourceHashes'],
+    ['csDbTraceRtl', e.csDbTraceRtlEvidence?.runs ?? [], 'depHashes'],
+    ['csDbTraceGl', e.csDbTraceGlEvidence?.runs ?? [], 'depHashes'],
+    ['csDbTraceStressRtl', e.csDbTraceStressRtlEvidence?.runs ?? [], 'depHashes'],
+    ['csDbTraceStressGl', e.csDbTraceStressGlEvidence?.runs ?? [], 'depHashes'],
+    ['overflowRtl', e.overflowRtlEvidence?.runs ?? [], 'depHashes'],
+    ['overflowGl', e.overflowGlEvidence?.runs ?? [], 'depHashes'],
+    ['formal', e.formalEvidence?.runs ?? [], 'depHashes'],
+  ])) blockers.push(`dependencies: ${x}`)
   const netlistBinding = HW_REQUIRED_KEYS.map(key => {
     const s = (e.csDbGlSynthEvidence?.runs ?? []).find(r => hwConfigKey(r) === key)
     const g = (e.csDbGlMultiDimEvidence?.runs ?? []).find(r => hwConfigKey(r) === key)
@@ -2040,17 +2175,46 @@ export function evaluateHardwareAcceptance(e: {
   const traceUnbound = traceNetlistBinding.filter(b => !b.bound).map(b => b.key)
   if (traceUnbound.length > 0) blockers.push(`GL trace netlist binding not established for: ${traceUnbound.join(', ')}`)
   const ext = e.overflowGlEvidence
+  const extAgg = aggregateOverflow(ext?.runs ?? [], CSDB_OVERFLOW_RUNS)
+  // CP-091 P3: gate-level overflow evidence that is PRESENT must be genuine and passing — failed or
+  // inconsistent GL overflow evidence blocks even quick acceptance; absent evidence blocks release only.
+  if (ext && ext.level !== 'gl') blockers.push(`overflowGl: section level ${JSON.stringify(ext.level)} is not gl`)
+  if (ext && Array.isArray(ext.runs) && ext.runs.length > 0 && extAgg.status !== 'PASSED' && extAgg.status !== 'BLOCKED') {
+    const first = ext.runs.find((r: any) => r && typeof r === 'object' && r.passed !== true)?.blocker
+    blockers.push(`overflowGl: ${extAgg.status} gate-level overflow evidence` +
+      `${extAgg.inconsistencies.length ? `; ${extAgg.inconsistencies[0].slice(0, 200)}` : ''}${first ? `; first blocker: ${String(first).slice(0, 200)}` : ''}`)
+  }
+  const fAgg = aggregateFormal(e.formalEvidence)
+  // A formal run that executed and FAILED (or whose records are inconsistent) is a design defect
+  // or tampering: it blocks quick acceptance too. A formal section that did not run blocks release only.
+  if (fAgg.status === 'FAILED' || fAgg.status === 'INCONSISTENT') {
+    const first = (e.formalEvidence?.runs ?? []).find((r: any) => r && typeof r === 'object' && r.passed !== true)
+    blockers.push(`formal: ${fAgg.status}` +
+      `${fAgg.inconsistencies.length ? `; ${fAgg.inconsistencies[0].slice(0, 200)}` : ''}` +
+      `${first?.blocker ? `; first blocker: ${String(first.blocker).slice(0, 200)}` : ''}`)
+  }
   const extended = {
-    overflowGl: { status: aggregateOverflow(ext?.runs ?? [], CSDB_OVERFLOW_RUNS).status, note: ext?.note ?? 'not present' },
+    overflowGl: { status: extAgg.status, note: ext?.note ?? 'not present' },
+    formal: { status: fAgg.status, passedCount: fAgg.passedCount, requiredCount: FORMAL_KEYS.length,
+      missingConfigs: fAgg.missingConfigs, note: e.formalEvidence?.note ?? 'not present' },
   }
   const accepted = blockers.length === 0 && Object.values(sections).every(s => s.status === 'PASSED')
+  const quick = { accepted, blockers: [...blockers] }
+  const releaseBlockers = [...blockers]
+  if (!accepted && blockers.length === 0) releaseBlockers.push('quick acceptance is not established')
+  if (fAgg.status !== 'PASSED')
+    releaseBlockers.push(`formal verification: ${fAgg.status} (${fAgg.passedCount}/${FORMAL_KEYS.length} configs proved` +
+      `${fAgg.missingConfigs.length ? `; missing ${fAgg.missingConfigs.join(', ')}` : ''}; ${e.formalEvidence?.note || 'no formal evidence'})`)
+  if (extAgg.status !== 'PASSED')
+    releaseBlockers.push(`overflowGl: gate-level overflow ${extAgg.status} (${ext?.note || 'no gate-level overflow evidence'})`)
+  const release = { accepted: accepted && releaseBlockers.length === 0, blockers: releaseBlockers }
   const designFindings = deriveDesignFindings(e.csDbTraceRtlEvidence)
   const fpgaReasons: string[] = []
   if (!accepted) fpgaReasons.push('hardware evidence is not accepted')
   for (const f of designFindings) fpgaReasons.push(`open design finding ${f.kind} (${f.configs.length} configs)`)
   for (const x of FPGA_EVIDENCE_NOT_PRESENT) fpgaReasons.push(x)
   return {
-    accepted, manifestVersion: HW_MANIFEST_VERSION, requiredConfigs: [...HW_REQUIRED_KEYS],
+    accepted, quick, release, manifestVersion: HW_MANIFEST_VERSION, requiredConfigs: [...HW_REQUIRED_KEYS],
     sections, netlistBinding, traceNetlistBinding, extended, designFindings,
     fpgaReadiness: { ready: fpgaReasons.length === 0, reasons: fpgaReasons }, blockers,
   }
@@ -3430,6 +3594,10 @@ export function buildHardwareEvidence(opts: {
   acceleratorMode?: 'wrap' | 'saturate'
   /** CP-089: also run the (slow, ~2 min per mode) gate-level overflow check. */
   glOverflow?: boolean
+  /** CP-091 P4: also run the SymbiYosys formal proofs (slow: ~15 min for all nine shapes). */
+  formal?: boolean
+  /** CP-091 P3: release evidence — formal proofs AND gate-level overflow (implies both flags). */
+  release?: boolean
 } = {}): HardwareEvidence {
   if (opts.at !== undefined && Number.isNaN(Date.parse(opts.at))) throw new Error(`invalid timestamp "${opts.at}"`)
   const vectorOptions: Required<ComparisonVectorOptions> = {
@@ -3903,9 +4071,13 @@ export function buildHardwareEvidence(opts: {
     csDbTraceGlEvidence: opts.runSimulation ? runCsDbTraceVerification('gl', HW_REQUIRED_CONFIGS, rtlDir) : notRunTraceResult('gl'),
     csDbTraceStressRtlEvidence: opts.runSimulation ? runCsDbTraceVerification('rtl', CSDB_TRACE_STRESS_CONFIGS, rtlDir) : notRunTraceResult('rtl'),
     overflowRtlEvidence: opts.runSimulation ? runCsDbOverflowVerification('rtl', CSDB_OVERFLOW_REQUIRED_MODES, rtlDir) : notRunOverflowResult('rtl'),
-    overflowGlEvidence: opts.runSimulation && opts.glOverflow
+    csDbTraceStressGlEvidence: opts.runSimulation ? runCsDbTraceVerification('gl', CSDB_TRACE_STRESS_CONFIGS, rtlDir) : notRunTraceResult('gl'),
+    overflowGlEvidence: opts.runSimulation && (opts.glOverflow || opts.release)
       ? runCsDbOverflowVerification('gl', CSDB_OVERFLOW_REQUIRED_MODES, rtlDir)
-      : notRunOverflowResult('gl', 'gate-level overflow not requested (extended evidence; pass glOverflow: true)'),
+      : notRunOverflowResult('gl', 'gate-level overflow not requested (release evidence; pass release: true or glOverflow: true)'),
+    formalEvidence: opts.runSimulation && (opts.formal || opts.release)
+      ? runCsDbFormalVerification(CSDB_FORMAL_CONFIGS, rtlDir)
+      : notRunFormalResult('formal verification not requested (release evidence; pass release: true or formal: true)'),
     hardwareAcceptance: undefined as unknown as HardwareAcceptance,
     fingerprint: '',
   }
@@ -4349,6 +4521,9 @@ export function computeHardwareFingerprint(e: HardwareEvidence): string {
     csDbTraceRtlFingerprint: e.csDbTraceRtlEvidence ? computeCsDbTraceFingerprint(e.csDbTraceRtlEvidence) : null,
     csDbTraceGlFingerprint: e.csDbTraceGlEvidence ? computeCsDbTraceFingerprint(e.csDbTraceGlEvidence) : null,
     csDbTraceStressRtlFingerprint: e.csDbTraceStressRtlEvidence ? computeCsDbTraceFingerprint(e.csDbTraceStressRtlEvidence) : null,
+    // CP-091: bind GL stress traces and formal evidence.
+    csDbTraceStressGlFingerprint: e.csDbTraceStressGlEvidence ? computeCsDbTraceFingerprint(e.csDbTraceStressGlEvidence) : null,
+    formalFingerprint: e.formalEvidence ? computeCsDbFormalFingerprint(e.formalEvidence) : null,
     overflowRtlFingerprint: e.overflowRtlEvidence ? computeCsDbOverflowFingerprint(e.overflowRtlEvidence) : null,
     overflowGlFingerprint: e.overflowGlEvidence ? computeCsDbOverflowFingerprint(e.overflowGlEvidence) : null,
     // CP-088: bind the derived hardware acceptance.
@@ -5032,8 +5207,12 @@ export function reproduceHardwareEvidence(
     try { reasons.push(...reproduceTraceSection(label, e[label], level, rtlDir)) }
     catch (err) { reasons.push(`${label} reproduction failed: ${err instanceof Error ? err.message : String(err)}`) }
   }
-  try { reasons.push(...reproduceTraceStressSection('csDbTraceStressRtlEvidence', e.csDbTraceStressRtlEvidence, rtlDir)) }
-  catch (err) { reasons.push(`csDbTraceStressRtlEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`) }
+  for (const [label, level] of [['csDbTraceStressRtlEvidence', 'rtl'], ['csDbTraceStressGlEvidence', 'gl']] as const) {
+    try { reasons.push(...reproduceTraceStressSection(label, e[label], rtlDir, level)) }
+    catch (err) { reasons.push(`${label} reproduction failed: ${err instanceof Error ? err.message : String(err)}`) }
+  }
+  try { reasons.push(...reproduceFormalSection('formalEvidence', e.formalEvidence, rtlDir)) }
+  catch (err) { reasons.push(`formalEvidence reproduction failed: ${err instanceof Error ? err.message : String(err)}`) }
   for (const [label, level] of [['overflowRtlEvidence', 'rtl'], ['overflowGlEvidence', 'gl']] as const) {
     try { reasons.push(...reproduceOverflowSection(label, e[label], level, rtlDir)) }
     catch (err) { reasons.push(`${label} reproduction failed: ${err instanceof Error ? err.message : String(err)}`) }
@@ -5100,7 +5279,7 @@ export const CSDB_OVERFLOW_SHAPE = Object.freeze({ rows: 4, cols: 4 })
 
 /** Every RTL file a CP-089 reproduction needs. */
 export const CP089_REQUIRED_RTL_FILES: ReadonlyArray<string> = Object.freeze([
-  ...CSDB_RTL_SOURCE_FILES, 'double_buffer_vec_tb.sv', CSDB_TRACE_TB_FILE, CSDB_OVERFLOW_TB_FILE,
+  ...CSDB_RTL_SOURCE_FILES, 'double_buffer_vec_tb.sv', CSDB_TRACE_TB_FILE, CSDB_OVERFLOW_TB_FILE, 'csdb_formal.sv',
 ])
 
 export type HwLevel = 'rtl' | 'gl'
@@ -5393,19 +5572,26 @@ export const CSDB_TRACE_STRESS_CONFIGS: ReadonlyArray<{ rows: number; cols: numb
 const STRESS_KEYS = CSDB_TRACE_STRESS_CONFIGS.map(c => hwConfigKey(c))
 
 /** CP-090 P1: derive the stress-trace verdict from its run records. */
-export function aggregateTraceStress(res: CsDbTraceResult | undefined): {
+export function aggregateTraceStress(res: CsDbTraceResult | undefined, level: HwLevel = 'rtl'): {
   status: HwAggregateStatus; missingConfigs: string[]; inconsistencies: string[]; executedCount: number; passedCount: number
 } {
-  const runs = Array.isArray(res?.runs) ? res!.runs : []
+  const all: any[] = Array.isArray(res?.runs) ? res!.runs : []
   const inconsistencies: string[] = []
   const counts = new Map<string, number>()
+  // CP-091 P3: null records, string dimensions and unknown modes are rejected, never interpreted.
+  const runs: TraceRunRecord[] = []
+  all.forEach((r, i) => {
+    const issue = hwRecordShapeIssue(r)
+    if (issue) inconsistencies.push(`stress record ${i}: ${issue}`)
+    else runs.push(r)
+  })
   for (const r of runs) {
     const key = hwConfigKey(r)
     counts.set(key, (counts.get(key) ?? 0) + 1)
     if (typeof r.ran !== 'boolean' || typeof r.passed !== 'boolean')
       inconsistencies.push(`${key}: execution flags must be boolean (ran=${JSON.stringify(r.ran)} passed=${JSON.stringify(r.passed)})`)
     if (!STRESS_KEYS.includes(key)) inconsistencies.push(`${key}: not a stress configuration`)
-    if (r.level !== 'rtl') inconsistencies.push(`${key}: stress trace is not an RTL run`)
+    if (r.level !== level) inconsistencies.push(`${key}: stress trace is not ${level === 'rtl' ? 'an RTL' : 'a gate-level'} run`)
     if (r.passed === true && r.ran !== true) inconsistencies.push(`${key}: passed=true but ran=false`)
     if (r.passed === true && r.blocker !== null) inconsistencies.push(`${key}: passed=true but blocker is set`)
     if (r.passed !== true && r.blocker === null) inconsistencies.push(`${key}: passed=false without a blocker`)
@@ -5417,7 +5603,7 @@ export function aggregateTraceStress(res: CsDbTraceResult | undefined): {
   if (dups.length) inconsistencies.push(`duplicate stress configs: ${dups.join(', ')}`)
   const missingConfigs = STRESS_KEYS.filter(k => !counts.has(k))
   let status: HwAggregateStatus
-  if (runs.length === 0) status = 'EMPTY'
+  if (all.length === 0) status = 'EMPTY'
   else if (inconsistencies.length > 0) status = 'INCONSISTENT'
   else if (runs.some(r => (r.ran === true && r.passed !== true) || (r.passed !== true && r.failureKind !== null && r.failureKind !== 'toolchain-missing'))) status = 'FAILED'
   else if (runs.some(r => r.ran !== true)) status = 'BLOCKED'
@@ -5715,9 +5901,16 @@ function overflowModelAgrees(plan: OverflowPlan): boolean {
 
 /** CP-089: derive the overflow section verdict from its run records. */
 function aggregateOverflow(runs: ReadonlyArray<OverflowRunRecord>, nRuns: number) {
-  const list = Array.isArray(runs) ? runs : []
+  const all: any[] = Array.isArray(runs) ? [...runs] : []
   const inconsistencies: string[] = []
   const counts = new Map<string, number>()
+  // CP-091 P3: a record must be an object naming a required mode; anything else is rejected.
+  const list: OverflowRunRecord[] = []
+  all.forEach((r, i) => {
+    if (r === null || typeof r !== 'object' || Array.isArray(r)) inconsistencies.push(`overflow record ${i}: record is ${r === null ? 'null' : typeof r}, not an object`)
+    else if (!(CSDB_OVERFLOW_REQUIRED_MODES as ReadonlyArray<string>).includes(r.mode)) inconsistencies.push(`overflow record ${i}: mode ${JSON.stringify(r.mode)} is not a required mode`)
+    else list.push(r)
+  })
   for (const r of list) {
     counts.set(r.mode, (counts.get(r.mode) ?? 0) + 1)
     if (typeof r.ran !== 'boolean' || typeof r.passed !== 'boolean')
@@ -5731,7 +5924,7 @@ function aggregateOverflow(runs: ReadonlyArray<OverflowRunRecord>, nRuns: number
   const dups = [...counts].filter(([, n]) => n > 1).map(([m]) => m)
   const missingModes = CSDB_OVERFLOW_REQUIRED_MODES.filter(m => !counts.has(m))
   let status: HwAggregateStatus
-  if (list.length === 0) status = 'EMPTY'
+  if (all.length === 0) status = 'EMPTY'
   else if (inconsistencies.length > 0 || dups.length > 0) status = 'INCONSISTENT'
   else if (list.some(r => (r.ran === true && r.passed !== true) || (r.passed !== true && r.failureKind !== null && r.failureKind !== 'toolchain-missing'))) status = 'FAILED'
   else if (list.some(r => r.ran !== true)) status = 'BLOCKED'
@@ -5770,17 +5963,17 @@ function reproduceTraceSection(label: string, stored: CsDbTraceResult | undefine
 }
 
 /** CP-090 P1: the stress trace section — derived verdict + re-execution on the stress shapes. */
-function reproduceTraceStressSection(label: string, stored: CsDbTraceResult | undefined, rtlDir: string): string[] {
+function reproduceTraceStressSection(label: string, stored: CsDbTraceResult | undefined, rtlDir: string, level: HwLevel = 'rtl'): string[] {
   if (!stored || !Array.isArray(stored.runs)) return [`${label} is malformed or missing`]
   const reasons: string[] = []
-  if (stored.level !== 'rtl') reasons.push(`${label}.level=${String(stored.level)} is not rtl`)
+  if (stored.level !== level) reasons.push(`${label}.level=${String(stored.level)} is not ${level}`)
   if (stored.modelVersion !== CSDB_CYCLE_MODEL_VERSION) reasons.push(`${label}.modelVersion=${String(stored.modelVersion)} is not ${CSDB_CYCLE_MODEL_VERSION}`)
   const derivedAgg = aggregateHwRuns(stored.runs, stored.rejectedDims ?? [], traceRunInconsistencies)
   reasons.push(...checkStoredAggregate(`${label}.aggregate`, stored.aggregate ?? {}, derivedAgg))
-  const st = aggregateTraceStress(stored)
+  const st = aggregateTraceStress(stored, level)
   if (st.inconsistencies.length > 0) reasons.push(`${label} run records are inconsistent: ${st.inconsistencies.slice(0, 3).join('; ')}`)
   if (derivedAgg.anyRan) {
-    const fresh = runCsDbTraceVerification('rtl', CSDB_TRACE_STRESS_CONFIGS, rtlDir)
+    const fresh = runCsDbTraceVerification(level, CSDB_TRACE_STRESS_CONFIGS, rtlDir)
     if (computeCsDbTraceFingerprint(fresh) !== computeCsDbTraceFingerprint(stored)) {
       reasons.push(`${label} does not reproduce on re-execution`)
       for (const key of STRESS_KEYS) {
@@ -5843,4 +6036,341 @@ function deriveDesignFindings(trace: CsDbTraceResult | undefined): HardwareAccep
 /** CP-089: copy the RTL assets a packaged build needs (used by scripts/copy-rtl-assets.js and tests). */
 export function listRtlAssetFiles(rtlDir: string = path.join(__dirname, 'rtl')): string[] {
   return fs.readdirSync(rtlDir).filter(f => /\.(sv|v|ys)$/.test(f)).sort()
+}
+
+// ── CP-091 P4: formal verification (SymbiYosys) ─────────────────────────────
+
+/** The formal wrapper: free inputs, shadow freshness model and the protocol properties. */
+export const CSDB_FORMAL_WRAPPER = 'csdb_formal.sv'
+/** Every file the formal proof depends on: the eight RTL sources (with their `ifdef FORMAL` assertions) + the wrapper. */
+export const CSDB_FORMAL_DEP_FILES: ReadonlyArray<string> = Object.freeze([...CSDB_RTL_SOURCE_FILES, CSDB_FORMAL_WRAPPER])
+/** Formal configurations: the six manifest shapes and the three stress shapes. */
+export const CSDB_FORMAL_CONFIGS: ReadonlyArray<{ rows: number; cols: number; mode: 'wrap' | 'saturate' }> = Object.freeze([
+  ...HW_REQUIRED_CONFIGS.map(c => Object.freeze({ rows: c.rows, cols: c.cols, mode: c.mode })),
+  ...CSDB_TRACE_STRESS_CONFIGS,
+])
+const FORMAL_KEYS = CSDB_FORMAL_CONFIGS.map(c => hwConfigKey(c))
+
+export type FormalTaskName = 'prove' | 'bmc' | 'cover'
+/**
+ * The three SymbiYosys tasks. `prove` (ABC PDR) is an UNBOUNDED proof: the assertions hold in every
+ * reachable state. `bmc` is BOUNDED to `depth` steps (a cross-check with a different engine), and
+ * `cover` shows each cover property is reachable within `depth` steps (non-vacuity).
+ */
+export const CSDB_FORMAL_TASKS: ReadonlyArray<{ task: FormalTaskName; engine: string; bounded: boolean; depth: number | null }> = Object.freeze([
+  Object.freeze({ task: 'prove' as const, engine: 'abc pdr', bounded: false, depth: null }),
+  Object.freeze({ task: 'bmc' as const, engine: 'smtbmc yices', bounded: true, depth: 24 }),
+  Object.freeze({ task: 'cover' as const, engine: 'smtbmc yices', bounded: true, depth: 40 }),
+])
+
+/** Cover properties every formal run must reach (independent of the wrapper text). */
+export function csDbFormalExpectedCovers(rows: number, cols: number): string[] {
+  const base = [
+    'C_bank_switch', 'C_premature_ack_ignored', 'C_ack_while_busy', 'C_partial_ack', 'C_delayed_ack',
+    'C_rejected_start_stale', 'C_simultaneous_write', 'C_retained_nonzero', 'C_cleared_nonzero',
+    'C_reset_with_pending', 'C_second_bank_result',
+  ]
+  // The DONE-before-output-valid window is reachable with a fresh load bank only when COLS >= ROWS+1;
+  // elsewhere the wrapper ASSERTS (and the unbounded proof establishes) that it is unreachable.
+  if (cols >= rows + 1) base.push('C_start_held_done_window')
+  return base.sort()
+}
+
+/** CP-091 P4: the SymbiYosys job for one shape (generated, never read from disk). */
+export function buildCsDbFormalSby(rows: number, cols: number, saturate: 0 | 1): string {
+  const files = CSDB_FORMAL_DEP_FILES.join(' ')
+  return [
+    '[tasks]', ...CSDB_FORMAL_TASKS.map(t => t.task), '',
+    '[options]',
+    ...CSDB_FORMAL_TASKS.flatMap(t => [`${t.task}: mode ${t.task}`, ...(t.depth !== null ? [`${t.task}: depth ${t.depth}`] : [])]),
+    'multiclock off', '',
+    '[engines]', ...CSDB_FORMAL_TASKS.map(t => `${t.task}: ${t.engine}`), '',
+    '[script]',
+    `read -formal ${files}`,
+    `chparam -set ROWS ${rows} -set COLS ${cols} -set SATURATE ${saturate} csdb_formal`,
+    'prep -top csdb_formal',
+    'async2sync',
+    // An out-of-range buffer read ($shiftx past the last column) yields x bits; they are replaced by
+    // unconstrained values — a sound over-approximation (the proof must hold for ANY value there).
+    'techmap t:$shiftx t:$shift',
+    'opt_clean',
+    'setundef -anyseq -undriven', '',
+    '[files]', ...CSDB_FORMAL_DEP_FILES, '',
+  ].join('\n')
+}
+
+export type FormalTaskStatus = 'PASS' | 'FAIL' | 'ERROR' | 'TIMEOUT' | 'UNKNOWN' | 'NOT_RUN'
+
+export interface FormalTaskRecord {
+  task: FormalTaskName
+  engine: string
+  /** false only for the unbounded PDR proof. */
+  bounded: boolean
+  depth: number | null
+  ran: boolean
+  status: FormalTaskStatus
+  exitCode: number
+  seconds: number
+  /** The full SymbiYosys output of the task, preserved (never fingerprinted). */
+  log: string
+  logHash: string
+}
+
+export interface FormalRunRecord {
+  level: 'formal'
+  rows: number
+  cols: number
+  mode: 'wrap' | 'saturate'
+  ran: boolean
+  passed: boolean
+  blocker: string | null
+  failureKind: RtlSimFailureKind
+  sbyVersion: string
+  sbyScript: string
+  sbyScriptHash: string
+  depHashes: Record<string, string>
+  rtlDependencyHash: string
+  tasks: FormalTaskRecord[]
+  coversExpected: string[]
+  coversReached: string[]
+  coversUnreached: string[]
+  failedProperties: string[]
+}
+
+export interface CsDbFormalResult {
+  level: 'formal'
+  runs: FormalRunRecord[]
+  rejectedDims: string[]
+  status: HwAggregateStatus
+  allPassed: boolean
+  anyRan: boolean
+  inconsistencies: string[]
+  note: string
+}
+
+const lastSeg = (n: string) => n.replace(/\\/g, '').split('.').pop() ?? n
+
+/** CP-091 P4: what a SymbiYosys task log says — status, failed assertions, reached covers. */
+export function parseFormalTaskLog(log: string): { status: FormalTaskStatus; failed: string[]; reached: string[] } {
+  const text = String(log ?? '')
+  const done = [...text.matchAll(/DONE \((PASS|FAIL|ERROR|TIMEOUT|UNKNOWN)\b/g)].map(m => m[1] as FormalTaskStatus)
+  const status: FormalTaskStatus = done.length === 0 ? 'ERROR' : done[done.length - 1]
+  const failed = new Set<string>()
+  for (const m of text.matchAll(/failed assertion (\S+) at/g)) failed.add(lastSeg(m[1]))
+  for (const m of text.matchAll(/Assert failed in \S+: ([^\s]+)/g)) failed.add(lastSeg(m[1].replace(/:$/, '')))
+  const reached = new Set<string>()
+  // The summary lists only the first few traces ("and N further traces"); the engine reports each one.
+  for (const m of text.matchAll(/(?<!Un)reached cover statement (\S+) at/g)) reached.add(lastSeg(m[1]))
+  for (const m of text.matchAll(/(?<!Un)Reached cover statement in step \d+ at \S+: (\S+)/g)) reached.add(lastSeg(m[1]))
+  return { status, failed: [...failed].filter(x => /^[A-Za-z_]\w*$/.test(x)).sort(), reached: [...reached].sort() }
+}
+
+/** CP-091 P4: probe SymbiYosys and the solvers the job needs (exact blocker when absent). */
+export function probeFormalToolchain(env: NodeJS.ProcessEnv = buildRtlEnv()): { available: boolean; sbyVersion: string; blocker: string | null } {
+  const missing: string[] = []
+  let sbyVersion = ''
+  const tryRun = (cmd: string, args: string[]) => {
+    try {
+      const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 15_000, env })
+      if (r.error) return null
+      return ((r.stdout ?? '') + (r.stderr ?? '')).trim()
+    } catch { return null }
+  }
+  const v = tryRun('sby', ['--version'])
+  if (v === null) missing.push('sby (SymbiYosys)')
+  else sbyVersion = v.split(/\r?\n/)[0] ?? ''
+  if (tryRun('yosys-abc', ['-c', 'quit']) === null) missing.push('yosys-abc (PDR engine)')
+  if (tryRun('yices-smt2', ['--version']) === null) missing.push('yices-smt2 (SMT solver)')
+  if (tryRun('yosys-smtbmc', ['--help']) === null) missing.push('yosys-smtbmc')
+  return missing.length === 0
+    ? { available: true, sbyVersion, blocker: null }
+    : { available: false, sbyVersion, blocker: `formal toolchain not available on this host — missing: ${missing.join(', ')}. No formal result is claimed.` }
+}
+
+/** CP-091 P4: run the SymbiYosys proof, bounded check and covers on each shape. */
+export function runCsDbFormalVerification(
+  configs: ReadonlyArray<{ rows: number; cols: number; mode: 'wrap' | 'saturate' }> = CSDB_FORMAL_CONFIGS,
+  rtlDir: string = path.join(__dirname, 'rtl'),
+): CsDbFormalResult {
+  const { accepted, rejectedDims } = screenConfigs(configs as any, false)
+  const env = buildRtlEnv()
+  const probe = probeFormalToolchain(env)
+  const runs: FormalRunRecord[] = []
+  for (const cfg of accepted) {
+    const { rows, cols, mode } = cfg
+    const saturate: 0 | 1 = mode === 'saturate' ? 1 : 0
+    const depHashes: Record<string, string> = {}
+    for (const f of CSDB_FORMAL_DEP_FILES) depHashes[f] = fileHash(path.join(rtlDir, f))
+    const sbyScript = buildCsDbFormalSby(rows, cols, saturate)
+    const coversExpected = csDbFormalExpectedCovers(rows, cols)
+    const base: FormalRunRecord = {
+      level: 'formal', rows, cols, mode, ran: false, passed: false,
+      blocker: probe.blocker, failureKind: 'toolchain-missing', sbyVersion: probe.sbyVersion,
+      sbyScript, sbyScriptHash: sha256Text(sbyScript), depHashes, rtlDependencyHash: rtlDependencyHash(depHashes),
+      tasks: CSDB_FORMAL_TASKS.map(t => ({ ...t, ran: false, status: 'NOT_RUN' as const, exitCode: -1, seconds: 0, log: '', logHash: '' })),
+      coversExpected, coversReached: [], coversUnreached: [...coversExpected], failedProperties: [],
+    }
+    if (!probe.available) { runs.push(base); continue }
+    const missingDeps = CSDB_FORMAL_DEP_FILES.filter(f => !fs.existsSync(path.join(rtlDir, f)))
+    if (missingDeps.length > 0) {
+      runs.push({ ...base, ran: false, failureKind: 'compile-error', blocker: `formal sources missing under ${rtlDir}: ${missingDeps.join(', ')}` })
+      continue
+    }
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `goga-csdb-formal-${rows}x${cols}-`))
+    try {
+      for (const f of CSDB_FORMAL_DEP_FILES) fs.copyFileSync(path.join(rtlDir, f), path.join(tmp, f))
+      fs.writeFileSync(path.join(tmp, 'csdb.sby'), sbyScript)
+      const tasks: FormalTaskRecord[] = []
+      for (const t of CSDB_FORMAL_TASKS) {
+        const t0 = Date.now()
+        const r = spawnSync('sby', ['-f', 'csdb.sby', t.task], { encoding: 'utf8', timeout: 1_800_000, env, cwd: tmp, maxBuffer: 64 * 1024 * 1024 })
+        const log = (r.stdout ?? '') + (r.stderr ?? '')
+        const parsed = parseFormalTaskLog(log)
+        const status: FormalTaskStatus = r.error && /ETIMEDOUT/.test(String(r.error)) ? 'TIMEOUT' : parsed.status
+        tasks.push({ ...t, ran: true, status, exitCode: r.status ?? -1, seconds: Math.round((Date.now() - t0) / 100) / 10, log, logHash: sha256Text(log) })
+      }
+      const failed = [...new Set(tasks.flatMap(t => t.task === 'cover' ? [] : parseFormalTaskLog(t.log).failed))].sort()
+      const reached = parseFormalTaskLog(tasks.find(t => t.task === 'cover')!.log).reached
+      const unreached = coversExpected.filter(c => !reached.includes(c))
+      const reasons: string[] = []
+      for (const t of tasks) if (t.status !== 'PASS') reasons.push(`${t.task} (${t.bounded ? `bounded, depth ${t.depth}` : 'unbounded'}) ${t.status}`)
+      if (failed.length) reasons.push(`failed properties: ${failed.join(', ')}`)
+      if (unreached.length) reasons.push(`unreached covers: ${unreached.join(', ')}`)
+      const passed = reasons.length === 0
+      runs.push({
+        ...base, ran: true, passed, blocker: passed ? null : `formal ${hwConfigKey(cfg)}: ${reasons.join('; ')}`,
+        failureKind: passed ? null : 'runtime-error', tasks,
+        coversReached: reached, coversUnreached: unreached, failedProperties: failed,
+      })
+    } finally {
+      try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* best effort */ }
+    }
+  }
+  return finishFormalResult(runs, rejectedDims.map(String), probe.available
+    ? `SymbiYosys ${probe.sbyVersion}; prove = unbounded (abc pdr); bmc = bounded depth 24; cover depth 40`
+    : String(probe.blocker))
+}
+
+function finishFormalResult(runs: FormalRunRecord[], rejectedDims: string[], note: string): CsDbFormalResult {
+  const res: CsDbFormalResult = { level: 'formal', runs, rejectedDims, status: 'EMPTY', allPassed: false, anyRan: false, inconsistencies: [], note }
+  const a = aggregateFormal(res, false)
+  res.status = a.status; res.allPassed = a.status === 'PASSED'; res.anyRan = runs.some(r => r.ran === true); res.inconsistencies = a.inconsistencies
+  return res
+}
+
+export function notRunFormalResult(note = 'formal verification not requested'): CsDbFormalResult {
+  return finishFormalResult([], [], note)
+}
+
+/** CP-091 P4: per-run consistency — every verdict must re-derive from the preserved logs and inputs. */
+export function formalRunInconsistencies(r: FormalRunRecord): string[] {
+  const out: string[] = []
+  const shape = hwRecordShapeIssue(r)
+  if (shape) return [shape]
+  if (typeof r.ran !== 'boolean' || typeof r.passed !== 'boolean') return [`execution flags must be boolean (ran=${JSON.stringify(r.ran)} passed=${JSON.stringify(r.passed)})`]
+  if (r.level !== 'formal') out.push(`level ${JSON.stringify(r.level)} is not formal`)
+  if (r.passed && !r.ran) out.push('passed=true but ran=false')
+  if (r.passed && r.blocker !== null) out.push('passed=true but blocker is set')
+  if (!r.passed && (typeof r.blocker !== 'string' || !r.blocker)) out.push('passed=false without a blocker')
+  const sat: 0 | 1 = r.mode === 'saturate' ? 1 : 0
+  const script = buildCsDbFormalSby(r.rows, r.cols, sat)
+  if (r.sbyScript !== script) out.push('sbyScript is not the job this harness generates for the shape')
+  if (r.sbyScriptHash !== sha256Text(String(r.sbyScript))) out.push('sbyScriptHash does not hash sbyScript')
+  for (const x of dependencyIssues(r.depHashes, CSDB_FORMAL_DEP_FILES)) out.push(x)
+  if (r.rtlDependencyHash !== rtlDependencyHash(r.depHashes)) out.push('rtlDependencyHash does not derive from depHashes')
+  const expected = csDbFormalExpectedCovers(r.rows, r.cols)
+  if (JSON.stringify(r.coversExpected) !== JSON.stringify(expected)) out.push('coversExpected is not the required cover list for the shape')
+  if (!Array.isArray(r.tasks) || r.tasks.length !== CSDB_FORMAL_TASKS.length) { out.push('tasks must be exactly prove, bmc and cover'); return out }
+  CSDB_FORMAL_TASKS.forEach((spec, i) => {
+    const t = r.tasks[i]
+    if (!t || typeof t !== 'object') { out.push(`task ${i} is not a record`); return }
+    if (t.task !== spec.task || t.engine !== spec.engine || t.bounded !== spec.bounded || t.depth !== spec.depth)
+      out.push(`task ${i} (${String(t.task)}) does not match ${spec.task}/${spec.engine}/${spec.bounded ? `bounded ${spec.depth}` : 'unbounded'}`)
+    if (!r.ran) return
+    if (t.ran !== true) { out.push(`${spec.task}: run executed but task did not`); return }
+    if (t.logHash !== sha256Text(String(t.log))) out.push(`${spec.task}: preserved log does not hash to logHash`)
+    const parsed = parseFormalTaskLog(t.log)
+    if (t.status !== parsed.status && t.status !== 'TIMEOUT') out.push(`${spec.task}: status ${t.status} does not derive from its log (${parsed.status})`)
+  })
+  if (!r.ran) {
+    if (r.passed) out.push('passed without running')
+    return out
+  }
+  const failed = [...new Set(r.tasks.filter(t => t.task !== 'cover').flatMap(t => parseFormalTaskLog(t.log).failed))].sort()
+  const cover = r.tasks.find(t => t.task === 'cover')
+  const reached = cover ? parseFormalTaskLog(cover.log).reached : []
+  if (JSON.stringify(r.failedProperties) !== JSON.stringify(failed)) out.push('failedProperties do not derive from the preserved logs')
+  if (JSON.stringify(r.coversReached) !== JSON.stringify(reached)) out.push('coversReached do not derive from the preserved cover log')
+  const unreached = expected.filter(c => !reached.includes(c))
+  if (JSON.stringify(r.coversUnreached) !== JSON.stringify(unreached)) out.push('coversUnreached do not derive from the expected and reached covers')
+  const allPass = r.tasks.every(t => t.status === 'PASS') && failed.length === 0 && unreached.length === 0
+  if (r.passed && !allPass) out.push('passed=true but a task did not PASS, a property failed or a cover was not reached')
+  if (!r.passed && allPass) out.push('passed=false although every task PASSED and every cover was reached')
+  return out
+}
+
+/** CP-091 P4: derive the formal section verdict over the nine required shapes. */
+export function aggregateFormal(res: CsDbFormalResult | undefined, checkStored = true): {
+  status: HwAggregateStatus; missingConfigs: string[]; inconsistencies: string[]; executedCount: number; passedCount: number
+} {
+  const all: any[] = Array.isArray(res?.runs) ? res!.runs : []
+  const inconsistencies: string[] = []
+  const runs: FormalRunRecord[] = []
+  all.forEach((r, i) => {
+    const issue = hwRecordShapeIssue(r)
+    if (issue) inconsistencies.push(`formal record ${i}: ${issue}`)
+    else runs.push(r)
+  })
+  const counts = new Map<string, number>()
+  for (const r of runs) {
+    const key = hwConfigKey(r)
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+    if (!FORMAL_KEYS.includes(key)) inconsistencies.push(`${key}: not a formal configuration`)
+    for (const x of formalRunInconsistencies(r)) inconsistencies.push(`${key}: ${x}`)
+  }
+  const dups = [...counts].filter(([, n]) => n > 1).map(([k]) => k)
+  if (dups.length) inconsistencies.push(`duplicate formal configs: ${dups.join(', ')}`)
+  if (res && res.level !== undefined && res.level !== 'formal') inconsistencies.push(`section level ${JSON.stringify(res.level)} is not formal`)
+  const missingConfigs = FORMAL_KEYS.filter(k => !counts.has(k))
+  let status: HwAggregateStatus
+  if (all.length === 0) status = 'EMPTY'
+  else if (inconsistencies.length > 0) status = 'INCONSISTENT'
+  else if (runs.some(r => r.ran === true && r.passed !== true)) status = 'FAILED'
+  else if (runs.some(r => r.ran !== true)) status = 'BLOCKED'
+  else if (missingConfigs.length > 0) status = 'INCOMPLETE'
+  else status = 'PASSED'
+  if (checkStored && res && all.length > 0) {
+    if (res.status !== status) { inconsistencies.push(`stored status ${String(res.status)} does not derive from the run records (${status})`); status = 'INCONSISTENT' }
+    if (res.allPassed !== (res.status === 'PASSED')) { inconsistencies.push('stored allPassed contradicts stored status'); status = 'INCONSISTENT' }
+  }
+  return { status, missingConfigs, inconsistencies,
+    executedCount: runs.filter(r => r.ran === true).length, passedCount: runs.filter(r => r.ran === true && r.passed === true).length }
+}
+
+function formalRunStable(r: FormalRunRecord) {
+  if (!r || typeof r !== 'object') return r
+  return { ...r, tasks: Array.isArray(r.tasks) ? r.tasks.map(t => ({ task: t.task, engine: t.engine, bounded: t.bounded, depth: t.depth, ran: t.ran, status: t.status })) : r.tasks }
+}
+
+/** CP-091: deterministic fingerprint of the formal section (logs and timings excluded). */
+export function computeCsDbFormalFingerprint(res: CsDbFormalResult): string {
+  return exactHash({
+    level: res?.level, status: res?.status, allPassed: res?.allPassed, anyRan: res?.anyRan,
+    rejectedDims: res?.rejectedDims ?? [], inconsistencies: res?.inconsistencies ?? [],
+    runs: (res?.runs ?? []).map(formalRunStable),
+  })
+}
+
+/** CP-091: verify the stored formal section and re-run it when it claims to have executed. */
+function reproduceFormalSection(label: string, stored: CsDbFormalResult | undefined, rtlDir: string): string[] {
+  if (!stored || !Array.isArray(stored.runs)) return [`${label} is malformed or missing`]
+  const reasons: string[] = []
+  const a = aggregateFormal(stored)
+  if (a.inconsistencies.length > 0) reasons.push(`${label} run records are inconsistent: ${a.inconsistencies.slice(0, 3).join('; ')}`)
+  if (stored.runs.some(r => r && r.ran === true)) {
+    const fresh = runCsDbFormalVerification(stored.runs.map(r => ({ rows: r.rows, cols: r.cols, mode: r.mode })), rtlDir)
+    fresh.note = stored.note
+    if (computeCsDbFormalFingerprint(fresh) !== computeCsDbFormalFingerprint(stored)) reasons.push(`${label} does not reproduce on re-execution`)
+  }
+  return reasons
 }

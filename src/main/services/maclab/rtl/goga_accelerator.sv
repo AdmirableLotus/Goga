@@ -215,4 +215,29 @@ module goga_accelerator #(
     .output_valid(output_valid)
   );
 
+
+`ifdef FORMAL
+  // CP-091 P4: structural properties, proved with SymbiYosys through csdb_formal.sv. Never
+  // compiled for simulation or synthesis (FORMAL is defined only by `read -formal`).
+  logic f_pv = 1'b0;
+  logic p_rst_n, p_en, p_clr;
+  logic signed [ROWS-1:0][ACC_W-1:0] p_acc;
+  logic [ROWS-1:0] p_ovf;
+  logic f_zero = 1'b0;   // accumulators were reset or cleared and have not computed since
+  always @(posedge clk) begin
+    f_pv <= 1'b1; p_rst_n <= rst_n; p_en <= en; p_clr <= array_clr; p_acc <= acc; p_ovf <= ovf;
+    if (!rst_n || array_clr) f_zero <= 1'b1; else if (en) f_zero <= 1'b0;
+  end
+  always @(*) if (rst_n) begin
+    S_start_needs_fresh_buffers:   assert(!start_accept || (wt_loaded && act_loaded));
+    S_no_unauthorized_buffer_write: assert(!(wt_wr_en_gated || act_wr_en_gated) || !(busy_int || any_pending || start_accept));
+    S_compute_only_when_running:   assert(!en || busy_int);
+    S_clear_only_at_idle_entry:    assert(!array_clr || (idle_out && !idle_d && !acc_retain));
+    S_valid_only_in_done:          assert(output_valid == '0 || done_pulse);
+  end
+  always @(*) if (f_pv && rst_n && p_rst_n) begin
+    S_acc_changes_only_computing_or_cleared: assert(p_en || p_clr || (acc == p_acc && ovf == p_ovf));
+    S_cleared_acc_is_zero:         assert(!f_zero || (acc == '0 && ovf == '0));
+  end
+`endif
 endmodule

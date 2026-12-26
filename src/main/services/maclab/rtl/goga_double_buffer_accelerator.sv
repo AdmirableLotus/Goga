@@ -233,4 +233,17 @@ module goga_double_buffer_accelerator #(
   assign active_busy  = active_busy_int;
   assign active_done  = active_done_int;
 
+
+`ifdef FORMAL
+  // CP-091 P4: routing properties — writes and starts reach only the load bank, acknowledgements
+  // only the active bank, and the load bank never holds an unfinished transaction.
+  always @(*) if (rst_n) begin
+    S_writes_only_to_load_bank_a: assert(!(a_wt_wr_en || a_act_wr_en) || active_bank_r);
+    S_writes_only_to_load_bank_b: assert(!(b_wt_wr_en || b_act_wr_en) || !active_bank_r);
+    S_start_only_to_load_bank_a:  assert(!a_start || active_bank_r);
+    S_start_only_to_load_bank_b:  assert(!b_start || !active_bank_r);
+    S_ack_only_to_active_bank:    assert(active_bank_r ? a_ack == '0 : b_ack == '0);
+    S_load_bank_has_no_open_run:  assert(!(active_bank_r ? (a_busy || a_done || |a_output_valid) : (b_busy || b_done || |b_output_valid)));
+  end
+`endif
 endmodule

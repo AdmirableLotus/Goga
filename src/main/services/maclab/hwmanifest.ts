@@ -162,6 +162,22 @@ export interface HwAggregatableRun {
 }
 
 /** Derive the aggregate verdict from the actual run records. Never trusts stored aggregates. */
+/**
+ * CP-091 P3: shape of one run record before anything else is read from it. A record must be a
+ * non-null object with integer numeric dimensions and a known mode; a string "4" is not 4.
+ * Returns a reason, or null when the record can be keyed and inspected.
+ */
+export function hwRecordShapeIssue(r: unknown): string | null {
+  if (r === null || typeof r !== 'object' || Array.isArray(r)) return `record is ${r === null ? 'null' : Array.isArray(r) ? 'an array' : typeof r}, not an object`
+  const x = r as Record<string, unknown>
+  for (const k of ['rows', 'cols']) {
+    if (typeof x[k] !== 'number' || !Number.isInteger(x[k]) || (x[k] as number) < 1)
+      return `${k}=${JSON.stringify(x[k])} is not a positive integer number`
+  }
+  if (x.mode !== 'wrap' && x.mode !== 'saturate') return `mode=${JSON.stringify(x.mode)} is not 'wrap' or 'saturate'`
+  return null
+}
+
 export function aggregateHwRuns(
   runs: ReadonlyArray<HwAggregatableRun>,
   rejectedDims: ReadonlyArray<unknown> = [],
@@ -170,7 +186,15 @@ export function aggregateHwRuns(
   const list = Array.isArray(runs) ? runs : []
   const inconsistencies: string[] = []
   const counts = new Map<string, number>()
-  for (const r of list) {
+  for (const [i, r] of list.entries()) {
+    const shape = hwRecordShapeIssue(r)
+    if (shape) {
+      // CP-091 P3: never keyed, never counted as executed or passed; the collection is INCONSISTENT.
+      const key = `invalid-record-${i}`
+      counts.set(key, (counts.get(key) ?? 0) + 1)
+      inconsistencies.push(`${key}: ${shape}`)
+      continue
+    }
     const key = hwConfigKey(r)
     counts.set(key, (counts.get(key) ?? 0) + 1)
     // CP-090 P4: execution flags are booleans. A string such as "false" is truthy and must
@@ -187,8 +211,9 @@ export function aggregateHwRuns(
   const present = new Set(counts.keys())
   const missingConfigs = HW_REQUIRED_KEYS.filter(k => !present.has(k))
   const unexpectedConfigs = [...present].filter(k => !HW_REQUIRED_KEYS.includes(k))
-  const executedCount = list.filter(r => r.ran === true).length
-  const passedCount = list.filter(r => r.ran === true && r.passed === true).length
+  const valid = list.filter(r => hwRecordShapeIssue(r) === null)
+  const executedCount = valid.filter(r => r.ran === true).length
+  const passedCount = valid.filter(r => r.ran === true && r.passed === true).length
   const rejected = Array.isArray(rejectedDims) ? rejectedDims.length : 1
   const scope: HwScope =
     missingConfigs.length === 0 && duplicateConfigs.length === 0 && unexpectedConfigs.length === 0 &&
@@ -197,9 +222,9 @@ export function aggregateHwRuns(
   let status: HwAggregateStatus
   if (list.length === 0) status = 'EMPTY'
   else if (inconsistencies.length > 0 || duplicateConfigs.length > 0) status = 'INCONSISTENT'
-  else if (list.some(r => (r.ran === true && r.passed !== true) ||
+  else if (valid.some(r => (r.ran === true && r.passed !== true) ||
     (r.passed !== true && r.failureKind !== null && r.failureKind !== 'toolchain-missing'))) status = 'FAILED'
-  else if (list.some(r => r.ran !== true)) status = 'BLOCKED'
+  else if (valid.some(r => r.ran !== true)) status = 'BLOCKED'
   else if (scope !== 'acceptance') status = 'INCOMPLETE'
   else status = 'PASSED'
 

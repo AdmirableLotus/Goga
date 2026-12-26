@@ -54,4 +54,16 @@ module goga_activation_buffer #(
 
   assign x_out = mem[col_idx];
 
+
+`ifdef FORMAL
+  // CP-091 P4: storage changes only on an accepted write; consuming clears freshness.
+  logic f_pv = 1'b0;
+  logic p_rst_n, p_wr, p_consume;
+  logic signed [COLS-1:0][7:0] p_mem;
+  always @(posedge clk) begin f_pv <= 1'b1; p_rst_n <= rst_n; p_wr <= wr_en; p_consume <= consume; p_mem <= mem; end
+  always @(*) if (f_pv && rst_n && p_rst_n) begin
+    S_abuf_mem_changes_only_on_write:   assert((p_wr && !p_consume) || mem == p_mem);
+    S_abuf_consume_clears_freshness:    assert(!p_consume || !loaded);
+  end
+`endif
 endmodule

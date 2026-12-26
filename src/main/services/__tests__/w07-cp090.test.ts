@@ -51,9 +51,9 @@ const noEvidence = () => ({
 })
 
 describe('CP-090 versions', () => {
-  it('harness 0.38.0, cycle model cp090-2', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.38.0')
-    expect(CSDB_CYCLE_MODEL_VERSION).toBe('cp090-2')
+  it('harness 0.39.0, cycle model cp091-1', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(CSDB_CYCLE_MODEL_VERSION).toBe('cp091-1')
   })
 })
 
@@ -72,9 +72,12 @@ describe('CP-090 independent protocol checker on the SW model', () => {
     })
   }
 
-  it('the DONE-before-output_valid window is required only where it is reachable (COLS >= ROWS+2)', () => {
+  // CP-091: corrected — the window is reachable when COLS >= ROWS+1 (activation written with weight
+  // row 0), so the standard 2x3 shape reaches it; 4x4 and 3x2 cannot (proved unreachable formally).
+  it('the DONE-before-output_valid window is required only where it is reachable (COLS >= ROWS+1)', () => {
     expect(requiredCoverageFor(4, 4)).not.toContain('startsHeldInDoneWindow')
-    expect(requiredCoverageFor(2, 3)).not.toContain('startsHeldInDoneWindow')
+    expect(requiredCoverageFor(3, 2)).not.toContain('startsHeldInDoneWindow')
+    expect(requiredCoverageFor(2, 3)).toContain('startsHeldInDoneWindow')
     expect(requiredCoverageFor(2, 8)).toContain('startsHeldInDoneWindow')
     expect(requiredCoverageFor(3, 6)).toContain('startsHeldInDoneWindow')
     expect(planFor(2, 8, 'wrap').modelProtocol.counts.startsHeldInDoneWindow).toBeGreaterThan(0)

@@ -32,7 +32,7 @@ import { checkCsDbProtocol, PROTOCOL_REQUIRED_COVERAGE, protocolCoverageGaps, ty
 export { checkCsDbProtocol, PROTOCOL_REQUIRED_COVERAGE, protocolCoverageGaps } from './csdbprotocol'
 export type { ProtocolReport, ProtocolCounts, ProtocolInput, ProtocolPost } from './csdbprotocol'
 
-export const CSDB_CYCLE_MODEL_VERSION = 'cp090-2'
+export const CSDB_CYCLE_MODEL_VERSION = 'cp091-1'
 
 /**
  * CP-090: optional re-enabling of the CP-089 RTL defects, for negative testing only.
@@ -364,6 +364,8 @@ interface SegmentOpts {
   earlyAck?: 'running' | 'firstDone' | 'partialRunning'
   /** Drive a (junk) weight write in the cycle the start is accepted — it must not be accepted. */
   writeInAcceptCycle?: boolean
+  /** CP-091: write the activation vector in the same cycle as weight row 0 (ROWS-cycle reload). */
+  simultaneous?: boolean
 }
 
 class TraceDriver {
@@ -499,8 +501,10 @@ class TraceDriver {
         const tile = jobs[ji]
         if (loadStep < this.rows) {
           inp.wt_wr_en = 1; inp.wt_wr_row = loadStep; inp.wt_wr_data = [...tile.W[loadStep]]
+          if (o.simultaneous && loadStep === 0) { inp.act_wr_en = 1; inp.act_wr_data = [...tile.x] }
           if (o.startDuringFirstLoad && firstLoad) inp.start = 1
           loadStep++
+          if (o.simultaneous && loadStep === this.rows) { loadStep = -1; awaitingStart = true; firstLoad = false }
         } else {
           inp.act_wr_en = 1; inp.act_wr_data = [...tile.x]
           if (o.startDuringFirstLoad && firstLoad) inp.start = 1
@@ -640,6 +644,30 @@ class TraceDriver {
     this.segments.push({ segment: this.segName, firstCycle: first, lastCycle: this.stimulus.length - 1 })
   }
 
+  /**
+   * CP-091 P1: reset isolation with results in flight. Both banks are left holding retained
+   * results (acc_retain=1), a third run is computed and presented, and reset is asserted while
+   * its output_valid rows are still unacknowledged. After reset every bank must start from zero
+   * even though acc_retain stays 1, and nothing presented before reset may reappear.
+   */
+  resetWithPendingAndRetained(t0: TraceTile, t1: TraceTile, t2: TraceTile): void {
+    this.segment({ name: 'retained-before-reset', tiles: [t0, t1], retain: 1 })
+    const first = this.stimulus.length
+    this.segName = 'reset-with-pending-and-retained'
+    const R1 = (o: Partial<CycleInputs> = {}): CycleInputs => ({ ...this.idle(), acc_retain: 1, ...o })
+    for (let r = 0; r < this.rows; r++) this.cycle(R1({ wt_wr_en: 1, wt_wr_row: r, wt_wr_data: [...t2.W[r]], ...(r === 0 ? { act_wr_en: 1, act_wr_data: [...t2.x] } : {}) }))
+    this.waitFor(() => !!(this.obs.lr && this.obs.sok), 'load bank READY', () => R1())
+    const bank: 0 | 1 = this.obs.ab ? 0 : 1
+    this.cycle(R1({ start: 1 }))
+    if (!this.trace[this.trace.length - 1].pre.ds) throw new Error(`${this.segName}: start was not accepted`)
+    this.waitFor(() => this.obs.ov === this.all, 'output_valid', () => R1())
+    this.capture(this.segName, bank)
+    this.cycle(R1()); this.cycle(R1())                  // presented, not acknowledged
+    this.reset(2)
+    this.segments.push({ segment: this.segName, firstCycle: first, lastCycle: this.stimulus.length - 1 })
+    this.segment({ name: 'after-reset-from-zero-retain-high', tiles: [t1, t2, t0], retain: 1 })
+  }
+
   /** Assert reset while the active bank computes, then continue. */
   resetMidCompute(tile: TraceTile, after: TraceTile): void {
     const first = this.stimulus.length
@@ -659,9 +687,11 @@ class TraceDriver {
 /** CP-090: protocol coverage every trace plan must exercise (P1 window only where reachable). */
 export function requiredCoverageFor(rows: number, cols: number): Array<keyof ProtocolCounts> {
   const req = [...PROTOCOL_REQUIRED_COVERAGE]
-  // The DONE-before-output_valid cycle can coincide with a fresh READY load bank only when
-  // the load (ROWS+1 writes, +1 to become READY) completes within the COLS compute cycles.
-  if (cols >= rows + 2) req.push('startsHeldInDoneWindow')
+  // CP-091: the DONE-before-output_valid cycle can coincide with a fresh READY load bank when
+  // the reload — ROWS cycles with the activation written together with row 0, READY one edge
+  // after the last write — completes within the COLS compute cycles: COLS >= ROWS + 1. (CP-090
+  // assumed a separate activation cycle and required COLS >= ROWS + 2, missing 2x3.)
+  if (cols >= rows + 1) req.push('startsHeldInDoneWindow')
   return req
 }
 
@@ -708,6 +738,10 @@ export function buildCsDbTracePlan(
   d.staleAndPartialReload(t(0), t(1), t(2))
   d.reset(2)
   d.retainDecisionIndependentOfReload(t(1), t(2), t(3))
+  d.reset(2)
+  d.segment({ name: 'simultaneous-writes-done-window', tiles: [t(0), t(1), t(2), t(3)], simultaneous: true, aggressiveStart: true, ackDelay: 1 })
+  d.reset(2)
+  d.resetWithPendingAndRetained(t(2), t(3), t(0))
   d.reset(2)
 
   const modelProtocol = checkCsDbProtocol({ rows, cols, saturate: sat }, d.stimulus, d.trace)
