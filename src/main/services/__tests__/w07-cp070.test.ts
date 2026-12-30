@@ -1,5 +1,5 @@
-﻿/**
- * w07-cp070.test.ts — CP-070: Double Buffering and Parallel Loading
+/**
+ * w07-cp070.test.ts � CP-070: Double Buffering and Parallel Loading
  *
  * P1 (RTL simulation): 8 scenarios pass, scenariosPassed=8, no FAIL token,
  *    DOUBLE_BUFFER complete token, tbSourceHash is SHA-256.
@@ -28,9 +28,9 @@ const RTL_DIR = path.join(__dirname, '../maclab/rtl')
 const AT = '2026-01-01T00:00:00.000Z'
 const FAST = { vectors: { includeOverflow: false, randomCount: 0 }, at: AT }
 
-// ── P1: RTL simulation runner ─────────────────────────────────────────────────
+// -- P1: RTL simulation runner -------------------------------------------------
 
-describe('CP-070 P1 — RTL double-buffer simulation runner', () => {
+describe('CP-070 P1 � RTL double-buffer simulation runner', () => {
   let result: ReturnType<typeof runRtlDoubleBufComparison>
 
   beforeAll(() => {
@@ -102,9 +102,9 @@ describe('CP-070 P1 — RTL double-buffer simulation runner', () => {
   })
 })
 
-// ── P2: Parallel loading ──────────────────────────────────────────────────────
+// -- P2: Parallel loading ------------------------------------------------------
 
-describe('CP-070 P2 — parallel loading evidence', () => {
+describe('CP-070 P2 � parallel loading evidence', () => {
   let result: ReturnType<typeof runRtlDoubleBufComparison>
 
   beforeAll(() => {
@@ -136,9 +136,9 @@ describe('CP-070 P2 — parallel loading evidence', () => {
   })
 })
 
-// ── P3: Numerical correctness ─────────────────────────────────────────────────
+// -- P3: Numerical correctness -------------------------------------------------
 
-describe('CP-070 P3 — numerical correctness', () => {
+describe('CP-070 P3 � numerical correctness', () => {
   let result: ReturnType<typeof runRtlDoubleBufComparison>
 
   beforeAll(() => {
@@ -182,9 +182,9 @@ describe('CP-070 P3 — numerical correctness', () => {
   })
 })
 
-// ── P4: Performance evidence ──────────────────────────────────────────────────
+// -- P4: Performance evidence --------------------------------------------------
 
-describe('CP-070 P4 — performance evidence', () => {
+describe('CP-070 P4 � performance evidence', () => {
   let result: ReturnType<typeof runRtlDoubleBufComparison>
 
   beforeAll(() => {
@@ -220,9 +220,9 @@ describe('CP-070 P4 — performance evidence', () => {
   })
 })
 
-// ── P5: Synthesis and HardwareEvidence integration ────────────────────────────
+// -- P5: Synthesis and HardwareEvidence integration ----------------------------
 
-describe('CP-070 P5 — synthesis and HardwareEvidence integration', () => {
+describe('CP-070 P5 � synthesis and HardwareEvidence integration', () => {
   it('P5-synth-runs-or-blocked: synthesis passes or reports BLOCKED', () => {
     const r = runYosysDoubleBufSynthesis(RTL_DIR)
     if (r.ran) {
@@ -318,12 +318,12 @@ describe('CP-070 P5 — synthesis and HardwareEvidence integration', () => {
   })
 
   it('P5-version-is-0.18.0: HARDWARE_HARNESS_VERSION is exactly 0.18.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P5-hw-evidence-reproduces: hw evidence reproduces at v0.18.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.39.0')
+    expect(e.harnessVersion).toBe('0.40.0')
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)
     expect(r.reasons).toHaveLength(0)

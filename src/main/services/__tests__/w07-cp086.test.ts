@@ -1,12 +1,12 @@
-﻿/**
- * W-07 CP-086 — Hardware synthesis verification integrity
+/**
+ * W-07 CP-086 � Hardware synthesis verification integrity
  *
  * P1: check -assert required before VERIFIED
  * P2: all 6 configs must execute and pass
  * P3: incomplete batches, duplicates, invalid dims rejected; allConfigsPresent tracked
  * P4: immutable expected config manifest; reproduction uses manifest not stored runs
  * P5: rawNetlistHash, normalizedStructuralHash, failureReasons bound into evidence
- * P6: VERIFIED/FAILED/BLOCKED/NOT_REQUESTED distinguished; blocked ≠ hardware verification
+ * P6: VERIFIED/FAILED/BLOCKED/NOT_REQUESTED distinguished; blocked ? hardware verification
  * P7: negative regression tests demonstrating defects against 7e8b71e
  * P8: genuine Yosys synthesis when toolchain present
  * P9: version 0.39.0
@@ -27,15 +27,15 @@ import {
 } from '../maclab/hardware'
 import { reproduceHardwareEvidence } from '../maclab/hardware'
 
-// ── P9: version ───────────────────────────────────────────────────────────────
+// -- P9: version ---------------------------------------------------------------
 
 describe('CP-086 P9 version', () => {
   it('HARDWARE_HARNESS_VERSION is 0.39.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 })
 
-// ── P4: immutable manifest ────────────────────────────────────────────────────
+// -- P4: immutable manifest ----------------------------------------------------
 
 describe('CP-086 P4 immutable manifest', () => {
   it('CSDB_GL_SYNTH_EXPECTED_CONFIGS has exactly 6 entries', () => {
@@ -72,9 +72,9 @@ describe('CP-086 P4 immutable manifest', () => {
   })
 })
 
-// ── P7: negative regression tests (defects present in 7e8b71e) ───────────────
+// -- P7: negative regression tests (defects present in 7e8b71e) ---------------
 
-describe('CP-086 P7 negative regression — defects in 7e8b71e', () => {
+describe('CP-086 P7 negative regression � defects in 7e8b71e', () => {
   // DEFECT 1 (7e8b71e): synthScript omitted check -assert, so VERIFIED could be set
   // even when checkPassed=false. CP-086 P1 fixes this.
   it('REGRESSION D1: VERIFIED requires checkPassed=true (check -assert must pass)', () => {
@@ -120,7 +120,7 @@ describe('CP-086 P7 negative regression — defects in 7e8b71e', () => {
   // so dropping runs from stored evidence would not be detected.
   it('REGRESSION D3: reproduction detects dropped runs (manifest-based, not stored-runs-based)', () => {
     const full = runRtlCsDbGlSynth(CSDB_GL_SYNTH_EXPECTED_CONFIGS.map(c => ({ ...c })))
-    // Drop all runs — attacker empties the run list
+    // Drop all runs � attacker empties the run list
     const tampered: CsDbGlSynthResult = {
       ...full,
       runs: [],
@@ -130,7 +130,7 @@ describe('CP-086 P7 negative regression — defects in 7e8b71e', () => {
       missingConfigs: [],
     }
     const repro = reproduceCsDbGlSynthEvidence(tampered)
-    // Fresh run will have 6 runs; stored has 0 — fingerprints differ
+    // Fresh run will have 6 runs; stored has 0 � fingerprints differ
     expect(repro.reproducible).toBe(false)
   })
 
@@ -167,7 +167,7 @@ describe('CP-086 P7 negative regression — defects in 7e8b71e', () => {
   })
 })
 
-// ── P1: check -assert required for VERIFIED ───────────────────────────────────
+// -- P1: check -assert required for VERIFIED -----------------------------------
 
 describe('CP-086 P1 check -assert required for VERIFIED', () => {
   it('VERIFIED run has checkPassed=true', () => {
@@ -203,7 +203,7 @@ describe('CP-086 P1 check -assert required for VERIFIED', () => {
   })
 })
 
-// ── P2/P3: 6-config completeness ─────────────────────────────────────────────
+// -- P2/P3: 6-config completeness ---------------------------------------------
 
 describe('CP-086 P2/P3 6-config completeness', () => {
   it('allConfigsPresent=false when empty config list', () => {
@@ -261,7 +261,7 @@ describe('CP-086 P2/P3 6-config completeness', () => {
   })
 })
 
-// ── P5: rawNetlistHash, normalizedStructuralHash, failureReasons ──────────────
+// -- P5: rawNetlistHash, normalizedStructuralHash, failureReasons --------------
 
 describe('CP-086 P5 evidence fields', () => {
   it('rawNetlistHash is empty string when BLOCKED', () => {
@@ -338,7 +338,7 @@ describe('CP-086 P5 evidence fields', () => {
   })
 })
 
-// ── P6: status distinctions ───────────────────────────────────────────────────
+// -- P6: status distinctions ---------------------------------------------------
 
 describe('CP-086 P6 status distinctions', () => {
   it('BLOCKED run has ran=false passed=false', () => {
@@ -380,7 +380,7 @@ describe('CP-086 P6 status distinctions', () => {
   })
 })
 
-// ── P4: reproduction uses manifest not stored runs ────────────────────────────
+// -- P4: reproduction uses manifest not stored runs ----------------------------
 
 describe('CP-086 P4 reproduction uses immutable manifest', () => {
   it('genuine 6-config result reproduces', () => {
@@ -392,7 +392,7 @@ describe('CP-086 P4 reproduction uses immutable manifest', () => {
 
   it('dropping runs from stored result is detected (manifest catches missing configs)', () => {
     const full = runRtlCsDbGlSynth(CSDB_GL_SYNTH_EXPECTED_CONFIGS.map(c => ({ ...c })))
-    // Keep only first run — attacker drops 5
+    // Keep only first run � attacker drops 5
     const tampered: CsDbGlSynthResult = {
       ...full,
       runs: full.runs.slice(0, 1),
@@ -410,7 +410,7 @@ describe('CP-086 P4 reproduction uses immutable manifest', () => {
   })
 })
 
-// ── P3: HardwareEvidence integration ─────────────────────────────────────────
+// -- P3: HardwareEvidence integration -----------------------------------------
 
 describe('CP-086 P3 HardwareEvidence integration', () => {
   it('buildHardwareEvidence not-run stub has allConfigsPresent=false', () => {
@@ -477,7 +477,7 @@ describe('CP-086 P3 HardwareEvidence integration', () => {
   })
 })
 
-// ── P8: genuine synthesis when toolchain present ──────────────────────────────
+// -- P8: genuine synthesis when toolchain present ------------------------------
 
 describe('CP-086 P8 genuine synthesis (toolchain-conditional)', () => {
   it('when Yosys present, 6-config run produces 6 VERIFIED results', () => {

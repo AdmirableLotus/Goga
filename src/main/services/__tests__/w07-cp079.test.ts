@@ -1,11 +1,11 @@
-﻿/**
- * w07-cp079.test.ts — CP-079: CsDb multi-dimension RTL run results
+/**
+ * w07-cp079.test.ts � CP-079: CsDb multi-dimension RTL run results
  *
- * P1 — runRtlCsDbMultiDim: dimension validation and result structure.
- * P2 — RTL execution (toolchain-gated): multi-dim runs pass when toolchain present.
- * P3 — csDbMultiDimRtlEvidence wired into HardwareEvidence: field presence and fingerprint binding.
- * P4 — Tamper detection: altering csDbMultiDimRtlEvidence breaks reproduce.
- * P5 — Version is 0.39.0.
+ * P1 � runRtlCsDbMultiDim: dimension validation and result structure.
+ * P2 � RTL execution (toolchain-gated): multi-dim runs pass when toolchain present.
+ * P3 � csDbMultiDimRtlEvidence wired into HardwareEvidence: field presence and fingerprint binding.
+ * P4 � Tamper detection: altering csDbMultiDimRtlEvidence breaks reproduce.
+ * P5 � Version is 0.39.0.
  */
 
 import {
@@ -36,9 +36,9 @@ function makeRuns(n: number, rows = 4, cols = 4) {
   }))
 }
 
-// ── P1: runRtlCsDbMultiDim structure and validation ──────────────────────────
+// -- P1: runRtlCsDbMultiDim structure and validation --------------------------
 
-describe('CP-079 P1 — runRtlCsDbMultiDim structure and validation', () => {
+describe('CP-079 P1 � runRtlCsDbMultiDim structure and validation', () => {
   it('P1-returns-object: returns an object with runs/allPassed/anyRan/rejectedDims', () => {
     const r = runRtlCsDbMultiDim([])
     expect(typeof r).toBe('object')
@@ -141,9 +141,9 @@ describe('CP-079 P1 — runRtlCsDbMultiDim structure and validation', () => {
   })
 })
 
-// ── P2: RTL execution (toolchain-gated) ──────────────────────────────────────
+// -- P2: RTL execution (toolchain-gated) --------------------------------------
 
-describe('CP-079 P2 — RTL execution (toolchain-gated)', () => {
+describe('CP-079 P2 � RTL execution (toolchain-gated)', () => {
   let result: ReturnType<typeof runRtlCsDbMultiDim>
 
   beforeAll(() => {
@@ -222,9 +222,9 @@ describe('CP-079 P2 — RTL execution (toolchain-gated)', () => {
   })
 })
 
-// ── P3: csDbMultiDimRtlEvidence in HardwareEvidence ──────────────────────────
+// -- P3: csDbMultiDimRtlEvidence in HardwareEvidence --------------------------
 
-describe('CP-079 P3 — csDbMultiDimRtlEvidence in HardwareEvidence', () => {
+describe('CP-079 P3 � csDbMultiDimRtlEvidence in HardwareEvidence', () => {
   it('P3-field-present: HardwareEvidence has csDbMultiDimRtlEvidence field', () => {
     const e = buildHardwareEvidence(FAST)
     expect('csDbMultiDimRtlEvidence' in e).toBe(true)
@@ -289,9 +289,9 @@ describe('CP-079 P3 — csDbMultiDimRtlEvidence in HardwareEvidence', () => {
   })
 })
 
-// ── P4: Tamper detection ──────────────────────────────────────────────────────
+// -- P4: Tamper detection ------------------------------------------------------
 
-describe('CP-079 P4 — tamper detection', () => {
+describe('CP-079 P4 � tamper detection', () => {
   it('P4-fabrication-passed-true-ran-false-detected: passed=true ran=false breaks reproduce', () => {
     const e = buildHardwareEvidence(FAST)
     const fakeRun = { rows: 4, cols: 4, mode: 'wrap' as const, ran: false, passed: true, overlapCycles: 0, rowComparisons: 0, blocker: null, failureKind: null as any }
@@ -344,16 +344,16 @@ describe('CP-079 P4 — tamper detection', () => {
   })
 })
 
-// ── P5: Version is 0.39.0 ────────────────────────────────────────────────────
+// -- P5: Version is 0.39.0 ----------------------------------------------------
 
-describe('CP-079 P5 — version is 0.39.0', () => {
+describe('CP-079 P5 � version is 0.39.0', () => {
   it('P5-version-is-0.39.0: HARDWARE_HARNESS_VERSION is exactly 0.39.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.39.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.39.0')
+    expect(e.harnessVersion).toBe('0.40.0')
   })
 
   it('P5-fingerprint-self-consistent: recomputed fingerprint matches stored', () => {

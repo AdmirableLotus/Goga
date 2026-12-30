@@ -1,11 +1,11 @@
-﻿/**
- * w07-cp080.test.ts — CP-080: CsDb Yosys synthesis evidence
+/**
+ * w07-cp080.test.ts � CP-080: CsDb Yosys synthesis evidence
  *
- * P1 — csDbSynthEvidence structure: field presence, stub values without runSimulation.
- * P2 — Yosys synthesis execution (toolchain-gated): synthesis passes when Yosys present.
- * P3 — csDbSynthEvidence wired into HardwareEvidence: fingerprint binding.
- * P4 — Tamper detection: altering csDbSynthEvidence breaks reproduce.
- * P5 — Version is 0.39.0.
+ * P1 � csDbSynthEvidence structure: field presence, stub values without runSimulation.
+ * P2 � Yosys synthesis execution (toolchain-gated): synthesis passes when Yosys present.
+ * P3 � csDbSynthEvidence wired into HardwareEvidence: fingerprint binding.
+ * P4 � Tamper detection: altering csDbSynthEvidence breaks reproduce.
+ * P5 � Version is 0.39.0.
  */
 
 import {
@@ -22,9 +22,9 @@ const RTL_DIR = path.join(__dirname, '../maclab/rtl')
 const AT = '2026-01-01T00:00:00.000Z'
 const FAST = { vectors: { includeOverflow: false, randomCount: 0 }, at: AT }
 
-// ── P1: csDbSynthEvidence structure ──────────────────────────────────────────
+// -- P1: csDbSynthEvidence structure ------------------------------------------
 
-describe('CP-080 P1 — csDbSynthEvidence structure', () => {
+describe('CP-080 P1 � csDbSynthEvidence structure', () => {
   it('P1-field-present: HardwareEvidence has csDbSynthEvidence field', () => {
     const e = buildHardwareEvidence(FAST)
     expect('csDbSynthEvidence' in e).toBe(true)
@@ -91,9 +91,9 @@ describe('CP-080 P1 — csDbSynthEvidence structure', () => {
   })
 })
 
-// ── P2: Yosys synthesis execution (toolchain-gated) ──────────────────────────
+// -- P2: Yosys synthesis execution (toolchain-gated) --------------------------
 
-describe('CP-080 P2 — Yosys synthesis execution (toolchain-gated)', () => {
+describe('CP-080 P2 � Yosys synthesis execution (toolchain-gated)', () => {
   let result: ReturnType<typeof runYosysDoubleBufSynthesis>
 
   beforeAll(() => {
@@ -164,9 +164,9 @@ describe('CP-080 P2 — Yosys synthesis execution (toolchain-gated)', () => {
   })
 })
 
-// ── P3: csDbSynthEvidence in HardwareEvidence ─────────────────────────────────
+// -- P3: csDbSynthEvidence in HardwareEvidence ---------------------------------
 
-describe('CP-080 P3 — csDbSynthEvidence in HardwareEvidence', () => {
+describe('CP-080 P3 � csDbSynthEvidence in HardwareEvidence', () => {
   it('P3-fingerprint-self-consistent: recomputed fingerprint matches stored', () => {
     const e = buildHardwareEvidence(FAST)
     expect(computeHardwareFingerprint(e)).toBe(e.fingerprint)
@@ -234,9 +234,9 @@ describe('CP-080 P3 — csDbSynthEvidence in HardwareEvidence', () => {
   })
 })
 
-// ── P4: Tamper detection ──────────────────────────────────────────────────────
+// -- P4: Tamper detection ------------------------------------------------------
 
-describe('CP-080 P4 — tamper detection', () => {
+describe('CP-080 P4 � tamper detection', () => {
   it('P4-fabrication-passed-true-ran-false-detected: passed=true ran=false breaks reproduce', () => {
     const e = buildHardwareEvidence(FAST)
     const tampered = { ...e, csDbSynthEvidence: { ...e.csDbSynthEvidence, passed: true } }
@@ -286,16 +286,16 @@ describe('CP-080 P4 — tamper detection', () => {
   })
 })
 
-// ── P5: Version is 0.39.0 ────────────────────────────────────────────────────
+// -- P5: Version is 0.39.0 ----------------------------------------------------
 
-describe('CP-080 P5 — version is 0.39.0', () => {
+describe('CP-080 P5 � version is 0.39.0', () => {
   it('P5-version-is-0.39.0: HARDWARE_HARNESS_VERSION is exactly 0.39.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.39.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.39.0')
+    expect(e.harnessVersion).toBe('0.40.0')
   })
 
   it('P5-fingerprint-self-consistent: recomputed fingerprint matches stored', () => {

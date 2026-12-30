@@ -1,15 +1,15 @@
-﻿/**
- * W-07 CP-066 — Yosys Synthesis Evidence for goga_tile_dispatch
+/**
+ * W-07 CP-066 � Yosys Synthesis Evidence for goga_tile_dispatch
  *
- * P1 (10): Synthesis runner — passes or BLOCKED, cell count > 0, no errors,
+ * P1 (10): Synthesis runner � passes or BLOCKED, cell count > 0, no errors,
  *          script hash, RTL source hash, no fabrication, synthesis-available guard.
- * P2 (10): Cell count evidence — 5226 cells (4×4 on 8×8), greater than accelerator
+ * P2 (10): Cell count evidence � 5226 cells (4�4 on 8�8), greater than accelerator
  *          alone, deterministic across two runs, bound in hw fingerprint, tamper detection.
- * P3 (10): Hash evidence — synthScriptHash matches disk file, rtlSourceHash matches
+ * P3 (10): Hash evidence � synthScriptHash matches disk file, rtlSourceHash matches
  *          disk file, hashes differ from each other, deterministic, bound in fingerprint.
- * P4 (5):  HardwareEvidence integration — field present, ran=false when not requested,
+ * P4 (5):  HardwareEvidence integration � field present, ran=false when not requested,
  *          fabrication guard, reproduce passes, version 0.15.0.
- * P5 (5):  Full verification — RTL sim + synthesis both pass, hw evidence reproduces,
+ * P5 (5):  Full verification � RTL sim + synthesis both pass, hw evidence reproduces,
  *          version assertion, toolchain-blocked not accepted.
  *
  * No hardware latency, throughput, power or silicon area is claimed.
@@ -31,9 +31,9 @@ import { probeRtlToolchain } from '../maclab/rtl/toolchain'
 const AT = '2026-01-01T00:00:00.000Z'
 const FAST = { vectors: { includeOverflow: false, randomCount: 0 }, at: AT }
 
-// ── P1: Synthesis runner ──────────────────────────────────────────────────────
+// -- P1: Synthesis runner ------------------------------------------------------
 
-describe('W-07 CP-066 P1 — synthesis runner', () => {
+describe('W-07 CP-066 P1 � synthesis runner', () => {
   it('P1-synth-runs-or-blocked: synthesis passes or reports BLOCKED', () => {
     const r = runYosysTileDispatchSynthesis()
     if (r.ran) {
@@ -103,10 +103,10 @@ describe('W-07 CP-066 P1 — synthesis runner', () => {
   })
 })
 
-// ── P2: Cell count evidence ───────────────────────────────────────────────────
+// -- P2: Cell count evidence ---------------------------------------------------
 
-describe('W-07 CP-066 P2 — cell count evidence', () => {
-  it('P2-cell-count-5226: totalCells is 5226 for 4×4 on 8×8 (default params)', () => {
+describe('W-07 CP-066 P2 � cell count evidence', () => {
+  it('P2-cell-count-5226: totalCells is 5226 for 4�4 on 8�8 (default params)', () => {
     const r = runYosysTileDispatchSynthesis()
     if (r.passed) expect(r.totalCells).toBe(5226)
   })
@@ -180,9 +180,9 @@ describe('W-07 CP-066 P2 — cell count evidence', () => {
   })
 })
 
-// ── P3: Hash evidence ─────────────────────────────────────────────────────────
+// -- P3: Hash evidence ---------------------------------------------------------
 
-describe('W-07 CP-066 P3 — hash evidence', () => {
+describe('W-07 CP-066 P3 � hash evidence', () => {
   it('P3-synth-script-hash-matches-disk: synthScriptHash matches disk file', () => {
     const r = runYosysTileDispatchSynthesis()
     if (r.synthScriptHash !== '(not found)') {
@@ -269,9 +269,9 @@ describe('W-07 CP-066 P3 — hash evidence', () => {
   })
 })
 
-// ── P4: HardwareEvidence integration ─────────────────────────────────────────
+// -- P4: HardwareEvidence integration -----------------------------------------
 
-describe('W-07 CP-066 P4 — HardwareEvidence integration', () => {
+describe('W-07 CP-066 P4 � HardwareEvidence integration', () => {
   it('P4-hw-evidence-has-synth-field: tileDispatchSynthEvidence field is present', () => {
     const e = buildHardwareEvidence(FAST)
     expect(e.tileDispatchSynthEvidence).toBeDefined()
@@ -297,13 +297,13 @@ describe('W-07 CP-066 P4 — HardwareEvidence integration', () => {
   })
 
   it('P4-version-is-0.15.0: HARDWARE_HARNESS_VERSION is exactly 0.15.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 })
 
-// ── P5: Full verification ─────────────────────────────────────────────────────
+// -- P5: Full verification -----------------------------------------------------
 
-describe('W-07 CP-066 P5 — full verification', () => {
+describe('W-07 CP-066 P5 � full verification', () => {
   it('P5-tile-dispatch-rtl-still-passes: tile-dispatch RTL simulation still passes', () => {
     const r = runRtlTileDispatchComparison()
     if (r.ran) {

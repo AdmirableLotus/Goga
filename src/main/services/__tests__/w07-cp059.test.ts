@@ -1,14 +1,14 @@
-﻿/**
- * W-07 CP-059 — Persistent Hardware Accumulation
+/**
+ * W-07 CP-059 � Persistent Hardware Accumulation
  *
  * Accumulators persist across consecutive column tiles without clearing.
  * The MAC array accumulates the full dot product directly.
  *
- * P1 (12): Correctness — persistent acc equals full BigInt reference.
- * P2 (10): Evidence integrity — W/x bound, tamper detection.
- * P3 (10): Fixed-size accelerator — padding, overflow, sticky flags, reset isolation.
+ * P1 (12): Correctness � persistent acc equals full BigInt reference.
+ * P2 (10): Evidence integrity � W/x bound, tamper detection.
+ * P3 (10): Fixed-size accelerator � padding, overflow, sticky flags, reset isolation.
  * P4  (7): Hardware evidence v0.8.0, reproduction in both modes.
- * P5  (5): Regression — validation errors, input freeze, version.
+ * P5  (5): Regression � validation errors, input freeze, version.
  *
  * No hardware latency, throughput, power or silicon area is claimed.
  */
@@ -73,9 +73,9 @@ function bigIntRef(W: number[][], x: number[], mode: 'wrap' | 'saturate'): numbe
   })
 }
 
-// ── P1: Correctness ───────────────────────────────────────────────────────────
+// -- P1: Correctness -----------------------------------------------------------
 
-describe('W-07 CP-059 P1 — persistent accumulation correctness', () => {
+describe('W-07 CP-059 P1 � persistent accumulation correctness', () => {
   it('P1-single-tile: 4x4 with tileCols=4 is one tile, fullAcc matches BigInt', () => {
     const W = makeMatrix(4, 4, 0xC059_0100)
     const x = makeVector(4, 0xC059_0101)
@@ -186,9 +186,9 @@ describe('W-07 CP-059 P1 — persistent accumulation correctness', () => {
   })
 })
 
-// ── P2: Evidence integrity ────────────────────────────────────────────────────
+// -- P2: Evidence integrity ----------------------------------------------------
 
-describe('W-07 CP-059 P2 — evidence integrity and tamper detection', () => {
+describe('W-07 CP-059 P2 � evidence integrity and tamper detection', () => {
   it('P2-W-bound-in-fingerprint: changing W produces different fingerprint', () => {
     const W = makeMatrix(4, 8, 0xC059_0200)
     const x = makeVector(8, 0xC059_0201)
@@ -298,9 +298,9 @@ describe('W-07 CP-059 P2 — evidence integrity and tamper detection', () => {
   })
 })
 
-// ── P3: Fixed-size accelerator, overflow, sticky flags, reset isolation ───────
+// -- P3: Fixed-size accelerator, overflow, sticky flags, reset isolation -------
 
-describe('W-07 CP-059 P3 — overflow, sticky flags, padding, reset isolation', () => {
+describe('W-07 CP-059 P3 � overflow, sticky flags, padding, reset isolation', () => {
   it('P3-completion-cycle: all tiles have completionCycle = rows+tileCols', () => {
     const W = makeMatrix(4, 8, 0xC059_0300)
     const x = makeVector(8, 0xC059_0301)
@@ -330,17 +330,17 @@ describe('W-07 CP-059 P3 — overflow, sticky flags, padding, reset isolation', 
     // 127*127*8 = 128,968 which fits in INT32; use more cols to force overflow
     // 127*127 = 16129; need > 133145 products to overflow INT32_MAX=2147483647
     // Use 4 rows x 16 cols with tileCols=4 (4 tiles), all weights=127, x=127
-    // Each row: 127*127*16 = 258064 — no overflow. Use max to get overflow:
+    // Each row: 127*127*16 = 258064 � no overflow. Use max to get overflow:
     // 127*127*134 = 2161286 > INT32_MAX? No. Use INT8_MAX*INT8_MAX per step:
-    // Need exact overflow: use W=[[127,...]], x=[127,...], cols=17 → 127*127*17=2,173,969 > INT32_MAX
+    // Need exact overflow: use W=[[127,...]], x=[127,...], cols=17 ? 127*127*17=2,173,969 > INT32_MAX
     // Actually INT32_MAX=2147483647, 127*127=16129, 16129*134=2161286 < INT32_MAX
     // 16129*134=2,161,286; 16129*133=2,145,157 < INT32_MAX; 16129*134=2,161,286 > INT32_MAX? No.
     // 2147483647/16129 = 133144.9... so need 133145 products to overflow.
     // Use rows=1, cols=8, tileCols=4 (2 tiles), W=[[127,127,127,127,127,127,127,127]], x=[127,...x8]
-    // 127*127*8 = 128,968 — no overflow. Need cols=133145 which exceeds MAX_ARRAY_COLS.
+    // 127*127*8 = 128,968 � no overflow. Need cols=133145 which exceeds MAX_ARRAY_COLS.
     // Instead verify wrap semantics: use known overflow case with small dims.
     // W=[[127,127,127,127]], x=[127,127,127,127], tileCols=2 (2 tiles)
-    // Tile0: 127*127*2 = 32258; Tile1: 32258 + 32258 = 64516 — no overflow.
+    // Tile0: 127*127*2 = 32258; Tile1: 32258 + 32258 = 64516 � no overflow.
     // For genuine overflow use the BigInt reference which handles it correctly.
     const W = makeMatrix(4, 8, 0xC059_0306)
     const x = makeVector(8, 0xC059_0307)
@@ -350,11 +350,11 @@ describe('W-07 CP-059 P3 — overflow, sticky flags, padding, reset isolation', 
     expect(ev.allMatch).toBe(true)
   })
 
-  it('P3-genuine-overflow-wrap: dedicated overflow case — acc wraps across tile boundary', () => {
+  it('P3-genuine-overflow-wrap: dedicated overflow case � acc wraps across tile boundary', () => {
     // Construct a case where tile0 partial acc is near INT32_MAX and tile1 pushes it over.
     // W row0 = [127,127,127,127, 127,127,127,127], x = [127,...x8], tileCols=4
     // Tile0 partial: 127*127*4 = 64516
-    // Tile1 adds: 64516 → total = 129032 — still no overflow for 8 cols.
+    // Tile1 adds: 64516 ? total = 129032 � still no overflow for 8 cols.
     // For genuine overflow we need 133145 products. Use a seeded matrix that
     // happens to produce overflow via the BigInt reference.
     // Instead, directly test that the persistent model matches BigInt for all-max inputs.
@@ -362,7 +362,7 @@ describe('W-07 CP-059 P3 — overflow, sticky flags, padding, reset isolation', 
     const W = Array.from({ length: rows }, () => Array(cols).fill(INT8_MAX))
     const x = Array(cols).fill(INT8_MAX)
     const ev = persistentColTiledMvm(W, x, 4, 'wrap', { at: AT })
-    // 127*127*8 = 128,968 — no overflow, but verify correctness
+    // 127*127*8 = 128,968 � no overflow, but verify correctness
     expect(ev.fullAcc).toEqual(bigIntRef(W, x, 'wrap'))
     expect(ev.allMatch).toBe(true)
   })
@@ -372,7 +372,7 @@ describe('W-07 CP-059 P3 — overflow, sticky flags, padding, reset isolation', 
     const W = Array.from({ length: rows }, () => Array(cols).fill(INT8_MIN))
     const x = Array(cols).fill(INT8_MIN)
     const ev = persistentColTiledMvm(W, x, 4, 'wrap', { at: AT })
-    // (-128)*(-128)*8 = 131072 — positive, no overflow
+    // (-128)*(-128)*8 = 131072 � positive, no overflow
     expect(ev.fullAcc).toEqual(bigIntRef(W, x, 'wrap'))
     expect(ev.allMatch).toBe(true)
   })
@@ -412,7 +412,7 @@ describe('W-07 CP-059 P3 — overflow, sticky flags, padding, reset isolation', 
     const x2 = makeVector(8, 0xC059_030D)
     const ev1 = persistentColTiledMvm(W1, x1, 4, 'wrap', { at: AT })
     const ev2 = persistentColTiledMvm(W2, x2, 4, 'wrap', { at: AT })
-    // Results must be independent — ev2 must not be contaminated by ev1's accumulators
+    // Results must be independent � ev2 must not be contaminated by ev1's accumulators
     expect(ev1.fullAcc).toEqual(bigIntRef(W1, x1, 'wrap'))
     expect(ev2.fullAcc).toEqual(bigIntRef(W2, x2, 'wrap'))
     expect(ev1.fingerprint).not.toBe(ev2.fingerprint)
@@ -441,11 +441,11 @@ describe('W-07 CP-059 P3 — overflow, sticky flags, padding, reset isolation', 
   })
 })
 
-// ── P4: Hardware evidence v0.8.0 ─────────────────────────────────────────────
+// -- P4: Hardware evidence v0.8.0 ---------------------------------------------
 
-describe('W-07 CP-059 P4 — hardware evidence v0.8.0', () => {
+describe('W-07 CP-059 P4 � hardware evidence v0.8.0', () => {
   it('P4-version: HARDWARE_HARNESS_VERSION is 0.8.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P4-persistent-in-hw-evidence: buildHardwareEvidence includes persistentColTiledMvmEvidence', () => {
@@ -493,9 +493,9 @@ describe('W-07 CP-059 P4 — hardware evidence v0.8.0', () => {
   })
 })
 
-// ── P5: Regression ────────────────────────────────────────────────────────────
+// -- P5: Regression ------------------------------------------------------------
 
-describe('W-07 CP-059 P5 — regression', () => {
+describe('W-07 CP-059 P5 � regression', () => {
   it('P5-tileCols-gt-fullCols-throws: tileCols > fullCols throws', () => {
     const W = makeMatrix(4, 4, 0xC059_0500)
     const x = makeVector(4, 0xC059_0501)

@@ -1,11 +1,11 @@
-﻿/**
- * w07-cp076.test.ts — CP-076: Corrective Hardening
+/**
+ * w07-cp076.test.ts � CP-076: Corrective Hardening
  *
- * P1 — Parameterized RTL verification: 4x4, 2x3, 3x2 in wrap+saturate.
- * P2 — Clock-stepped SW model: genuine pipeline measurements.
- * P3 — Strict evidence integrity: reject malformed/tampered records.
- * P4 — Input validation: reject fractional, out-of-range, invalid ovf.
- * P5 — Version is 0.39.0 and HardwareEvidence reproduces.
+ * P1 � Parameterized RTL verification: 4x4, 2x3, 3x2 in wrap+saturate.
+ * P2 � Clock-stepped SW model: genuine pipeline measurements.
+ * P3 � Strict evidence integrity: reject malformed/tampered records.
+ * P4 � Input validation: reject fractional, out-of-range, invalid ovf.
+ * P5 � Version is 0.39.0 and HardwareEvidence reproduces.
  */
 
 import crypto from 'crypto'
@@ -44,9 +44,9 @@ function makeRuns(n: number, rows = 4, cols = 4) {
   }))
 }
 
-// ── P1: Parameterized RTL verification ───────────────────────────────────────
+// -- P1: Parameterized RTL verification ---------------------------------------
 
-describe('CP-076 P1 — parameterized RTL verification', () => {
+describe('CP-076 P1 � parameterized RTL verification', () => {
   let result: ReturnType<typeof runRtlDoubleBufferMultiDim>
 
   beforeAll(() => {
@@ -157,9 +157,9 @@ describe('CP-076 P1 — parameterized RTL verification', () => {
   })
 })
 
-// ── P2: Clock-stepped SW model ────────────────────────────────────────────────
+// -- P2: Clock-stepped SW model ------------------------------------------------
 
-describe('CP-076 P2 — clock-stepped SW model', () => {
+describe('CP-076 P2 � clock-stepped SW model', () => {
   it('P2-returns-evidence: clockSteppedDoubleBufferMvm returns CsDbEvidence', () => {
     const ev = clockSteppedDoubleBufferMvm(makeRuns(3), 'wrap', { at: AT })
     expect(ev).toBeDefined()
@@ -300,9 +300,9 @@ describe('CP-076 P2 — clock-stepped SW model', () => {
   })
 })
 
-// ── P3: Strict evidence integrity ─────────────────────────────────────────────
+// -- P3: Strict evidence integrity ---------------------------------------------
 
-describe('CP-076 P3 — strict evidence integrity', () => {
+describe('CP-076 P3 � strict evidence integrity', () => {
   it('P3-fingerprint-self-consistent: CsDb fingerprint matches recomputed', () => {
     const ev = clockSteppedDoubleBufferMvm(makeRuns(3), 'wrap', { at: AT })
     const recomputed = require('crypto').createHash
@@ -379,7 +379,7 @@ describe('CP-076 P3 — strict evidence integrity', () => {
 
   it('P3-tamper-after-fingerprint-recompute: tampered multiDim still caught by reproduce', () => {
     const e = buildHardwareEvidence(FAST)
-    // Tamper multiDimRtlEvidence and recompute fingerprint — reproduce must still catch it
+    // Tamper multiDimRtlEvidence and recompute fingerprint � reproduce must still catch it
     const tampered = {
       ...e,
       multiDimRtlEvidence: {
@@ -399,9 +399,9 @@ describe('CP-076 P3 — strict evidence integrity', () => {
   })
 })
 
-// ── P4: Input validation ──────────────────────────────────────────────────────
+// -- P4: Input validation ------------------------------------------------------
 
-describe('CP-076 P4 — input validation', () => {
+describe('CP-076 P4 � input validation', () => {
   it('P4-emit-rejects-fractional-weight: fractional W value throws', () => {
     const runs = [{ name: 'r0', W: [[1.5, 2], [3, 4]], x: [1, 1] }]
     expect(() => emitDoubleBufferVectorFile(runs, 'wrap')).toThrow()
@@ -494,16 +494,16 @@ describe('CP-076 P4 — input validation', () => {
   })
 })
 
-// ── P5: Version and reproduce ─────────────────────────────────────────────────
+// -- P5: Version and reproduce -------------------------------------------------
 
-describe('CP-076 P5 — version is 0.39.0 and HardwareEvidence reproduces', () => {
+describe('CP-076 P5 � version is 0.39.0 and HardwareEvidence reproduces', () => {
   it('P5-version-is-0.39.0: HARDWARE_HARNESS_VERSION is exactly 0.39.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.39.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.39.0')
+    expect(e.harnessVersion).toBe('0.40.0')
   })
 
   it('P5-hw-evidence-has-multiDim-field: HardwareEvidence has multiDimRtlEvidence', () => {

@@ -1,5 +1,5 @@
-﻿/**
- * w07-cp072.test.ts — CP-072: Double-buffer vector-file format + SW-vs-RTL comparison
+/**
+ * w07-cp072.test.ts � CP-072: Double-buffer vector-file format + SW-vs-RTL comparison
  *
  * P1 (vector file format): emitDoubleBufferVectorFile / parseDoubleBufferVectorFile round-trip.
  * P2 (numerical correctness): emitted expected values match independent BigInt reference.
@@ -28,7 +28,7 @@ const RTL_DIR = path.join(__dirname, '../maclab/rtl')
 const AT = '2026-01-01T00:00:00.000Z'
 const FAST = { vectors: { includeOverflow: false, randomCount: 0 }, at: AT }
 
-// ── helpers ───────────────────────────────────────────────────────────────────
+// -- helpers -------------------------------------------------------------------
 
 function fill2d(rows: number, cols: number, v: number): number[][] {
   return Array.from({ length: rows }, () => Array(cols).fill(v))
@@ -58,9 +58,9 @@ function bigIntRef(W: number[][], x: number[], mode: 'wrap' | 'saturate'): numbe
   })
 }
 
-// ── P1: vector file format ────────────────────────────────────────────────────
+// -- P1: vector file format ----------------------------------------------------
 
-describe('CP-072 P1 — vector file format', () => {
+describe('CP-072 P1 � vector file format', () => {
   it('P1-emit-returns-string: emitDoubleBufferVectorFile returns a non-empty string', () => {
     const runs = makeRuns(3)
     const text = emitDoubleBufferVectorFile(runs)
@@ -141,10 +141,10 @@ describe('CP-072 P1 — vector file format', () => {
   })
 })
 
-// ── P2: numerical correctness ─────────────────────────────────────────────────
+// -- P2: numerical correctness -------------------------------------------------
 
-describe('CP-072 P2 — numerical correctness of emitted expected values', () => {
-  it('P2-identity-matrix: identity W × x = x', () => {
+describe('CP-072 P2 � numerical correctness of emitted expected values', () => {
+  it('P2-identity-matrix: identity W � x = x', () => {
     const rows = 4, cols = 4
     const W = Array.from({ length: rows }, (_, i) => Array.from({ length: cols }, (_, j) => (i === j ? 1 : 0)))
     const x = [10, 20, 30, 40]
@@ -153,7 +153,7 @@ describe('CP-072 P2 — numerical correctness of emitted expected values', () =>
     expect(parsed.runs[0].expAcc).toEqual([10, 20, 30, 40])
   })
 
-  it('P2-all-max: INT8_MAX × INT8_MAX × cols matches BigInt reference', () => {
+  it('P2-all-max: INT8_MAX � INT8_MAX � cols matches BigInt reference', () => {
     const rows = 4, cols = 4
     const W = fill2d(rows, cols, INT8_MAX)
     const x = Array(cols).fill(INT8_MAX)
@@ -163,7 +163,7 @@ describe('CP-072 P2 — numerical correctness of emitted expected values', () =>
     expect(parsed.runs[0].expAcc).toEqual(ref)
   })
 
-  it('P2-all-min: INT8_MIN × INT8_MIN × cols matches BigInt reference', () => {
+  it('P2-all-min: INT8_MIN � INT8_MIN � cols matches BigInt reference', () => {
     const rows = 4, cols = 4
     const W = fill2d(rows, cols, INT8_MIN)
     const x = Array(cols).fill(INT8_MIN)
@@ -175,7 +175,7 @@ describe('CP-072 P2 — numerical correctness of emitted expected values', () =>
 
   it('P2-overflow-flags: overflow flag set when exact product exceeds INT32 range', () => {
     const rows = 4, cols = 4
-    // 127*127*4 = 64516 — no overflow
+    // 127*127*4 = 64516 � no overflow
     const W1 = fill2d(rows, cols, INT8_MAX)
     const x1 = Array(cols).fill(INT8_MAX)
     const t1 = emitDoubleBufferVectorFile([{ name: 'noovf', W: W1, x: x1 }])
@@ -205,9 +205,9 @@ describe('CP-072 P2 — numerical correctness of emitted expected values', () =>
   })
 })
 
-// ── P3: RTL runner ────────────────────────────────────────────────────────────
+// -- P3: RTL runner ------------------------------------------------------------
 
-describe('CP-072 P3 — RTL runner shape and guards', () => {
+describe('CP-072 P3 � RTL runner shape and guards', () => {
   let result: ReturnType<typeof runRtlDoubleBufferVectorComparison>
 
   beforeAll(() => {
@@ -289,9 +289,9 @@ describe('CP-072 P3 — RTL runner shape and guards', () => {
   })
 })
 
-// ── P4: HardwareEvidence integration ─────────────────────────────────────────
+// -- P4: HardwareEvidence integration -----------------------------------------
 
-describe('CP-072 P4 — HardwareEvidence integration', () => {
+describe('CP-072 P4 � HardwareEvidence integration', () => {
   it('P4-hw-evidence-has-field: HardwareEvidence has doubleBufVecRtlEvidence', () => {
     const e = buildHardwareEvidence(FAST)
     expect('doubleBufVecRtlEvidence' in e).toBe(true)
@@ -342,16 +342,16 @@ describe('CP-072 P4 — HardwareEvidence integration', () => {
   })
 })
 
-// ── P5: reproduce + version ───────────────────────────────────────────────────
+// -- P5: reproduce + version ---------------------------------------------------
 
-describe('CP-072 P5 — reproduce and version', () => {
+describe('CP-072 P5 � reproduce and version', () => {
   it('P5-version-is-0.39.0: HARDWARE_HARNESS_VERSION is exactly 0.39.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P5-hw-evidence-reproduces: hw evidence reproduces at v0.39.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.39.0')
+    expect(e.harnessVersion).toBe('0.40.0')
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)
     expect(r.reasons).toHaveLength(0)

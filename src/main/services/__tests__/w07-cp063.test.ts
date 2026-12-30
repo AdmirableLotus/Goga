@@ -1,16 +1,16 @@
-﻿/**
- * W-07 CP-063 — Reset Isolation and Hardware Evidence Hardening
+/**
+ * W-07 CP-063 � Reset Isolation and Hardware Evidence Hardening
  *
- * P1 (12): Strict RTL acceptance — unique PASS tokens, $fatal exit codes,
+ * P1 (12): Strict RTL acceptance � unique PASS tokens, $fatal exit codes,
  *          scenario counts, no duplicates, both Scenario I and II.
- * P2 (10): Genuine reset-isolation verification — nonzero before reset,
+ * P2 (10): Genuine reset-isolation verification � nonzero before reset,
  *          async reset between edges, LOADING/RUNNING/DONE/pending-ack,
  *          ovf flags, output_valid, wrap and saturate modes.
- * P3 (10): Evidence integrity — tb source hashes, scenariosCount binding,
+ * P3 (10): Evidence integrity � tb source hashes, scenariosCount binding,
  *          tamper detection with recomputed parent fingerprints.
- * P4  (8): Accelerator protocol — buffer writes during DONE, retained acc
+ * P4  (8): Accelerator protocol � buffer writes during DONE, retained acc
  *          isolation, fresh load after reset, inter-tile timing.
- * P5  (5): Independent verification — RTL simulations, synthesis, regression.
+ * P5  (5): Independent verification � RTL simulations, synthesis, regression.
  *
  * No hardware latency, throughput, power or silicon area is claimed.
  */
@@ -40,9 +40,9 @@ const AT = '2026-01-01T00:00:00.000Z'
 const FAST = { vectors: { includeOverflow: false, randomCount: 0 }, at: AT }
 const RTL_DIR = path.join(__dirname, '../maclab/rtl')
 
-// ── P1: Strict RTL acceptance ─────────────────────────────────────────────────
+// -- P1: Strict RTL acceptance -------------------------------------------------
 
-describe('W-07 CP-063 P1 — strict RTL acceptance', () => {
+describe('W-07 CP-063 P1 � strict RTL acceptance', () => {
   it('P1-scen-i-unique-tokens: Scenario I reports exactly 3 unique PASS tokens', () => {
     const r = runRtlAccRetainComparison()
     if (r.ran) {
@@ -129,9 +129,9 @@ describe('W-07 CP-063 P1 — strict RTL acceptance', () => {
   })
 })
 
-// ── P2: Genuine reset-isolation verification ──────────────────────────────────
+// -- P2: Genuine reset-isolation verification ----------------------------------
 
-describe('W-07 CP-063 P2 — genuine reset-isolation verification', () => {
+describe('W-07 CP-063 P2 � genuine reset-isolation verification', () => {
   it('P2-scen-ii-a-passes: II-A (rst_n mid-RUNNING) passes in RTL', () => {
     const r = runRtlAccRetainScenIIComparison()
     if (r.ran) expect(r.scenariosPassed).toContain('II-A')
@@ -153,7 +153,7 @@ describe('W-07 CP-063 P2 — genuine reset-isolation verification', () => {
   })
 
   it('P2-scen-i-nonzero-proof: Scenario I verifies nonzero acc before tile transition', () => {
-    // The upgraded testbench uses $fatal if tile0 acc is 0 — if it passed, nonzero was proven
+    // The upgraded testbench uses $fatal if tile0 acc is 0 � if it passed, nonzero was proven
     const r = runRtlAccRetainComparison()
     if (r.passed) {
       // I-A tile0 must have been 8, I-C tile0 must have been 4 (both nonzero)
@@ -177,7 +177,7 @@ describe('W-07 CP-063 P2 — genuine reset-isolation verification', () => {
   })
 
   it('P2-sw-loading-reset-fresh-load: after reset during loading, fresh load gives correct result', () => {
-    // Simulates II-B: tile0 W=2,x=2 → 16; tile1 W=1,x=1 → +4 = 20
+    // Simulates II-B: tile0 W=2,x=2 ? 16; tile1 W=1,x=1 ? +4 = 20
     const W = [[2,2,2,2,1,1,1,1],[2,2,2,2,1,1,1,1],[2,2,2,2,1,1,1,1],[2,2,2,2,1,1,1,1]]
     const x = [2,2,2,2,1,1,1,1]
     const ev = persistentColTiledMvm(W, x, 4, 'wrap', { at: AT })
@@ -186,7 +186,7 @@ describe('W-07 CP-063 P2 — genuine reset-isolation verification', () => {
   })
 
   it('P2-sw-done-reset-fresh-run: after reset during DONE, fresh run gives correct result', () => {
-    // Simulates II-C post-reset: W=1,x=2 → 4*1*2=8 per row
+    // Simulates II-C post-reset: W=1,x=2 ? 4*1*2=8 per row
     const W = [[1,1,1,1],[1,1,1,1],[1,1,1,1],[1,1,1,1]]
     const x = [2,2,2,2]
     const ev = persistentColTiledMvm(W, x, 4, 'wrap', { at: AT })
@@ -202,9 +202,9 @@ describe('W-07 CP-063 P2 — genuine reset-isolation verification', () => {
   })
 })
 
-// ── P3: Evidence integrity ────────────────────────────────────────────────────
+// -- P3: Evidence integrity ----------------------------------------------------
 
-describe('W-07 CP-063 P3 — evidence integrity', () => {
+describe('W-07 CP-063 P3 � evidence integrity', () => {
   it('P3-scen-i-tb-hash-bound: tbSourceHash changes hw fingerprint', () => {
     const e1 = buildHardwareEvidence(FAST)
     const e2 = { ...e1, accRetainRtlEvidence: { ...e1.accRetainRtlEvidence, tbSourceHash: 'deadbeef' } }
@@ -274,9 +274,9 @@ describe('W-07 CP-063 P3 — evidence integrity', () => {
   })
 })
 
-// ── P4: Accelerator protocol verification ────────────────────────────────────
+// -- P4: Accelerator protocol verification ------------------------------------
 
-describe('W-07 CP-063 P4 — accelerator protocol verification', () => {
+describe('W-07 CP-063 P4 � accelerator protocol verification', () => {
   it('P4-buffer-write-blocked-during-done: buffer writes blocked while output pending', () => {
     // The accelerator gates wt_wr_en & act_wr_en when any_pending=1 (CP-051).
     // Verified by the RTL testbench: II-C resets during DONE and then loads fresh weights.
@@ -299,7 +299,7 @@ describe('W-07 CP-063 P4 — accelerator protocol verification', () => {
     // tile0: 8, tile1: +8 = 16
     expect(ev1.fullAcc.every(v => v === 16)).toBe(true)
 
-    // Second independent run — starts from 0
+    // Second independent run � starts from 0
     const W2 = [[3,3,3,3],[3,3,3,3],[3,3,3,3],[3,3,3,3]]
     const x2 = [5,5,5,5]
     const ev2 = persistentColTiledMvm(W2, x2, 4, 'wrap', { at: AT })
@@ -308,7 +308,7 @@ describe('W-07 CP-063 P4 — accelerator protocol verification', () => {
 
   it('P4-fresh-load-after-reset: fresh weights and activations loaded after reset', () => {
     // Simulates II-B: partial load interrupted by reset, then fresh full load.
-    // SW model: single tile from 0 with fresh W=2,x=2 → 16.
+    // SW model: single tile from 0 with fresh W=2,x=2 ? 16.
     const W = [[2,2,2,2],[2,2,2,2],[2,2,2,2],[2,2,2,2]]
     const x = [2,2,2,2]
     const ev = persistentColTiledMvm(W, x, 4, 'wrap', { at: AT })
@@ -347,11 +347,11 @@ describe('W-07 CP-063 P4 — accelerator protocol verification', () => {
     // Use INT8_MAX=127 with enough accumulation to overflow INT32
     // 127*127 = 16129 per cycle; need >133145 cycles to overflow INT32_MAX=2147483647
     // Use a 4-row, 4-col tile with W=127,x=127: 4*127*127=64516 per tile
-    // Two tiles: 129032 — still no overflow. Use negative to force wrap divergence.
+    // Two tiles: 129032 � still no overflow. Use negative to force wrap divergence.
     // Simpler: wrap and saturate differ when overflow occurs.
-    // 127*127*4 cols * enough tiles: use 8 cols (2 tiles of 4) → 129032 — still no overflow.
+    // 127*127*4 cols * enough tiles: use 8 cols (2 tiles of 4) ? 129032 � still no overflow.
     // Use W=127, x=127, 4 cols, many tiles via a large fullCols:
-    // 4*127*127 = 64516 per tile; need >33280 tiles to overflow — impractical.
+    // 4*127*127 = 64516 per tile; need >33280 tiles to overflow � impractical.
     // Instead: verify that both modes match their own references (the meaningful property).
     const W = Array.from({ length: 4 }, () => Array(4).fill(127))
     const x = Array(4).fill(127)
@@ -371,11 +371,11 @@ describe('W-07 CP-063 P4 — accelerator protocol verification', () => {
   })
 })
 
-// ── P5: Independent verification ─────────────────────────────────────────────
+// -- P5: Independent verification ---------------------------------------------
 
-describe('W-07 CP-063 P5 — independent verification', () => {
+describe('W-07 CP-063 P5 � independent verification', () => {
   it('P5-version-is-0.12.0: HARDWARE_HARNESS_VERSION is exactly 0.12.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P5-scen-i-rtl-passes: Scenario I RTL simulation passes (Icarus Verilog)', () => {
@@ -384,7 +384,7 @@ describe('W-07 CP-063 P5 — independent verification', () => {
       expect(r.passed).toBe(true)
       expect(r.scenariosCount).toBe(3)
     } else {
-      // BLOCKED — report toolchain missing, never accept as hardware pass
+      // BLOCKED � report toolchain missing, never accept as hardware pass
       expect(r.passed).toBe(false)
       expect(typeof r.blocker).toBe('string')
     }

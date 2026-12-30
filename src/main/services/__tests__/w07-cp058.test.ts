@@ -1,15 +1,15 @@
-﻿/**
- * W-07 CP-058 — Row×Column Tiled MVM (2D tiling)
+/**
+ * W-07 CP-058 � Row�Column Tiled MVM (2D tiling)
  *
- * Partitions a large matrix (fullRows × fullCols) into 2D tiles of (tileRows × tileCols),
+ * Partitions a large matrix (fullRows � fullCols) into 2D tiles of (tileRows � tileCols),
  * runs each tile on a single persistent fixed-size accelerator, sums partial INT32
  * accumulators across column tiles within each row-band, and concatenates row-band results.
  *
- * P1 (12): Correctness — partial acc per tile, cross-tile sum, BigInt reference agreement.
- * P2 (11): Evidence integrity — W/x stored and bound, negative tamper tests.
- * P3 (10): Fixed-size accelerator — padding, completion cycle, tile layout.
+ * P1 (12): Correctness � partial acc per tile, cross-tile sum, BigInt reference agreement.
+ * P2 (11): Evidence integrity � W/x stored and bound, negative tamper tests.
+ * P3 (10): Fixed-size accelerator � padding, completion cycle, tile layout.
  * P4  (7): hardware evidence v0.8.0, reproduction in both modes.
- * P5  (5): Regression — validation errors, input freeze, version.
+ * P5  (5): Regression � validation errors, input freeze, version.
  *
  * No hardware latency, throughput, power or silicon area is claimed.
  */
@@ -67,9 +67,9 @@ function bigIntRef(W: number[][], x: number[], mode: 'wrap' | 'saturate'): numbe
   })
 }
 
-// ── P1: Correctness ───────────────────────────────────────────────────────────
+// -- P1: Correctness -----------------------------------------------------------
 
-describe('W-07 CP-058 P1 — row×col tiled MVM correctness', () => {
+describe('W-07 CP-058 P1 � row�col tiled MVM correctness', () => {
   it('P1-single-tile: 4x4 with tileRows=4 tileCols=4 is one tile, fullAcc matches BigInt', () => {
     const W = makeMatrix(4, 4, 0xC058_0100)
     const x = makeVector(4, 0xC058_0101)
@@ -81,7 +81,7 @@ describe('W-07 CP-058 P1 — row×col tiled MVM correctness', () => {
     expect(ev.fullAcc).toEqual(bigIntRef(W, x, 'wrap'))
   })
 
-  it('P1-2x2-tiles: 8x8 with tileRows=4 tileCols=4 produces 4 tiles (2 row-bands × 2 col-tiles)', () => {
+  it('P1-2x2-tiles: 8x8 with tileRows=4 tileCols=4 produces 4 tiles (2 row-bands � 2 col-tiles)', () => {
     const W = makeMatrix(8, 8, 0xC058_0102)
     const x = makeVector(8, 0xC058_0103)
     const ev = rowColTiledMvm(W, x, 4, 4, 'wrap', { at: AT })
@@ -108,7 +108,7 @@ describe('W-07 CP-058 P1 — row×col tiled MVM correctness', () => {
     for (let i = 4; i < 8; i++) expect(ev.fullAcc[i]).toBe(ref[i])
   })
 
-  it('P1-partial-acc-tile00: tile (band=0,col=0) partialAcc matches BigInt for W[0:4,0:4]·x[0:4]', () => {
+  it('P1-partial-acc-tile00: tile (band=0,col=0) partialAcc matches BigInt for W[0:4,0:4]�x[0:4]', () => {
     const W = makeMatrix(8, 8, 0xC058_0108)
     const x = makeVector(8, 0xC058_0109)
     const ev = rowColTiledMvm(W, x, 4, 4, 'wrap', { at: AT })
@@ -116,7 +116,7 @@ describe('W-07 CP-058 P1 — row×col tiled MVM correctness', () => {
     expect(t.partialAcc).toEqual(bigIntRef(W.slice(0, 4).map(r => r.slice(0, 4)), x.slice(0, 4), 'wrap'))
   })
 
-  it('P1-partial-acc-tile01: tile (band=0,col=1) partialAcc matches BigInt for W[0:4,4:8]·x[4:8]', () => {
+  it('P1-partial-acc-tile01: tile (band=0,col=1) partialAcc matches BigInt for W[0:4,4:8]�x[4:8]', () => {
     const W = makeMatrix(8, 8, 0xC058_010A)
     const x = makeVector(8, 0xC058_010B)
     const ev = rowColTiledMvm(W, x, 4, 4, 'wrap', { at: AT })
@@ -195,9 +195,9 @@ describe('W-07 CP-058 P1 — row×col tiled MVM correctness', () => {
   })
 })
 
-// ── P2: Evidence integrity ────────────────────────────────────────────────────
+// -- P2: Evidence integrity ----------------------------------------------------
 
-describe('W-07 CP-058 P2 — evidence integrity and negative tamper tests', () => {
+describe('W-07 CP-058 P2 � evidence integrity and negative tamper tests', () => {
   it('P2-W-bound-in-fingerprint: changing W produces different fingerprint', () => {
     const W = makeMatrix(8, 8, 0xC058_0200)
     const x = makeVector(8, 0xC058_0201)
@@ -324,9 +324,9 @@ describe('W-07 CP-058 P2 — evidence integrity and negative tamper tests', () =
   })
 })
 
-// ── P3: Fixed-size accelerator ────────────────────────────────────────────────
+// -- P3: Fixed-size accelerator ------------------------------------------------
 
-describe('W-07 CP-058 P3 — fixed-size accelerator, padding, tile layout', () => {
+describe('W-07 CP-058 P3 � fixed-size accelerator, padding, tile layout', () => {
   it('P3-completion-cycle: all tiles have completionCycle = tileRows+tileCols', () => {
     const W = makeMatrix(8, 8, 0xC058_0300)
     const x = makeVector(8, 0xC058_0301)
@@ -345,7 +345,7 @@ describe('W-07 CP-058 P3 — fixed-size accelerator, padding, tile layout', () =
     const W = makeMatrix(8, 8, 0xC058_0304)
     const x = makeVector(8, 0xC058_0305)
     const ev = rowColTiledMvm(W, x, 4, 4, 'wrap', { at: AT })
-    // 2 row-bands × 2 col-tiles = 4 tiles in row-major order
+    // 2 row-bands � 2 col-tiles = 4 tiles in row-major order
     expect(ev.tiles[0].rowBandIndex).toBe(0); expect(ev.tiles[0].colTileIndex).toBe(0)
     expect(ev.tiles[1].rowBandIndex).toBe(0); expect(ev.tiles[1].colTileIndex).toBe(1)
     expect(ev.tiles[2].rowBandIndex).toBe(1); expect(ev.tiles[2].colTileIndex).toBe(0)
@@ -430,11 +430,11 @@ describe('W-07 CP-058 P3 — fixed-size accelerator, padding, tile layout', () =
   })
 })
 
-// ── P4: Hardware evidence ─────────────────────────────────────────────────────
+// -- P4: Hardware evidence -----------------------------------------------------
 
-describe('W-07 CP-058 P4 — hardware evidence v0.8.0', () => {
+describe('W-07 CP-058 P4 � hardware evidence v0.8.0', () => {
   it('P4-version: HARDWARE_HARNESS_VERSION is 0.8.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P4-rc-tiled-in-hw-evidence: buildHardwareEvidence includes rowColTiledMvmEvidence', () => {
@@ -485,9 +485,9 @@ describe('W-07 CP-058 P4 — hardware evidence v0.8.0', () => {
   })
 })
 
-// ── P5: Regression ────────────────────────────────────────────────────────────
+// -- P5: Regression ------------------------------------------------------------
 
-describe('W-07 CP-058 P5 — regression', () => {
+describe('W-07 CP-058 P5 � regression', () => {
   it('P5-tileRows-gt-fullRows-throws: tileRows > fullRows throws', () => {
     const W = makeMatrix(4, 4, 0xC058_0500)
     const x = makeVector(4, 0xC058_0501)

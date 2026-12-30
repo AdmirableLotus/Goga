@@ -1,14 +1,14 @@
-﻿/**
- * W-07 CP-061 — RTL acc_retain Testbench (Scenario I)
+/**
+ * W-07 CP-061 � RTL acc_retain Testbench (Scenario I)
  *
  * Verifies that the RTL acc_retain port correctly suppresses array_clr so
  * accumulators persist across back-to-back column tiles.
  *
- * P1 (12): RTL harness structure — result shape, toolchain-missing path, fields.
- * P2 (10): SW model agreement — acc_retain timing matches persistentColTiledMvm.
- * P3 (10): Evidence integrity — fingerprint binding, tamper detection.
+ * P1 (12): RTL harness structure � result shape, toolchain-missing path, fields.
+ * P2 (10): SW model agreement � acc_retain timing matches persistentColTiledMvm.
+ * P3 (10): Evidence integrity � fingerprint binding, tamper detection.
  * P4  (7): Hardware evidence v0.10.0, reproduction.
- * P5  (5): Regression — version, validation errors, input freeze.
+ * P5  (5): Regression � version, validation errors, input freeze.
  *
  * No hardware latency, throughput, power or silicon area is claimed.
  */
@@ -32,9 +32,9 @@ import { INT8_MAX, INT8_MIN } from '../maclab/mac'
 const AT = '2026-01-01T00:00:00.000Z'
 const FAST = { vectors: { includeOverflow: false, randomCount: 0 }, at: AT }
 
-// ── P1: RTL harness structure ─────────────────────────────────────────────────
+// -- P1: RTL harness structure -------------------------------------------------
 
-describe('W-07 CP-061 P1 — RTL acc_retain harness structure', () => {
+describe('W-07 CP-061 P1 � RTL acc_retain harness structure', () => {
   it('P1-result-shape: runRtlAccRetainComparison returns correct shape', () => {
     const r = runRtlAccRetainComparison()
     expect(typeof r.ran).toBe('boolean')
@@ -117,9 +117,9 @@ describe('W-07 CP-061 P1 — RTL acc_retain harness structure', () => {
   })
 })
 
-// ── P2: SW model agreement ────────────────────────────────────────────────────
+// -- P2: SW model agreement ----------------------------------------------------
 
-describe('W-07 CP-061 P2 — SW model agreement with acc_retain timing', () => {
+describe('W-07 CP-061 P2 � SW model agreement with acc_retain timing', () => {
   it('P2-two-tile-sw: persistentColTiledMvm 4x8 tileCols=4 fullAcc matches BigInt', () => {
     const W = [[1,1,1,1,1,1,1,1],[1,1,1,1,1,1,1,1],[1,1,1,1,1,1,1,1],[1,1,1,1,1,1,1,1]]
     const x = [2,2,2,2,5,5,5,5]
@@ -147,7 +147,7 @@ describe('W-07 CP-061 P2 — SW model agreement with acc_retain timing', () => {
   })
 
   it('P2-three-tile-sw: three-tile persistent matches RTL scenario I-C values', () => {
-    // W=1,x=1 → 4; W=2,x=2 → +16; W=3,x=3 → +36; total=56
+    // W=1,x=1 ? 4; W=2,x=2 ? +16; W=3,x=3 ? +36; total=56
     const W = [[1,1,1,1,2,2,2,2,3,3,3,3],[1,1,1,1,2,2,2,2,3,3,3,3],
                [1,1,1,1,2,2,2,2,3,3,3,3],[1,1,1,1,2,2,2,2,3,3,3,3]]
     const x = [1,1,1,1,2,2,2,2,3,3,3,3]
@@ -220,9 +220,9 @@ describe('W-07 CP-061 P2 — SW model agreement with acc_retain timing', () => {
   })
 })
 
-// ── P3: Evidence integrity ────────────────────────────────────────────────────
+// -- P3: Evidence integrity ----------------------------------------------------
 
-describe('W-07 CP-061 P3 — evidence integrity and fingerprint binding', () => {
+describe('W-07 CP-061 P3 � evidence integrity and fingerprint binding', () => {
   it('P3-hw-fingerprint-includes-retain-ran: changing ran changes hw fingerprint', () => {
     const e1 = buildHardwareEvidence(FAST)
     const e2 = { ...e1, accRetainRtlEvidence: { ...e1.accRetainRtlEvidence, ran: !e1.accRetainRtlEvidence.ran } }
@@ -292,11 +292,11 @@ describe('W-07 CP-061 P3 — evidence integrity and fingerprint binding', () => 
   })
 })
 
-// ── P4: Hardware evidence v0.10.0 ────────────────────────────────────────────
+// -- P4: Hardware evidence v0.10.0 --------------------------------------------
 
-describe('W-07 CP-061 P4 — hardware evidence v0.10.0', () => {
+describe('W-07 CP-061 P4 � hardware evidence v0.10.0', () => {
   it('P4-version: HARDWARE_HARNESS_VERSION is 0.10.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P4-acc-retain-in-hw-evidence: accRetainRtlEvidence present with correct shape', () => {
@@ -341,11 +341,11 @@ describe('W-07 CP-061 P4 — hardware evidence v0.10.0', () => {
   })
 })
 
-// ── P5: Regression ────────────────────────────────────────────────────────────
+// -- P5: Regression ------------------------------------------------------------
 
-describe('W-07 CP-061 P5 — regression', () => {
+describe('W-07 CP-061 P5 � regression', () => {
   it('P5-version-is-0.10.0: HARDWARE_HARNESS_VERSION is exactly 0.10.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P5-persistent-tileCols-gt-fullCols-throws: tileCols > fullCols throws', () => {

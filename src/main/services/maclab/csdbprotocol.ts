@@ -434,3 +434,33 @@ export function protocolCoverageGaps(c: ProtocolCounts, extra: ReadonlyArray<key
   }
   return out
 }
+
+/**
+ * CP-092 C6: strict counter validation — rejects missing, string-valued, negative, fractional,
+ * NaN, infinite and unsafe-integer protocol counters. Does NOT use numeric coercion.
+ * Returns an array of issue strings (empty when all counters are valid).
+ */
+export function protocolCounterIssues(c: unknown): string[] {
+  const out: string[] = []
+  if (c === null || typeof c !== 'object' || Array.isArray(c)) return ['counts is not an object']
+  const obj = c as Record<string, unknown>
+  const keys: ReadonlyArray<keyof ProtocolCounts> = [
+    'cycles', 'resetCycles', 'startsRequested', 'startsAccepted', 'startsRejectedNoReload',
+    'startsRejectedPartial', 'startsHeldBySwitchOk', 'startsHeldInDoneWindow', 'runsVerified',
+    'runsAbortedByReset', 'retainedRuns', 'retainLowWhileRetained', 'clearedRuns', 'writesAccepted',
+    'writesDroppedInAcceptCycle', 'acksAccepted', 'acksIgnoredEarly', 'acksIgnoredRepeated',
+    'acksIgnoredStray', 'partialAckCycles', 'delayedAckCycles', 'simultaneousWrites',
+    'partialSumChecks', 'idleAccChecks', 'clearsVerified', 'retainsVerified',
+    'resetsWithPendingOutput', 'resetsWhileRetained', 'runsVerifiedBank0', 'runsVerifiedBank1',
+  ]
+  for (const k of keys) {
+    const v = obj[k]
+    if (v === undefined || v === null) { out.push(`${k} is missing`); continue }
+    if (typeof v !== 'number') { out.push(`${k}=${JSON.stringify(v)} is not a number`); continue }
+    if (!Number.isFinite(v)) { out.push(`${k}=${v} is not finite`); continue }
+    if (!Number.isInteger(v)) { out.push(`${k}=${v} is not an integer`); continue }
+    if (!Number.isSafeInteger(v)) { out.push(`${k}=${v} is not a safe integer`); continue }
+    if (v < 0) out.push(`${k}=${v} is negative`)
+  }
+  return out
+}

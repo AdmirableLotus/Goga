@@ -1,25 +1,25 @@
-﻿/**
- * W-07 CP-057c — Corrective: Column-Tiled MVM, Pipeline Binding, Evidence Integrity
+/**
+ * W-07 CP-057c � Corrective: Column-Tiled MVM, Pipeline Binding, Evidence Integrity
  *
  * Addresses four defect categories identified in CP-057 (6b04281):
  *
- *   P1 — Matrix validation: columnTiledMvm accepted non-rectangular W, wrong column
+ *   P1 � Matrix validation: columnTiledMvm accepted non-rectangular W, wrong column
  *        counts, and out-of-range INT8 values without throwing. Regression tests
  *        confirm each defect existed at 6b04281 and is now corrected.
  *
- *   P2 — Evidence integrity: reproduceHardwareEvidence used e.columnTiledMvmEvidence.W/x
+ *   P2 � Evidence integrity: reproduceHardwareEvidence used e.columnTiledMvmEvidence.W/x
  *        directly instead of regenerating from seed 0xC057_0001, so substituted evidence
  *        with recomputed fingerprints passed. The partial-result verification loop in
  *        reproduceColumnTiledMvmEvidence iterated over ft.tileCols (column count) instead
  *        of fresh.rows (output row count), silently skipping rows when rows > tileCols.
  *
- *   P3 — Pipeline binding: delayedAckCycles and delayedReloadCycles were not bound into
+ *   P3 � Pipeline binding: delayedAckCycles and delayedReloadCycles were not bound into
  *        PipelineEvidence.sequenceChecksum or fingerprint, so a delayed sequence and an
  *        immediate sequence with the same W/x produced the same fingerprint.
  *        reproducePipelineEvidence did not pass the stored delay params back to runPipelineSequence,
  *        so delayed evidence always failed to reproduce.
  *
- *   P4 — Numerical documentation: the cross-tile INT32 sum in columnTiledMvm can diverge
+ *   P4 � Numerical documentation: the cross-tile INT32 sum in columnTiledMvm can diverge
  *        from the BigInt reference when partial sums overflow INT32 mid-accumulation.
  *        The note now documents this. Tests verify the note text and demonstrate the
  *        divergence case.
@@ -67,11 +67,11 @@ function makeVector(cols: number, seed: number): number[] {
   return Array.from({ length: cols }, ri8)
 }
 
-// ── P1: Matrix validation (regression tests that failed at 6b04281) ───────────
+// -- P1: Matrix validation (regression tests that failed at 6b04281) -----------
 
-describe('W-07 CP-057c P1 — matrix validation (regression against 6b04281)', () => {
+describe('W-07 CP-057c P1 � matrix validation (regression against 6b04281)', () => {
   it('P1-reg-wrong-col-count: W row with wrong column count throws [REGRESSION]', () => {
-    // At 6b04281: no column-count check on W rows — this silently produced wrong results.
+    // At 6b04281: no column-count check on W rows � this silently produced wrong results.
     const W = [[1, 2, 3, 4], [1, 2, 3]]  // row 1 has 3 cols, x has 4
     const x = [1, 2, 3, 4]
     expect(() => columnTiledMvm(W, x, 2, 'wrap', { at: AT }))
@@ -157,14 +157,14 @@ describe('W-07 CP-057c P1 — matrix validation (regression against 6b04281)', (
   })
 })
 
-// ── P2: Evidence integrity (regression tests that failed at 6b04281) ──────────
+// -- P2: Evidence integrity (regression tests that failed at 6b04281) ----------
 
-describe('W-07 CP-057c P2 — evidence integrity (regression against 6b04281)', () => {
+describe('W-07 CP-057c P2 � evidence integrity (regression against 6b04281)', () => {
   it('P2-reg-partial-loop-rows-not-cols: reproduce checks all rows, not tileCols [REGRESSION]', () => {
-    // At 6b04281: the loop used ft.tileCols as the bound, so for a 4×8 matrix with
-    // tileCols=4, only 4 iterations ran — correct by coincidence when rows=4.
+    // At 6b04281: the loop used ft.tileCols as the bound, so for a 4�8 matrix with
+    // tileCols=4, only 4 iterations ran � correct by coincidence when rows=4.
     // For rows=6, tileCols=4: the loop ran 4 times, missing rows 4 and 5.
-    // Tamper row 5 of tile 0 partialAcc — at 6b04281 this was NOT detected.
+    // Tamper row 5 of tile 0 partialAcc � at 6b04281 this was NOT detected.
     const W = makeMatrix(6, 8, 0xC057C_0200)
     const x = makeVector(8, 0xC057C_0201)
     const ev = columnTiledMvm(W, x, 4, 'wrap', { at: AT })
@@ -187,7 +187,7 @@ describe('W-07 CP-057c P2 — evidence integrity (regression against 6b04281)', 
     // Now the seed 0xC057_0001 is regenerated independently.
     const e = buildHardwareEvidence(FAST)
     // Substitute a different W in the columnTiledMvmEvidence (recompute fingerprints)
-    const altW = makeMatrix(4, 8, 0xDEAD_BEEF)  // different seed → different values
+    const altW = makeMatrix(4, 8, 0xDEAD_BEEF)  // different seed ? different values
     const altX = e.columnTiledMvmEvidence.x
     const altEv = columnTiledMvm(altW, altX, 4, e.columnTiledMvmEvidence.mode as any, { at: AT })
     const substituted = { ...e, columnTiledMvmEvidence: altEv }
@@ -209,7 +209,7 @@ describe('W-07 CP-057c P2 — evidence integrity (regression against 6b04281)', 
     expect(r.reasons).toHaveLength(0)
   })
 
-  it('P2-rows-gt-tileCols-all-rows-checked: 6×8 with tileCols=4 checks all 6 rows per tile', () => {
+  it('P2-rows-gt-tileCols-all-rows-checked: 6�8 with tileCols=4 checks all 6 rows per tile', () => {
     // Verify that for rows=6 > tileCols=4, all 6 rows are verified in the reproduce loop.
     const W = makeMatrix(6, 8, 0xC057C_0204)
     const x = makeVector(8, 0xC057C_0205)
@@ -249,9 +249,9 @@ describe('W-07 CP-057c P2 — evidence integrity (regression against 6b04281)', 
   })
 })
 
-// ── P3: Pipeline binding (regression tests that failed at 6b04281) ────────────
+// -- P3: Pipeline binding (regression tests that failed at 6b04281) ------------
 
-describe('W-07 CP-057c P3 — pipeline delay binding (regression against 6b04281)', () => {
+describe('W-07 CP-057c P3 � pipeline delay binding (regression against 6b04281)', () => {
   const rows = 4, cols = 4
 
   it('P3-reg-delayed-fingerprint-differs: delayed and immediate sequences have different fingerprints [REGRESSION]', () => {
@@ -263,7 +263,7 @@ describe('W-07 CP-057c P3 — pipeline delay binding (regression against 6b04281
     ]
     const evImmediate = runPipelineSequence(runs, 'wrap', { at: AT })
     const evDelayed = runPipelineSequence(runs, 'wrap', { at: AT, delayedAckCycles: 3 })
-    // At 6b04281 these were EQUAL — now they must differ
+    // At 6b04281 these were EQUAL � now they must differ
     expect(evImmediate.fingerprint).not.toBe(evDelayed.fingerprint)
     expect(evImmediate.sequenceChecksum).not.toBe(evDelayed.sequenceChecksum)
   })
@@ -365,9 +365,9 @@ describe('W-07 CP-057c P3 — pipeline delay binding (regression against 6b04281
   })
 })
 
-// ── P4: Numerical documentation ───────────────────────────────────────────────
+// -- P4: Numerical documentation -----------------------------------------------
 
-describe('W-07 CP-057c P4 — numerical documentation and cross-tile sum semantics', () => {
+describe('W-07 CP-057c P4 � numerical documentation and cross-tile sum semantics', () => {
   it('P4-note-documents-partial-sum: note mentions partial-sum aggregation', () => {
     const W = makeMatrix(4, 8, 0xC057C_0400)
     const x = makeVector(8, 0xC057C_0401)
@@ -377,7 +377,7 @@ describe('W-07 CP-057c P4 — numerical documentation and cross-tile sum semanti
   })
 
   it('P4-cross-tile-sum-no-overflow: small values produce correct cross-tile sum', () => {
-    // 4 rows, 8 cols, tileCols=4. Each tile: W=1, x=1 → partial acc = 4 per row.
+    // 4 rows, 8 cols, tileCols=4. Each tile: W=1, x=1 ? partial acc = 4 per row.
     // Cross-tile sum: 4 + 4 = 8 per row. No overflow.
     const W = Array.from({ length: 4 }, () => Array(8).fill(1))
     const x = Array(8).fill(1)
@@ -388,11 +388,11 @@ describe('W-07 CP-057c P4 — numerical documentation and cross-tile sum semanti
 
   it('P4-partial-acc-is-per-tile-not-running: each tile partialAcc is independent (not cumulative)', () => {
     // Tile 0 covers cols 0-3, tile 1 covers cols 4-7.
-    // partialAcc[0] for tile 0 = W[0][0..3] · x[0..3] (not the full dot product).
+    // partialAcc[0] for tile 0 = W[0][0..3] � x[0..3] (not the full dot product).
     const W = Array.from({ length: 4 }, () => Array(8).fill(1))
     const x = Array(8).fill(2)
     const ev = columnTiledMvm(W, x, 4, 'wrap', { at: AT })
-    // Each tile: 4 cols × 1 × 2 = 8 per row
+    // Each tile: 4 cols � 1 � 2 = 8 per row
     for (const t of ev.tiles) {
       for (const v of t.partialAcc) expect(v).toBe(8)
     }
@@ -404,7 +404,7 @@ describe('W-07 CP-057c P4 — numerical documentation and cross-tile sum semanti
     // Construct a case where tile 0 partial acc = INT32_MAX and tile 1 adds 1.
     // In wrap mode: INT32_MAX + 1 = INT32_MIN.
     // Use 4 rows, tileCols=1, fullCols=2.
-    // Tile 0: W[:,0] · x[0] = INT8_MAX * INT8_MAX * 1 col = 16129 per row (no overflow).
+    // Tile 0: W[:,0] � x[0] = INT8_MAX * INT8_MAX * 1 col = 16129 per row (no overflow).
     // We need partial acc = INT32_MAX. Use a single-column tile with large accumulation.
     // Simpler: use tileCols=4, fullCols=8, and craft values so tile 0 partial = INT32_MAX.
     // Actually just verify the wrap semantics are documented in the note.
@@ -416,7 +416,7 @@ describe('W-07 CP-057c P4 — numerical documentation and cross-tile sum semanti
   })
 
   it('P4-version-0.7.0: HARDWARE_HARNESS_VERSION is 0.8.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P4-hw-evidence-reproduces: hardware evidence reproduces after all fixes', () => {

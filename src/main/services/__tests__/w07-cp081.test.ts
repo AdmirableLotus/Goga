@@ -1,11 +1,11 @@
-﻿/**
- * w07-cp081.test.ts — CP-081: CsDb gate-level simulation evidence
+/**
+ * w07-cp081.test.ts � CP-081: CsDb gate-level simulation evidence
  *
- * P1 — csDbGlEvidence structure: field presence, stub values without runSimulation.
- * P2 — Gate-level simulation execution (toolchain-gated): passes when Yosys+iverilog present.
- * P3 — csDbGlEvidence wired into HardwareEvidence: fingerprint binding.
- * P4 — Tamper detection: altering csDbGlEvidence breaks reproduce.
- * P5 — Version is 0.39.0.
+ * P1 � csDbGlEvidence structure: field presence, stub values without runSimulation.
+ * P2 � Gate-level simulation execution (toolchain-gated): passes when Yosys+iverilog present.
+ * P3 � csDbGlEvidence wired into HardwareEvidence: fingerprint binding.
+ * P4 � Tamper detection: altering csDbGlEvidence breaks reproduce.
+ * P5 � Version is 0.39.0.
  */
 
 import {
@@ -27,9 +27,9 @@ const RUNS = [
   { name: 'r1', W: [[-1, -2, -3, -4], [-5, -6, -7, -8], [-9, -10, -11, -12], [-13, -14, -15, -16]], x: [1, 1, 1, 1] },
 ]
 
-// ── P1: csDbGlEvidence structure ──────────────────────────────────────────────
+// -- P1: csDbGlEvidence structure ----------------------------------------------
 
-describe('CP-081 P1 — csDbGlEvidence structure', () => {
+describe('CP-081 P1 � csDbGlEvidence structure', () => {
   it('P1-field-present: HardwareEvidence has csDbGlEvidence field', () => {
     const e = buildHardwareEvidence(FAST)
     expect('csDbGlEvidence' in e).toBe(true)
@@ -91,9 +91,9 @@ describe('CP-081 P1 — csDbGlEvidence structure', () => {
   })
 })
 
-// ── P2: Gate-level simulation execution (toolchain-gated) ────────────────────
+// -- P2: Gate-level simulation execution (toolchain-gated) --------------------
 
-describe('CP-081 P2 — gate-level simulation execution (toolchain-gated)', () => {
+describe('CP-081 P2 � gate-level simulation execution (toolchain-gated)', () => {
   let result: ReturnType<typeof runRtlCsDbGlComparison>
 
   beforeAll(() => {
@@ -152,9 +152,9 @@ describe('CP-081 P2 — gate-level simulation execution (toolchain-gated)', () =
   })
 })
 
-// ── P3: csDbGlEvidence in HardwareEvidence ────────────────────────────────────
+// -- P3: csDbGlEvidence in HardwareEvidence ------------------------------------
 
-describe('CP-081 P3 — csDbGlEvidence in HardwareEvidence', () => {
+describe('CP-081 P3 � csDbGlEvidence in HardwareEvidence', () => {
   it('P3-fingerprint-self-consistent: recomputed fingerprint matches stored', () => {
     const e = buildHardwareEvidence(FAST)
     expect(computeHardwareFingerprint(e)).toBe(e.fingerprint)
@@ -216,9 +216,9 @@ describe('CP-081 P3 — csDbGlEvidence in HardwareEvidence', () => {
   })
 })
 
-// ── P4: Tamper detection ──────────────────────────────────────────────────────
+// -- P4: Tamper detection ------------------------------------------------------
 
-describe('CP-081 P4 — tamper detection', () => {
+describe('CP-081 P4 � tamper detection', () => {
   it('P4-fabrication-passed-true-ran-false-detected: passed=true ran=false breaks reproduce', () => {
     const e = buildHardwareEvidence(FAST)
     const tampered = { ...e, csDbGlEvidence: { ...e.csDbGlEvidence, passed: true } }
@@ -268,16 +268,16 @@ describe('CP-081 P4 — tamper detection', () => {
   })
 })
 
-// ── P5: Version is 0.39.0 ────────────────────────────────────────────────────
+// -- P5: Version is 0.39.0 ----------------------------------------------------
 
-describe('CP-081 P5 — version is 0.39.0', () => {
+describe('CP-081 P5 � version is 0.39.0', () => {
   it('P5-version-is-0.39.0: HARDWARE_HARNESS_VERSION is exactly 0.39.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.39.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.39.0')
+    expect(e.harnessVersion).toBe('0.40.0')
   })
 
   it('P5-fingerprint-self-consistent: recomputed fingerprint matches stored', () => {

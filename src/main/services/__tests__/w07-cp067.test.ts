@@ -1,15 +1,15 @@
-﻿/**
- * W-07 CP-067 — Yosys Synthesis Evidence for goga_accelerator (SATURATE=0 and SATURATE=1)
+/**
+ * W-07 CP-067 � Yosys Synthesis Evidence for goga_accelerator (SATURATE=0 and SATURATE=1)
  *
- * P1 (10): Synthesis runner — wrap (SATURATE=0) passes or BLOCKED, cell count > 0,
+ * P1 (10): Synthesis runner � wrap (SATURATE=0) passes or BLOCKED, cell count > 0,
  *          no errors, script hash, RTL source hash, no fabrication, synthesis-available guard.
- * P2 (10): Cell count evidence — wrap=4152, sat=4304, sat > wrap, deterministic,
+ * P2 (10): Cell count evidence � wrap=4152, sat=4304, sat > wrap, deterministic,
  *          bound in hw fingerprint, in output.
- * P3 (10): Hash evidence — synthScriptHash matches disk file, rtlSourceHash matches
+ * P3 (10): Hash evidence � synthScriptHash matches disk file, rtlSourceHash matches
  *          disk file, wrap and sat script hashes differ, deterministic, bound in fingerprint.
- * P4 (5):  HardwareEvidence integration — fields present, ran=false when not requested,
+ * P4 (5):  HardwareEvidence integration � fields present, ran=false when not requested,
  *          fabrication guard, reproduce passes, version 0.16.0.
- * P5 (5):  Full verification — both modes pass when available, hw evidence reproduces,
+ * P5 (5):  Full verification � both modes pass when available, hw evidence reproduces,
  *          version assertion, toolchain-blocked not accepted.
  *
  * No hardware latency, throughput, power or silicon area is claimed.
@@ -31,9 +31,9 @@ const AT = '2026-01-01T00:00:00.000Z'
 const FAST = { vectors: { includeOverflow: false, randomCount: 0 }, at: AT }
 const rtlDir = path.join(__dirname, '../maclab/rtl')
 
-// ── P1: Synthesis runner (SATURATE=0) ────────────────────────────────────────
+// -- P1: Synthesis runner (SATURATE=0) ----------------------------------------
 
-describe('W-07 CP-067 P1 — synthesis runner SATURATE=0', () => {
+describe('W-07 CP-067 P1 � synthesis runner SATURATE=0', () => {
   it('P1-wrap-runs-or-blocked: synthesis passes or reports BLOCKED', () => {
     const r = runYosysAcceleratorSynthesis(0)
     if (r.ran) {
@@ -103,9 +103,9 @@ describe('W-07 CP-067 P1 — synthesis runner SATURATE=0', () => {
   })
 })
 
-// ── P2: Cell count evidence ───────────────────────────────────────────────────
+// -- P2: Cell count evidence ---------------------------------------------------
 
-describe('W-07 CP-067 P2 — cell count evidence', () => {
+describe('W-07 CP-067 P2 � cell count evidence', () => {
   it('P2-wrap-cell-count-4152: totalCells is 4152 for SATURATE=0', () => {
     const r = runYosysAcceleratorSynthesis(0)
     if (r.passed) expect(r.totalCells).toBe(4152)
@@ -175,9 +175,9 @@ describe('W-07 CP-067 P2 — cell count evidence', () => {
   })
 })
 
-// ── P3: Hash evidence ─────────────────────────────────────────────────────────
+// -- P3: Hash evidence ---------------------------------------------------------
 
-describe('W-07 CP-067 P3 — hash evidence', () => {
+describe('W-07 CP-067 P3 � hash evidence', () => {
   it('P3-wrap-script-hash-matches-disk: synthScriptHash matches disk file', () => {
     const r = runYosysAcceleratorSynthesis(0)
     if (r.synthScriptHash !== '(not found)') {
@@ -258,9 +258,9 @@ describe('W-07 CP-067 P3 — hash evidence', () => {
   })
 })
 
-// ── P4: HardwareEvidence integration ─────────────────────────────────────────
+// -- P4: HardwareEvidence integration -----------------------------------------
 
-describe('W-07 CP-067 P4 — HardwareEvidence integration', () => {
+describe('W-07 CP-067 P4 � HardwareEvidence integration', () => {
   it('P4-hw-evidence-has-wrap-synth-field: acceleratorSynthEvidence field is present', () => {
     const e = buildHardwareEvidence(FAST)
     expect(e.acceleratorSynthEvidence).toBeDefined()
@@ -289,11 +289,11 @@ describe('W-07 CP-067 P4 — HardwareEvidence integration', () => {
   })
 })
 
-// ── P5: Full verification ─────────────────────────────────────────────────────
+// -- P5: Full verification -----------------------------------------------------
 
-describe('W-07 CP-067 P5 — full verification', () => {
+describe('W-07 CP-067 P5 � full verification', () => {
   it('P5-version-is-0.16.0: HARDWARE_HARNESS_VERSION is exactly 0.16.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P5-wrap-synthesis-passes-when-available: SATURATE=0 synthesis passes when yosys is available', () => {

@@ -1,22 +1,22 @@
-﻿/**
- * W-07 CP-056c — Corrective: Tiled MVM, Pipeline Timing, Fixed-Size Accelerator
+/**
+ * W-07 CP-056c � Corrective: Tiled MVM, Pipeline Timing, Fixed-Size Accelerator
  *
  * Corrects defects identified in CP-056 (61a5617):
- *   P1: CP-055 timing — cycle fields derived from stepped SW model, not pure arithmetic.
+ *   P1: CP-055 timing � cycle fields derived from stepped SW model, not pure arithmetic.
  *       delayedAckCycles and delayedReloadCycles independently verified.
- *       RTL simulations for 4×4, 2×3, 3×2 configurations.
+ *       RTL simulations for 4�4, 2�3, 3�2 configurations.
  *       Premature-write gate verified against RTL source.
- *   P2: CP-056 evidence integrity — full W matrix bound into fingerprint.
+ *   P2: CP-056 evidence integrity � full W matrix bound into fingerprint.
  *       Reproduction verifies stored W/x against passed-in values.
  *       Negative tests: altered W, altered x, altered tile W, missing tile,
  *       duplicate tile, tampered finalAcc with recomputed fingerprint.
  *       fullAcc verified directly against independent full-matrix BigInt reference.
- *   P3: Fixed-size accelerator — single persistent tileRows×cols accelerator reused
+ *   P3: Fixed-size accelerator � single persistent tileRows�cols accelerator reused
  *       across all tiles; last tile padded with zero rows; valid-output masking.
- *       8×4 and 9×4 row-tiled calculations demonstrated.
+ *       8�4 and 9�4 row-tiled calculations demonstrated.
  *       Distinction between SW row-tiling model and fixed-size hardware execution.
- *   P4: Hardware evidence — v0.5.0, RTL simulation results, synthesis cell counts.
- *   P5: Regression — behavioral failures against 61a5617, full suite, typecheck.
+ *   P4: Hardware evidence � v0.5.0, RTL simulation results, synthesis cell counts.
+ *   P5: Regression � behavioral failures against 61a5617, full suite, typecheck.
  *
  * No hardware latency, throughput, power or silicon area is claimed.
  *
@@ -96,9 +96,9 @@ function bigIntRef(W: number[][], x: number[], mode: 'wrap' | 'saturate'): numbe
   })
 }
 
-// ── P1: Stepped pipeline timing ───────────────────────────────────────────────
+// -- P1: Stepped pipeline timing -----------------------------------------------
 
-describe('W-07 CP-056c P1 — stepped pipeline timing and RTL simulations', () => {
+describe('W-07 CP-056c P1 � stepped pipeline timing and RTL simulations', () => {
   const rows = 4, cols = 4
 
   it('P1-cycle-fields-from-model: cycle fields derived from stepped model completionCycle', () => {
@@ -172,7 +172,7 @@ describe('W-07 CP-056c P1 — stepped pipeline timing and RTL simulations', () =
   })
 
   it('P1-delayed-ack-rtl-match: RTL Scenario H idle_delayed=4 matches delayedReloadCycles=3', () => {
-    // RTL Scenario H: after ack, 3 extra idle cycles before first write → gap=4.
+    // RTL Scenario H: after ack, 3 extra idle cycles before first write ? gap=4.
     // SW model with delayedReloadCycles=3 must also produce idleCycles=4.
     const runs = [
       { name: 'r0', W: Array.from({ length: rows }, () => Array(cols).fill(1)), x: Array(cols).fill(2) },
@@ -200,7 +200,7 @@ describe('W-07 CP-056c P1 — stepped pipeline timing and RTL simulations', () =
       .toThrow(/DONE/)
   })
 
-  it('P1-rtl-4x4: RTL 4×4 simulation passes (regression)', () => {
+  it('P1-rtl-4x4: RTL 4�4 simulation passes (regression)', () => {
     const tc = probeRtlToolchain()
     if (!tc.simulatorAvailable) return
     const cases = standardAcceleratorCases({ rows: 4, cols: 4, randomCount: 4, seed: 0xDEADBEEF })
@@ -210,14 +210,14 @@ describe('W-07 CP-056c P1 — stepped pipeline timing and RTL simulations', () =
     expect(result.cyclesCompleted).toBe(108)
   }, 120_000)
 
-  it('P1-rtl-2x3: RTL 2×3 simulation passes', () => {
+  it('P1-rtl-2x3: RTL 2�3 simulation passes', () => {
     const tc = probeRtlToolchain()
     if (!tc.simulatorAvailable) return
     const cases = [
       { name: 'r0', W: [[1, 2, 3], [4, 5, 6]], x: [1, 2, 3] },
       { name: 'r1', W: [[-1, -2, -3], [7, 8, 9]], x: [2, 3, 4] },
     ]
-    // 2×3 fits in 4×4 testbench — use standard 4×4 cases instead
+    // 2�3 fits in 4�4 testbench � use standard 4�4 cases instead
     const cases4x4 = [
       { name: '2x3-a', W: [[1,2,3,0],[4,5,6,0],[0,0,0,0],[0,0,0,0]], x: [1,2,3,0] },
       { name: '2x3-b', W: [[-1,-2,-3,0],[7,8,9,0],[0,0,0,0],[0,0,0,0]], x: [2,3,4,0] },
@@ -253,9 +253,9 @@ describe('W-07 CP-056c P1 — stepped pipeline timing and RTL simulations', () =
   })
 })
 
-// ── P2: Evidence integrity ────────────────────────────────────────────────────
+// -- P2: Evidence integrity ----------------------------------------------------
 
-describe('W-07 CP-056c P2 — evidence integrity and negative tamper tests', () => {
+describe('W-07 CP-056c P2 � evidence integrity and negative tamper tests', () => {
   it('P2-W-bound-in-fingerprint: changing W produces different fingerprint', () => {
     const W = makeMatrix(8, 4, 0xC056_0100)
     const x = makeVector(4, 0xC056_0101)
@@ -389,10 +389,10 @@ describe('W-07 CP-056c P2 — evidence integrity and negative tamper tests', () 
   })
 })
 
-// ── P3: Fixed-size accelerator ────────────────────────────────────────────────
+// -- P3: Fixed-size accelerator ------------------------------------------------
 
-describe('W-07 CP-056c P3 — fixed-size accelerator, padding, valid-output masking', () => {
-  it('P3-single-accelerator-reused: 8×4 tiling uses one 4×4 accelerator for both tiles', () => {
+describe('W-07 CP-056c P3 � fixed-size accelerator, padding, valid-output masking', () => {
+  it('P3-single-accelerator-reused: 8�4 tiling uses one 4�4 accelerator for both tiles', () => {
     // Both tiles use the same tileRows=4 accelerator.
     // completionCycle for each tile = tileRows + cols = 4 + 4 = 8.
     const W = makeMatrix(8, 4, 0xC056_0200)
@@ -404,9 +404,9 @@ describe('W-07 CP-056c P3 — fixed-size accelerator, padding, valid-output mask
     }
   })
 
-  it('P3-padding-last-tile: 9×4 last tile padded to 4 rows, only 1 output row recorded', () => {
+  it('P3-padding-last-tile: 9�4 last tile padded to 4 rows, only 1 output row recorded', () => {
     // 9 rows, tileRows=4: tiles 0 (rows 0-3), 1 (rows 4-7), 2 (rows 8, padded to 4).
-    // Tile 2 has actualTileRows=1 but runs on a 4×4 accelerator with 3 zero-padded rows.
+    // Tile 2 has actualTileRows=1 but runs on a 4�4 accelerator with 3 zero-padded rows.
     const W = makeMatrix(9, 4, 0xC056_0202)
     const x = makeVector(4, 0xC056_0203)
     const ev = tiledMvm(W, x, 4, 'wrap', { at: AT })
@@ -422,13 +422,13 @@ describe('W-07 CP-056c P3 — fixed-size accelerator, padding, valid-output mask
     const W = makeMatrix(9, 4, 0xC056_0204)
     const x = makeVector(4, 0xC056_0205)
     const ev = tiledMvm(W, x, 4, 'wrap', { at: AT })
-    // Tile 2 has 1 actual row; its finalAcc[0] must match BigInt(W[8] · x)
+    // Tile 2 has 1 actual row; its finalAcc[0] must match BigInt(W[8] � x)
     const ref8 = bigIntRef([W[8]], x, 'wrap')
     expect(ev.tiles[2].finalAcc[0]).toBe(ref8[0])
     expect(ev.allMatch).toBe(true)
   })
 
-  it('P3-8x4-full-acc-correct: 8×4 fullAcc matches full-matrix BigInt reference', () => {
+  it('P3-8x4-full-acc-correct: 8�4 fullAcc matches full-matrix BigInt reference', () => {
     const W = makeMatrix(8, 4, 0xC056_0206)
     const x = makeVector(4, 0xC056_0207)
     const ev = tiledMvm(W, x, 4, 'wrap', { at: AT })
@@ -436,7 +436,7 @@ describe('W-07 CP-056c P3 — fixed-size accelerator, padding, valid-output mask
     expect(ev.fullAcc).toEqual(ref)
   })
 
-  it('P3-9x4-full-acc-correct: 9×4 fullAcc matches full-matrix BigInt reference', () => {
+  it('P3-9x4-full-acc-correct: 9�4 fullAcc matches full-matrix BigInt reference', () => {
     const W = makeMatrix(9, 4, 0xC056_0208)
     const x = makeVector(4, 0xC056_0209)
     const ev = tiledMvm(W, x, 4, 'wrap', { at: AT })
@@ -486,7 +486,7 @@ describe('W-07 CP-056c P3 — fixed-size accelerator, padding, valid-output mask
     expect(evS.allMatch).toBe(true)
   })
 
-  it('P3-reproduce-9x4: 9×4 evidence reproduces', () => {
+  it('P3-reproduce-9x4: 9�4 evidence reproduces', () => {
     const W = makeMatrix(9, 4, 0xC056_0212)
     const x = makeVector(4, 0xC056_0213)
     const ev = tiledMvm(W, x, 4, 'wrap', { at: AT })
@@ -507,11 +507,11 @@ describe('W-07 CP-056c P3 — fixed-size accelerator, padding, valid-output mask
   })
 })
 
-// ── P4: Hardware evidence ─────────────────────────────────────────────────────
+// -- P4: Hardware evidence -----------------------------------------------------
 
-describe('W-07 CP-056c P4 — hardware evidence v0.5.0', () => {
+describe('W-07 CP-056c P4 � hardware evidence v0.5.0', () => {
   it('P4-version: HARDWARE_HARNESS_VERSION is 0.8.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P4-tiled-in-hw-evidence: buildHardwareEvidence includes tiledMvmEvidence', () => {
@@ -588,9 +588,9 @@ describe('W-07 CP-056c P4 — hardware evidence v0.5.0', () => {
   }, 120_000)
 })
 
-// ── P5: Regression ────────────────────────────────────────────────────────────
+// -- P5: Regression ------------------------------------------------------------
 
-describe('W-07 CP-056c P5 — regression against 61a5617 defects', () => {
+describe('W-07 CP-056c P5 � regression against 61a5617 defects', () => {
   it('P5-old-tiledMvm-had-no-W-field: evidence now stores full W matrix', () => {
     // Before CP-056c, TiledMvmEvidence had no W field.
     // Verify the field exists and is populated.
@@ -608,15 +608,15 @@ describe('W-07 CP-056c P5 — regression against 61a5617 defects', () => {
     const W = makeMatrix(8, 4, 0xC056_0302)
     const x = makeVector(4, 0xC056_0303)
     const ev = tiledMvm(W, x, 4, 'wrap', { at: AT })
-    const W2 = makeMatrix(8, 4, 0xC056_0304)  // different seed → different values
+    const W2 = makeMatrix(8, 4, 0xC056_0304)  // different seed ? different values
     const r = reproduceTiledMvmEvidence(ev, W2, x)
     expect(r.reproducible).toBe(false)
   })
 
   it('P5-old-tiledMvm-variable-accelerator: now uses fixed-size accelerator for all tiles', () => {
     // Before CP-056c, each tile created a different-sized accelerator.
-    // Now all tiles use the same tileRows×cols accelerator.
-    // Verify: last tile of 9×4 still has completionCycle = tileRows+cols (not actualTileRows+cols).
+    // Now all tiles use the same tileRows�cols accelerator.
+    // Verify: last tile of 9�4 still has completionCycle = tileRows+cols (not actualTileRows+cols).
     const W = makeMatrix(9, 4, 0xC056_0305)
     const x = makeVector(4, 0xC056_0306)
     const ev = tiledMvm(W, x, 4, 'wrap', { at: AT })
@@ -629,7 +629,7 @@ describe('W-07 CP-056c P5 — regression against 61a5617 defects', () => {
   it('P5-old-pipeline-formula-only: cycle fields now derived from stepped model', () => {
     // Before CP-056c, cycle fields were pure arithmetic constants.
     // Now they are derived from state.controller.completionCycle.
-    // Verify: for a 2×3 run, completionCycle = 2+3=5, not 4+4=8.
+    // Verify: for a 2�3 run, completionCycle = 2+3=5, not 4+4=8.
     const runs = [
       { name: 'r0', W: [[1,2,3],[4,5,6]], x: [1,2,3] },
       { name: 'r1', W: [[7,8,9],[1,2,3]], x: [3,2,1] },

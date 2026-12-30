@@ -55,13 +55,14 @@ import {
   countTraceEvents, verifyTraceOutput, buildOverflowPlan, runOverflowOnCycleModel, emitOverflowVectors,
   verifyOverflowOutput,
   type CsDbTracePlan, type TraceEventCounts, type OverflowPlan, type OverflowCapture, type OverflowState,
-  type ProtocolReport, type ProtocolCounts,
+  type ProtocolReport, type ProtocolCounts, protocolCoverageGaps, protocolCounterIssues,
 } from './csdbcycle'
 import { encodePreservedNetlist, decodePreservedNetlist, deriveFromNetlist, crossCheckSynthEvidence, parseYosysStat, sha256Hex, type NetlistDerivation, analyzeJsonNetlist, crossCheckJsonSynthEvidence, yosysFilesRead, JsonNetlistDerivation } from './synthevidence'
 
 export { decodePreservedNetlist, encodePreservedNetlist } from './synthevidence'
+export { protocolCoverageGaps, protocolCounterIssues } from './csdbcycle'
 
-export const HARDWARE_HARNESS_VERSION = '0.39.0'
+export const HARDWARE_HARNESS_VERSION = '0.40.0'
 
 /** CP-086 P4 / CP-088 P2: the authoritative, deep-frozen six-configuration manifest
  *  (alias of HW_REQUIRED_CONFIGS). Reproduction always uses the complete manifest. */
@@ -2106,7 +2107,7 @@ export function evaluateHardwareAcceptance(e: {
   const derive = (name: HwSectionName, res: { runs: any[]; rejectedDims: any[] }, perRun: (r: any) => string[]) => {
     const a = aggregateHwRuns(res?.runs ?? [], res?.rejectedDims ?? [], perRun)
     if (a.status !== 'PASSED') {
-      const firstBlocker = (res?.runs ?? []).find((r: any) => !r.passed)?.blocker
+      const firstBlocker = (res?.runs ?? []).find((r: any) => r && !r.passed)?.blocker
       blockers.push(`${name}: ${a.status} (${a.passedCount}/${HW_REQUIRED_KEYS.length} manifest configs passed` +
         `${a.missingConfigs.length ? `; missing ${a.missingConfigs.join(', ')}` : ''}` +
         `${firstBlocker ? `; first blocker: ${String(firstBlocker).slice(0, 200)}` : ''})`)
@@ -2143,6 +2144,25 @@ export function evaluateHardwareAcceptance(e: {
   if (e.csDbTraceGlEvidence && e.csDbTraceGlEvidence.level !== 'gl') blockers.push('csDbTraceGl: section level is not gl')
   for (const r of e.csDbTraceRtlEvidence?.runs ?? []) if (r && r.level !== 'rtl') blockers.push(`csDbTraceRtl: run ${hwConfigKey(r)} is not an RTL run`)
   for (const r of e.csDbTraceGlEvidence?.runs ?? []) if (r && r.level !== 'gl') blockers.push(`csDbTraceGl: run ${hwConfigKey(r)} is not a gate-level run`)
+  // CP-092 C3: protocol coverage gaps in any passed trace run block quick acceptance.
+  for (const [label, runs] of [
+    ['csDbTraceRtl', e.csDbTraceRtlEvidence?.runs ?? []],
+    ['csDbTraceGl', e.csDbTraceGlEvidence?.runs ?? []],
+    ['csDbTraceStressRtl', e.csDbTraceStressRtlEvidence?.runs ?? []],
+    ['csDbTraceStressGl', e.csDbTraceStressGlEvidence?.runs ?? []],
+  ] as Array<[string, TraceRunRecord[]]>) {
+    for (const r of runs) {
+      if (!r || !r.passed) continue
+      const gaps = Array.isArray(r.protocolCoverageGaps) ? r.protocolCoverageGaps : []
+      if (gaps.length > 0)
+        blockers.push(`${label}: run ${hwConfigKey(r)} has protocol coverage gaps: ${gaps.slice(0, 2).join('; ')}`)
+      // C6: reject malformed counters in passed runs
+      if (r.protocol?.counts) {
+        const ci = protocolCounterIssues(r.protocol.counts)
+        if (ci.length > 0) blockers.push(`${label}: run ${hwConfigKey(r)} has malformed protocol counters: ${ci[0]}`)
+      }
+    }
+  }
   // CP-091 P3: every section must have been produced from the same RTL sources.
   for (const x of crossSectionDependencyIssues([
     ['csDbGlSynth', e.csDbGlSynthEvidence?.runs ?? [], 'sourceHashes'],
@@ -5364,6 +5384,8 @@ export interface TraceRunRecord {
   hazards: string[]
   /** CP-090 P4: independent port-level protocol verdict on the HARDWARE trace (null until it ran). */
   protocol: ProtocolReport | null
+  /** CP-092 C1: coverage gaps derived from protocol.counts (empty array until it ran). */
+  protocolCoverageGaps: string[]
   modelEvents: TraceEventCounts
   /** Events counted from the simulator's own trace (null until it ran). */
   measuredEvents: TraceEventCounts | null
@@ -5437,6 +5459,7 @@ export function runCsDbTraceVerification(
       cyclesCompared: 0, fieldsCompared: 0, mismatchedCycles: -1, firstMismatchCycle: -1,
       captures: plan.captures.length, segments: plan.segments.map(s => s.segment), hazards: [...plan.hazards],
       protocol: null,
+      protocolCoverageGaps: [],
       modelEvents: countTraceEvents(plan.trace, plan.stimulus, probes), measuredEvents: null,
       stimulusHash: sha256Text(stim), expectedTraceDigest: traceDigest(plan, probes), rtlTraceDigest: '',
       tbSourceHash: depHashes[CSDB_TRACE_TB_FILE], depHashes,
@@ -5484,6 +5507,7 @@ export function runCsDbTraceVerification(
       }
       const log = sim.trim()
       const v = verifyTraceOutput(log, plan, probes)
+      const pcGaps = v.protocol ? protocolCoverageGaps(v.protocol.counts) : []
       runs.push({
         ...base, ran: true, passed: v.ok,
         blocker: v.ok ? null : `${level.toUpperCase()} trace does not match the SW model for ${key}: ${v.reasons.slice(0, 3).join('; ')}`,
@@ -5491,7 +5515,7 @@ export function runCsDbTraceVerification(
         cyclesCompared: v.cyclesCompared, fieldsCompared: v.fieldsCompared,
         mismatchedCycles: v.mismatchedCycles, firstMismatchCycle: v.firstMismatchCycle,
         measuredEvents: v.measuredEvents, rtlTraceDigest: v.rtlTraceDigest, tbParams: v.tbParams,
-        protocol: v.protocol, validationReasons: v.reasons, simLog: log, simLogHash: sha256Text(log),
+        protocol: v.protocol, protocolCoverageGaps: pcGaps, validationReasons: v.reasons, simLog: log, simLogHash: sha256Text(log),
       })
     } catch (err) {
       runs.push({ ...base, failureKind: 'compile-error', blocker: `trace verification could not be prepared for ${key}: ${errText(err)}` })
@@ -5537,6 +5561,22 @@ function traceRunInconsistencies(r: TraceRunRecord): string[] {
   // CP-090 P4: SW/RTL agreement is not enough — the independent protocol checker must pass too.
   if (!r.protocol || r.protocol.ok !== true || !Array.isArray(r.protocol.violations) || r.protocol.violations.length > 0)
     out.push('passed without a clean independent protocol verdict')
+  // CP-092 C6: strict counter validation — reject malformed counts before checking coverage.
+  if (r.protocol?.counts) {
+    const counterIssues = protocolCounterIssues(r.protocol.counts)
+    for (const x of counterIssues) out.push(`protocol counter: ${x}`)
+  }
+  // CP-092 C2+C7: protocolCoverageGaps must derive from protocol.counts; a passed run with
+  // non-empty gaps is inconsistent. Re-derive from the stored counts (independent of the log).
+  if (r.protocol?.counts) {
+    const derivedGaps = protocolCoverageGaps(r.protocol.counts)
+    if (JSON.stringify(r.protocolCoverageGaps ?? null) !== JSON.stringify(derivedGaps))
+      out.push('protocolCoverageGaps does not derive from protocol.counts')
+    if (derivedGaps.length > 0)
+      out.push(`passed with protocol coverage gaps: ${derivedGaps.slice(0, 3).join('; ')}`)
+  } else if (Array.isArray(r.protocolCoverageGaps) && r.protocolCoverageGaps.length > 0) {
+    out.push('protocolCoverageGaps is non-empty but protocol.counts is absent')
+  }
   if (Array.isArray(r.hazards) && r.hazards.length > 0) out.push('passed although the SW model exercised design hazards')
   if (r.rtlTraceDigest !== r.expectedTraceDigest) out.push('hardware trace digest differs from the SW model trace digest')
   if (r.mismatchedCycles !== 0 || r.cyclesCompared !== r.cyclesSimulated || !(r.cyclesSimulated > 0)) out.push('passed without comparing every cycle')
@@ -6019,7 +6059,7 @@ function reproduceOverflowSection(label: string, stored: CsDbOverflowResult | un
 function deriveDesignFindings(trace: CsDbTraceResult | undefined): HardwareAcceptance['designFindings'] {
   const kinds = new Map<string, { kind: string; configs: string[]; description: string }>()
   for (const r of trace?.runs ?? []) {
-    if (!r.passed) continue
+    if (!r || !r.passed) continue
     for (const h of r.hazards ?? []) {
       const m = /:\s*([A-Z-]+) — (.*)$/.exec(h)
       if (!m) continue

@@ -1,5 +1,5 @@
-﻿/**
- * w07-cp075.test.ts — CP-075: Parameterized RTL Testbench
+/**
+ * w07-cp075.test.ts � CP-075: Parameterized RTL Testbench
  *
  * P1 (TB_PARAMS emitted): double_buffer_vec_tb.sv emits "TB_PARAMS: rows=N cols=M saturate=K".
  * P2 (tbParams field): DoubleBufVecRtlResultV2 has tbParams string field.
@@ -39,9 +39,9 @@ function makeRuns(n: number, rows = 4, cols = 4) {
   }))
 }
 
-// ── P1: TB_PARAMS emitted ─────────────────────────────────────────────────────
+// -- P1: TB_PARAMS emitted -----------------------------------------------------
 
-describe('CP-075 P1 — RTL emits TB_PARAMS line', () => {
+describe('CP-075 P1 � RTL emits TB_PARAMS line', () => {
   let result: ReturnType<typeof runRtlDoubleBufferVectorComparisonV2>
 
   beforeAll(() => {
@@ -76,9 +76,9 @@ describe('CP-075 P1 — RTL emits TB_PARAMS line', () => {
   })
 })
 
-// ── P2: tbParams field shape ──────────────────────────────────────────────────
+// -- P2: tbParams field shape --------------------------------------------------
 
-describe('CP-075 P2 — tbParams field shape and content', () => {
+describe('CP-075 P2 � tbParams field shape and content', () => {
   it('P2-tbparams-string: tbParams is a string (possibly empty when not ran)', () => {
     const cases = standardAcceleratorCases({ rows: 4, cols: 4, randomCount: 0, seed: 0xC075_0002 })
     const r = runRtlDoubleBufferVectorComparisonV2(
@@ -113,9 +113,9 @@ describe('CP-075 P2 — tbParams field shape and content', () => {
   }, 180_000)
 })
 
-// ── P3: params match config ───────────────────────────────────────────────────
+// -- P3: params match config ---------------------------------------------------
 
-describe('CP-075 P3 — tbParams reflects tbConfig', () => {
+describe('CP-075 P3 � tbParams reflects tbConfig', () => {
   it('P3-tbconfig-rows-cols: tbConfig.rows=4 and tbConfig.cols=4 for standard cases', () => {
     const cases = standardAcceleratorCases({ rows: 4, cols: 4, randomCount: 0, seed: 0xC075_0005 })
     const r = runRtlDoubleBufferVectorComparisonV2(
@@ -166,9 +166,9 @@ describe('CP-075 P3 — tbParams reflects tbConfig', () => {
   }, 180_000)
 })
 
-// ── P4: fingerprint binding ───────────────────────────────────────────────────
+// -- P4: fingerprint binding ---------------------------------------------------
 
-describe('CP-075 P4 — fingerprint binding for tbParams', () => {
+describe('CP-075 P4 � fingerprint binding for tbParams', () => {
   it('P4-fingerprint-bound-tbparams: changing tbParams changes hw fingerprint', () => {
     const e1 = buildHardwareEvidence(FAST)
     const e2 = {
@@ -207,22 +207,22 @@ describe('CP-075 P4 — fingerprint binding for tbParams', () => {
   })
 })
 
-// ── P5: version bump ──────────────────────────────────────────────────────────
+// -- P5: version bump ----------------------------------------------------------
 
-describe('CP-075 P5 — version is 0.39.0', () => {
+describe('CP-075 P5 � version is 0.39.0', () => {
   it('P5-version-is-0.39.0: HARDWARE_HARNESS_VERSION is exactly 0.39.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.39.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.39.0')
+    expect(e.harnessVersion).toBe('0.40.0')
   })
 })
 
-// ── P6: HardwareEvidence reproduces at v0.39.0 ───────────────────────────────
+// -- P6: HardwareEvidence reproduces at v0.39.0 -------------------------------
 
-describe('CP-075 P6 — HardwareEvidence reproduces at v0.39.0', () => {
+describe('CP-075 P6 � HardwareEvidence reproduces at v0.39.0', () => {
   it('P6-hw-evidence-reproduces: reproduce passes at v0.39.0', () => {
     const e = buildHardwareEvidence(FAST)
     const r = reproduceHardwareEvidence(e)

@@ -1,5 +1,5 @@
-﻿/**
- * w07-cp071.test.ts — CP-071: TypeScript double-buffer software model
+/**
+ * w07-cp071.test.ts � CP-071: TypeScript double-buffer software model
  *
  * P1 (model shape): doubleBufferMvm returns typed evidence with required fields.
  * P2 (numerical correctness): all runs match independent BigInt reference.
@@ -25,7 +25,7 @@ import { INT8_MAX, INT8_MIN } from '../maclab/mac'
 const AT = '2026-01-01T00:00:00.000Z'
 const FAST = { vectors: { includeOverflow: false, randomCount: 0 }, at: AT }
 
-// ── helpers ───────────────────────────────────────────────────────────────────
+// -- helpers -------------------------------------------------------------------
 
 function fill2d(rows: number, cols: number, v: number): number[][] {
   return Array.from({ length: rows }, () => Array(cols).fill(v))
@@ -39,9 +39,9 @@ function makeRuns(n: number, rows = 4, cols = 4) {
   }))
 }
 
-// ── P1: model shape ───────────────────────────────────────────────────────────
+// -- P1: model shape -----------------------------------------------------------
 
-describe('CP-071 P1 — doubleBufferMvm model shape', () => {
+describe('CP-071 P1 � doubleBufferMvm model shape', () => {
   let ev: DoubleBufferMvmEvidence
 
   beforeAll(() => {
@@ -97,16 +97,16 @@ describe('CP-071 P1 — doubleBufferMvm model shape', () => {
   })
 })
 
-// ── P2: numerical correctness ─────────────────────────────────────────────────
+// -- P2: numerical correctness -------------------------------------------------
 
-describe('CP-071 P2 — numerical correctness', () => {
+describe('CP-071 P2 � numerical correctness', () => {
   it('P2-all-match: allMatch=true for standard cases', () => {
     const cases = standardAcceleratorCases({ rows: 4, cols: 4, randomCount: 4, seed: 0xDEADBEEF })
     const ev = doubleBufferMvm(cases, 'wrap', { at: AT })
     expect(ev.allMatch).toBe(true)
   })
 
-  it('P2-identity-matrix: identity W × x = x', () => {
+  it('P2-identity-matrix: identity W � x = x', () => {
     const rows = 4, cols = 4
     const W = Array.from({ length: rows }, (_, i) => Array.from({ length: cols }, (_, j) => (i === j ? 1 : 0)))
     const x = [10, 20, 30, 40]
@@ -115,7 +115,7 @@ describe('CP-071 P2 — numerical correctness', () => {
     expect(ev.steps[0].finalAcc).toEqual([10, 20, 30, 40])
   })
 
-  it('P2-all-max: INT8_MAX × INT8_MAX × cols matches reference', () => {
+  it('P2-all-max: INT8_MAX � INT8_MAX � cols matches reference', () => {
     const rows = 4, cols = 4
     const W = fill2d(rows, cols, INT8_MAX)
     const x = Array(cols).fill(INT8_MAX)
@@ -124,7 +124,7 @@ describe('CP-071 P2 — numerical correctness', () => {
     expect(ev.steps[0].finalAcc).toEqual(ev.steps[0].referenceAcc)
   })
 
-  it('P2-all-min: INT8_MIN × INT8_MIN × cols matches reference', () => {
+  it('P2-all-min: INT8_MIN � INT8_MIN � cols matches reference', () => {
     const rows = 4, cols = 4
     const W = fill2d(rows, cols, INT8_MIN)
     const x = Array(cols).fill(INT8_MIN)
@@ -146,9 +146,9 @@ describe('CP-071 P2 — numerical correctness', () => {
   })
 })
 
-// ── P3: cycle accounting ──────────────────────────────────────────────────────
+// -- P3: cycle accounting ------------------------------------------------------
 
-describe('CP-071 P3 — cycle accounting', () => {
+describe('CP-071 P3 � cycle accounting', () => {
   const rows = 4, cols = 4
   // CP-073: stepped FSM model. Run 0 loads for rows+1 cycles then switches.
   // startCycle (switchCycle) for run 0 = rows + 1 = 5.
@@ -187,9 +187,9 @@ describe('CP-071 P3 — cycle accounting', () => {
   })
 })
 
-// ── P4: parallel loading ──────────────────────────────────────────────────────
+// -- P4: parallel loading ------------------------------------------------------
 
-describe('CP-071 P4 — parallel loading evidence', () => {
+describe('CP-071 P4 � parallel loading evidence', () => {
   it('P4-run0-no-parallel: run 0 parallelLoadCycles=0', () => {
     const ev = doubleBufferMvm(makeRuns(3), 'wrap', { at: AT })
     expect(ev.steps[0].parallelLoadCycles).toBe(0)
@@ -216,9 +216,9 @@ describe('CP-071 P4 — parallel loading evidence', () => {
   })
 })
 
-// ── P5: HardwareEvidence integration ─────────────────────────────────────────
+// -- P5: HardwareEvidence integration -----------------------------------------
 
-describe('CP-071 P5 — HardwareEvidence integration', () => {
+describe('CP-071 P5 � HardwareEvidence integration', () => {
   it('P5-hw-evidence-has-field: HardwareEvidence has doubleBufSwEvidence', () => {
     const e = buildHardwareEvidence(FAST)
     expect('doubleBufSwEvidence' in e).toBe(true)
@@ -258,14 +258,14 @@ describe('CP-071 P5 — HardwareEvidence integration', () => {
 
   it('P5-hw-evidence-reproduces: buildHardwareEvidence reproduces at v0.19.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.39.0')
+    expect(e.harnessVersion).toBe('0.40.0')
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)
     expect(r.reasons).toHaveLength(0)
   })
 
   it('P5-version-is-0.19.0: HARDWARE_HARNESS_VERSION is exactly 0.19.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P5-total-cycles-bound-in-fingerprint: changing totalCycles changes hw fingerprint', () => {

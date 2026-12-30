@@ -1,27 +1,27 @@
-﻿/**
- * W-07 CP-054 — Saturation correctness and hardware evidence hardening
+/**
+ * W-07 CP-054 � Saturation correctness and hardware evidence hardening
  *
  * Changes in this checkpoint:
- *   goga_accelerator_vec_tb.sv — fixed shared loop-counter defect (check_expected/check_snap
+ *   goga_accelerator_vec_tb.sv � fixed shared loop-counter defect (check_expected/check_snap
  *     now use local cr/sr variables instead of module-level r, which was clobbered when
  *     those tasks were called inside Scenario C/D for-loops).
- *   sat_probe_tb.sv — new standalone MAC saturation probe: drives 133147+ cycles to prove
+ *   sat_probe_tb.sv � new standalone MAC saturation probe: drives 133147+ cycles to prove
  *     genuine INT32 positive and negative overflow saturation via actual Icarus Verilog.
- *   macaccelerator.ts — runMultiRunSequence: workload bound + input freeze (deep-copy).
+ *   macaccelerator.ts � runMultiRunSequence: workload bound + input freeze (deep-copy).
  *     reproduceMultiRunSequence added.
- *   hardware.ts — HARDWARE_HARNESS_VERSION bumped to 0.3.0; acceleratorMode field added
+ *   hardware.ts � HARDWARE_HARNESS_VERSION bumped to 0.3.0; acceleratorMode field added
  *     to HardwareEvidence; buildHardwareEvidence accepts acceleratorMode option;
  *     runRtlAcceleratorComparison passes SATURATE=1 compile flag when mode=saturate;
  *     reproduceHardwareEvidence uses stored acceleratorMode.
  *
- * P1 (12): Genuine RTL saturation — positive overflow, negative overflow, recovery,
+ * P1 (12): Genuine RTL saturation � positive overflow, negative overflow, recovery,
  *          sticky ovf, reset, wrap-vs-saturate divergence, disabling saturation fails.
- * P2  (9): Hardware evidence — mode binding, SATURATE RTL flag, reproduction in both modes.
- * P3  (8): Ack/buffer protection — premature ack rejection, buffer-write blocking,
+ * P2  (9): Hardware evidence � mode binding, SATURATE RTL flag, reproduction in both modes.
+ * P3  (8): Ack/buffer protection � premature ack rejection, buffer-write blocking,
  *          loop-counter fix verified, three consecutive RTL MVMs without full reset.
- * P4  (9): Multi-run verification — reproduceMultiRunSequence, workload bounds,
+ * P4  (9): Multi-run verification � reproduceMultiRunSequence, workload bounds,
  *          input immutability, tamper detection, cycle counts.
- * P5  (7): Full verification — RTL both modes, rectangular dims, synthesis both modes,
+ * P5  (7): Full verification � RTL both modes, rectangular dims, synthesis both modes,
  *          netlist hashes, regression suite.
  *
  * No hardware latency, throughput, power or silicon area is claimed.
@@ -87,9 +87,9 @@ function runSatProbe(saturate: 0 | 1): string {
   }
 }
 
-// ── P1: Genuine RTL saturation ────────────────────────────────────────────────
+// -- P1: Genuine RTL saturation ------------------------------------------------
 
-describe('W-07 CP-054 P1 — genuine RTL saturation (Icarus Verilog)', () => {
+describe('W-07 CP-054 P1 � genuine RTL saturation (Icarus Verilog)', () => {
   it('P1-src: sat_probe_tb.sv exists and references SATURATE parameter', () => {
     const src = fs.readFileSync(path.join(RTL_DIR, 'sat_probe_tb.sv'), 'utf8')
     expect(src).toMatch(/parameter\s+bit\s+SATURATE/)
@@ -203,11 +203,11 @@ describe('W-07 CP-054 P1 — genuine RTL saturation (Icarus Verilog)', () => {
   })
 })
 
-// ── P2: Hardware evidence ─────────────────────────────────────────────────────
+// -- P2: Hardware evidence -----------------------------------------------------
 
-describe('W-07 CP-054 P2 — hardware evidence mode binding', () => {
+describe('W-07 CP-054 P2 � hardware evidence mode binding', () => {
   it('P2-version: HARDWARE_HARNESS_VERSION is 0.8.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P2-wrap-mode: buildHardwareEvidence default mode=wrap, acceleratorMode=wrap', () => {
@@ -270,14 +270,14 @@ describe('W-07 CP-054 P2 — hardware evidence mode binding', () => {
   }, 600_000)
 })
 
-// ── P3: Ack/buffer protection ─────────────────────────────────────────────────
+// -- P3: Ack/buffer protection -------------------------------------------------
 
-describe('W-07 CP-054 P3 — ack/buffer protection and loop-counter fix', () => {
+describe('W-07 CP-054 P3 � ack/buffer protection and loop-counter fix', () => {
   const rows = 4, cols = 4
 
   it('P3-premature-ack: acceleratorAckRow is no-op when not in DONE', () => {
     const acc = createAccelerator(rows, cols)
-    // IDLE — no-op, same reference returned
+    // IDLE � no-op, same reference returned
     const result = acceleratorAckRow(acc, 0)
     expect(result).toBe(acc)
   })
@@ -315,7 +315,7 @@ describe('W-07 CP-054 P3 — ack/buffer protection and loop-counter fix', () => 
   it('P3-three-rtl-mvms: three consecutive RTL MVMs without full reset produce correct results', () => {
     const tc = probeRtlToolchain()
     if (!tc.simulatorAvailable) return
-    // Three distinct cases — Scenario E (back-to-back) runs twice per test_idx
+    // Three distinct cases � Scenario E (back-to-back) runs twice per test_idx
     // Use 3 different test cases so all three produce different expected values
     const cases = [
       { name: 'r1', W: Array.from({ length: rows }, () => Array(cols).fill(1)), x: Array(cols).fill(2) },
@@ -325,7 +325,7 @@ describe('W-07 CP-054 P3 — ack/buffer protection and loop-counter fix', () => 
     const result = runRtlAcceleratorComparison(cases, 'wrap', RTL_DIR)
     expect(result.ran).toBe(true)
     expect(result.passed).toBe(true)
-    // 3 tests × (rows+cols+4) = 3×12 = 36 cycles
+    // 3 tests � (rows+cols+4) = 3�12 = 36 cycles
     expect(result.cyclesCompleted).toBe(36)
   }, 60_000)
 
@@ -356,7 +356,7 @@ describe('W-07 CP-054 P3 — ack/buffer protection and loop-counter fix', () => 
       { name: '4x1', W: Array.from({ length: 4 }, (_, i) => [i + 1]), x: [2] },
       { name: '1x4', W: [[1, 2, 3, 4]], x: [1, 1, 1, 1] },
     ]
-    // These cases have different rows/cols than the testbench default — use standard 4x4
+    // These cases have different rows/cols than the testbench default � use standard 4x4
     const cases4x4 = [
       { name: 'all-ones', W: Array.from({ length: 4 }, () => Array(4).fill(1)), x: Array(4).fill(2) },
       { name: 'identity', W: Array.from({ length: 4 }, (_, i) => Array.from({ length: 4 }, (_, j) => (i === j ? 1 : 0))), x: [1, 2, 3, 4] },
@@ -364,14 +364,14 @@ describe('W-07 CP-054 P3 — ack/buffer protection and loop-counter fix', () => 
     const result = runRtlAcceleratorComparison(cases4x4, 'wrap', RTL_DIR)
     expect(result.ran).toBe(true)
     expect(result.passed).toBe(true)
-    // 2 tests × (4+4+4) = 24 cycles
+    // 2 tests � (4+4+4) = 24 cycles
     expect(result.cyclesCompleted).toBe(24)
   }, 60_000)
 })
 
-// ── P4: Multi-run verification ────────────────────────────────────────────────
+// -- P4: Multi-run verification ------------------------------------------------
 
-describe('W-07 CP-054 P4 — reproduceMultiRunSequence and workload bounds', () => {
+describe('W-07 CP-054 P4 � reproduceMultiRunSequence and workload bounds', () => {
   const rows = 4, cols = 4
 
   function makeRuns(n: number, seed: number) {
@@ -429,7 +429,7 @@ describe('W-07 CP-054 P4 — reproduceMultiRunSequence and workload bounds', () 
   })
 
   it('P4-workload-bound: runMultiRunSequence throws when aggregate steps exceed bound', () => {
-    // MAX_TOTAL_STEPS = 1_000_000; rows=8, cols=8 → 64 steps per run; need >15625 runs
+    // MAX_TOTAL_STEPS = 1_000_000; rows=8, cols=8 ? 64 steps per run; need >15625 runs
     const bigRuns = Array.from({ length: 15626 }, (_, i) => ({
       name: `r${i}`,
       W: Array.from({ length: 8 }, () => Array(8).fill(1)),
@@ -446,7 +446,7 @@ describe('W-07 CP-054 P4 — reproduceMultiRunSequence and workload bounds', () 
     const originalAcc = ev.steps[0].finalAcc[0]
     // Mutate the original W
     W[0][0] = 99
-    // Re-run with the mutated W — should produce different result
+    // Re-run with the mutated W � should produce different result
     const ev2 = runMultiRunSequence(runs, 'wrap', { at: AT })
     // The stored evidence must not have been affected by the mutation
     expect(ev.steps[0].finalAcc[0]).toBe(originalAcc)
@@ -479,10 +479,10 @@ describe('W-07 CP-054 P4 — reproduceMultiRunSequence and workload bounds', () 
   })
 })
 
-// ── P5: Full verification ─────────────────────────────────────────────────────
+// -- P5: Full verification -----------------------------------------------------
 
-describe('W-07 CP-054 P5 — full verification (RTL, synthesis, regression)', () => {
-  it('P5-rtl-wrap-9tests: wrap simulation PASS — 9 tests, 108 cycles (regression)', () => {
+describe('W-07 CP-054 P5 � full verification (RTL, synthesis, regression)', () => {
+  it('P5-rtl-wrap-9tests: wrap simulation PASS � 9 tests, 108 cycles (regression)', () => {
     const tc = probeRtlToolchain()
     if (!tc.simulatorAvailable) return
     const cases = standardAcceleratorCases({ rows: 4, cols: 4, randomCount: 4, seed: 0xDEADBEEF })
@@ -493,7 +493,7 @@ describe('W-07 CP-054 P5 — full verification (RTL, synthesis, regression)', ()
     expect(result.cyclesCompleted).toBe(108)
   }, 120_000)
 
-  it('P5-rtl-sat-9tests: saturate simulation PASS — 9 tests, 108 cycles', () => {
+  it('P5-rtl-sat-9tests: saturate simulation PASS � 9 tests, 108 cycles', () => {
     const tc = probeRtlToolchain()
     if (!tc.simulatorAvailable) return
     const cases = standardAcceleratorCases({ rows: 4, cols: 4, randomCount: 4, seed: 0xDEADBEEF })
@@ -515,7 +515,7 @@ describe('W-07 CP-054 P5 — full verification (RTL, synthesis, regression)', ()
     const rSat = runRtlAcceleratorComparison(cases, 'saturate', RTL_DIR)
     expect(rWrap.ran && rWrap.passed).toBe(true)
     expect(rSat.ran && rSat.passed).toBe(true)
-    // 2 tests × (4+4+4) = 24 cycles each
+    // 2 tests � (4+4+4) = 24 cycles each
     expect(rWrap.cyclesCompleted).toBe(24)
     expect(rSat.cyclesCompleted).toBe(24)
   }, 120_000)

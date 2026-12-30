@@ -1,18 +1,18 @@
-﻿/**
- * W-07 CP-064 — Combined 2D Tiled RTL Accelerator
+/**
+ * W-07 CP-064 � Combined 2D Tiled RTL Accelerator
  *
- * P1 (12): CP-063 acceptance gaps — async reset before next rising edge,
+ * P1 (12): CP-063 acceptance gaps � async reset before next rising edge,
  *          each PASS label exactly once, reject duplicate/unexpected/missing labels,
  *          independent scenario/hash/evidence comparison, RTL sim required before P2.
- * P2 (12): Combined 2D tiled execution — tile-dispatch controller, persistent
+ * P2 (12): Combined 2D tiled execution � tile-dispatch controller, persistent
  *          column-tile accumulation, row-band reset, zero-pad edge tiles,
  *          INT32 wrap/saturate semantics, final output after all col-tiles complete.
- * P3 (12): Independent numerical verification — BigInt arithmetic, square and
- *          rectangular matrices, uneven partitioning, 5×7 and 7×9 on 4×4 accelerator,
+ * P3 (12): Independent numerical verification � BigInt arithmetic, square and
+ *          rectangular matrices, uneven partitioning, 5�7 and 7�9 on 4�4 accelerator,
  *          negative operands, zero values, INT8 boundaries, overflow flags.
- * P4 (10): Measured hardware evidence — tile-dispatch cycles, accepted-write edges,
+ * P4 (10): Measured hardware evidence � tile-dispatch cycles, accepted-write edges,
  *          inter-tile gaps, fingerprint binding, tamper detection, reproduce.
- * P5  (6): Verification — RTL simulations, Yosys synthesis, Vitest, typechecks, build.
+ * P5  (6): Verification � RTL simulations, Yosys synthesis, Vitest, typechecks, build.
  *
  * No hardware latency, throughput, power or silicon area is claimed.
  */
@@ -38,7 +38,7 @@ import { INT8_MIN, INT8_MAX, INT32_MAX, INT32_MIN } from '../maclab/mac'
 const AT = '2026-01-01T00:00:00.000Z'
 const FAST = { vectors: { includeOverflow: false, randomCount: 0 }, at: AT }
 
-// ── helpers ───────────────────────────────────────────────────────────────────
+// -- helpers -------------------------------------------------------------------
 
 function bigIntRef2d(W: number[][], x: number[]): number[] {
   return W.map(row => {
@@ -73,9 +73,9 @@ function randVec(cols: number, seed: number): number[] {
   return Array.from({ length: cols }, () => INT8_MIN + Math.floor(r() * 256))
 }
 
-// ── P1: CP-063 acceptance gaps ────────────────────────────────────────────────
+// -- P1: CP-063 acceptance gaps ------------------------------------------------
 
-describe('W-07 CP-064 P1 — CP-063 acceptance gaps', () => {
+describe('W-07 CP-064 P1 � CP-063 acceptance gaps', () => {
   it('P1-scen-i-exactly-three-unique: Scenario I has exactly 3 unique PASS tokens', () => {
     const r = runRtlAccRetainComparison()
     if (r.ran) {
@@ -183,10 +183,10 @@ describe('W-07 CP-064 P1 — CP-063 acceptance gaps', () => {
   })
 })
 
-// ── P2: Combined 2D tiled execution ──────────────────────────────────────────
+// -- P2: Combined 2D tiled execution ------------------------------------------
 
-describe('W-07 CP-064 P2 — combined 2D tiled execution', () => {
-  it('P2-square-4x4-on-4x4: 4×4 matrix on 4×4 accelerator gives correct result', () => {
+describe('W-07 CP-064 P2 � combined 2D tiled execution', () => {
+  it('P2-square-4x4-on-4x4: 4�4 matrix on 4�4 accelerator gives correct result', () => {
     const W = [[1,2,3,4],[5,6,7,8],[1,1,1,1],[2,2,2,2]]
     const x = [1,1,1,1]
     const ev = combined2dTiledMvm(W, x, 4, 4, 'wrap', { at: AT })
@@ -196,7 +196,7 @@ describe('W-07 CP-064 P2 — combined 2D tiled execution', () => {
   })
 
   it('P2-persistent-col-tiles: column tiles accumulate persistently within row-band', () => {
-    // 4×8 on 4×4: 2 col-tiles, acc_retain between them
+    // 4�8 on 4�4: 2 col-tiles, acc_retain between them
     const W = Array.from({ length: 4 }, () => Array(8).fill(1))
     const x = Array(8).fill(2)
     const ev = combined2dTiledMvm(W, x, 4, 4, 'wrap', { at: AT })
@@ -211,7 +211,7 @@ describe('W-07 CP-064 P2 — combined 2D tiled execution', () => {
   })
 
   it('P2-row-band-reset: accumulators reset between row-bands', () => {
-    // 8×4 on 4×4: 2 row-bands, each band starts from 0
+    // 8�4 on 4�4: 2 row-bands, each band starts from 0
     const W = Array.from({ length: 8 }, () => Array(4).fill(3))
     const x = Array(4).fill(2)
     const ev = combined2dTiledMvm(W, x, 4, 4, 'wrap', { at: AT })
@@ -226,7 +226,7 @@ describe('W-07 CP-064 P2 — combined 2D tiled execution', () => {
   })
 
   it('P2-zero-pad-edge-tiles: zero-pad incomplete edge tiles', () => {
-    // 5×7 on 4×4: last row-band has 1 row (padded to 4), last col-tile has 3 cols (padded to 4)
+    // 5�7 on 4�4: last row-band has 1 row (padded to 4), last col-tile has 3 cols (padded to 4)
     const W = randMatrix(5, 7, 0xC064_0002)
     const x = randVec(7, 0xC064_0003)
     const ev = combined2dTiledMvm(W, x, 4, 4, 'wrap', { at: AT })
@@ -237,7 +237,7 @@ describe('W-07 CP-064 P2 — combined 2D tiled execution', () => {
     expect(ev.numTiles).toBe(4)
   })
 
-  it('P2-7x9-on-4x4: 7×9 matrix on 4×4 accelerator', () => {
+  it('P2-7x9-on-4x4: 7�9 matrix on 4�4 accelerator', () => {
     const W = randMatrix(7, 9, 0xC064_0004)
     const x = randVec(9, 0xC064_0005)
     const ev = combined2dTiledMvm(W, x, 4, 4, 'wrap', { at: AT })
@@ -265,7 +265,7 @@ describe('W-07 CP-064 P2 — combined 2D tiled execution', () => {
   })
 
   it('P2-final-output-after-all-col-tiles: fullAcc published only after all col-tiles complete', () => {
-    // 4×8 on 4×4: fullAcc must equal last tile accAfterTile (not intermediate)
+    // 4�8 on 4�4: fullAcc must equal last tile accAfterTile (not intermediate)
     const W = Array.from({ length: 4 }, () => Array(8).fill(2))
     const x = Array(8).fill(3)
     const ev = combined2dTiledMvm(W, x, 4, 4, 'wrap', { at: AT })
@@ -274,7 +274,7 @@ describe('W-07 CP-064 P2 — combined 2D tiled execution', () => {
     expect(ev.tiles[ev.tiles.length - 1].accAfterTile).toEqual(ev.fullAcc)
   })
 
-  it('P2-single-tile-no-persist: single tile (1×1 band) does not use persistent path', () => {
+  it('P2-single-tile-no-persist: single tile (1�1 band) does not use persistent path', () => {
     const W = [[1,2,3,4],[5,6,7,8],[1,0,1,0],[0,1,0,1]]
     const x = [1,2,3,4]
     const ev = combined2dTiledMvm(W, x, 4, 4, 'wrap', { at: AT })
@@ -313,10 +313,10 @@ describe('W-07 CP-064 P2 — combined 2D tiled execution', () => {
   })
 })
 
-// ── P3: Independent numerical verification ────────────────────────────────────
+// -- P3: Independent numerical verification ------------------------------------
 
-describe('W-07 CP-064 P3 — independent numerical verification', () => {
-  it('P3-5x7-on-4x4-bigint: 5×7 on 4×4 matches independent BigInt reference', () => {
+describe('W-07 CP-064 P3 � independent numerical verification', () => {
+  it('P3-5x7-on-4x4-bigint: 5�7 on 4�4 matches independent BigInt reference', () => {
     const W = randMatrix(5, 7, 0xC064_0010)
     const x = randVec(7, 0xC064_0011)
     const ev = combined2dTiledMvm(W, x, 4, 4, 'wrap', { at: AT })
@@ -325,7 +325,7 @@ describe('W-07 CP-064 P3 — independent numerical verification', () => {
     expect(ev.allMatch).toBe(true)
   })
 
-  it('P3-7x9-on-4x4-bigint: 7×9 on 4×4 matches independent BigInt reference', () => {
+  it('P3-7x9-on-4x4-bigint: 7�9 on 4�4 matches independent BigInt reference', () => {
     const W = randMatrix(7, 9, 0xC064_0012)
     const x = randVec(9, 0xC064_0013)
     const ev = combined2dTiledMvm(W, x, 4, 4, 'wrap', { at: AT })
@@ -334,7 +334,7 @@ describe('W-07 CP-064 P3 — independent numerical verification', () => {
     expect(ev.allMatch).toBe(true)
   })
 
-  it('P3-square-8x8-on-4x4-bigint: 8×8 on 4×4 matches independent BigInt reference', () => {
+  it('P3-square-8x8-on-4x4-bigint: 8�8 on 4�4 matches independent BigInt reference', () => {
     const W = randMatrix(8, 8, 0xC064_0014)
     const x = randVec(8, 0xC064_0015)
     const ev = combined2dTiledMvm(W, x, 4, 4, 'wrap', { at: AT })
@@ -343,7 +343,7 @@ describe('W-07 CP-064 P3 — independent numerical verification', () => {
     expect(ev.allMatch).toBe(true)
   })
 
-  it('P3-rectangular-4x8-on-4x4-bigint: 4×8 on 4×4 matches independent BigInt reference', () => {
+  it('P3-rectangular-4x8-on-4x4-bigint: 4�8 on 4�4 matches independent BigInt reference', () => {
     const W = randMatrix(4, 8, 0xC064_0016)
     const x = randVec(8, 0xC064_0017)
     const ev = combined2dTiledMvm(W, x, 4, 4, 'wrap', { at: AT })
@@ -352,7 +352,7 @@ describe('W-07 CP-064 P3 — independent numerical verification', () => {
     expect(ev.allMatch).toBe(true)
   })
 
-  it('P3-uneven-row-partition: 6×4 on 4×4 (uneven row partition)', () => {
+  it('P3-uneven-row-partition: 6�4 on 4�4 (uneven row partition)', () => {
     const W = randMatrix(6, 4, 0xC064_0018)
     const x = randVec(4, 0xC064_0019)
     const ev = combined2dTiledMvm(W, x, 4, 4, 'wrap', { at: AT })
@@ -362,7 +362,7 @@ describe('W-07 CP-064 P3 — independent numerical verification', () => {
     expect(ev.numColTiles).toBe(1)
   })
 
-  it('P3-uneven-col-partition: 4×6 on 4×4 (uneven col partition)', () => {
+  it('P3-uneven-col-partition: 4�6 on 4�4 (uneven col partition)', () => {
     const W = randMatrix(4, 6, 0xC064_001A)
     const x = randVec(6, 0xC064_001B)
     const ev = combined2dTiledMvm(W, x, 4, 4, 'wrap', { at: AT })
@@ -373,11 +373,11 @@ describe('W-07 CP-064 P3 — independent numerical verification', () => {
   })
 
   it('P3-overflow-flags-set: overflow flags set when INT32 overflows', () => {
-    // 127*127*4 = 64516 per tile — need many tiles to overflow
-    // Use large values across 8 cols (2 tiles of 4): 127*127*8 = 129032 — no overflow
+    // 127*127*4 = 64516 per tile � need many tiles to overflow
+    // Use large values across 8 cols (2 tiles of 4): 127*127*8 = 129032 � no overflow
     // Use INT8_MIN*INT8_MIN = 16384 per element, 4 elements = 65536 per tile
-    // 2 tiles: 131072 — still no overflow (INT32_MAX = 2147483647)
-    // Overflow requires ~32768 tiles — impractical. Test that non-overflow case has ovf=false.
+    // 2 tiles: 131072 � still no overflow (INT32_MAX = 2147483647)
+    // Overflow requires ~32768 tiles � impractical. Test that non-overflow case has ovf=false.
     const W = Array.from({ length: 4 }, () => Array(4).fill(1))
     const x = Array(4).fill(1)
     const ev = combined2dTiledMvm(W, x, 4, 4, 'wrap', { at: AT })
@@ -385,14 +385,14 @@ describe('W-07 CP-064 P3 — independent numerical verification', () => {
   })
 
   it('P3-reset-isolation: row-band 1 result independent of row-band 0', () => {
-    // 8×4 on 4×4: band 0 rows 0-3, band 1 rows 4-7
-    // Band 0: W=5, x=3 → 4*5*3=60; Band 1: W=2, x=7 → 4*2*7=56
+    // 8�4 on 4�4: band 0 rows 0-3, band 1 rows 4-7
+    // Band 0: W=5, x=3 ? 4*5*3=60; Band 1: W=2, x=7 ? 4*2*7=56
     const W = [
       ...Array.from({ length: 4 }, () => Array(4).fill(5)),
       ...Array.from({ length: 4 }, () => Array(4).fill(2)),
     ]
     const x = Array(4).fill(3)
-    // x is shared — band 1 uses same x but different W
+    // x is shared � band 1 uses same x but different W
     // Actually combined2dTiledMvm uses same x for all bands
     // band 0: 4*5*3=60; band 1: 4*2*3=24
     const ev = combined2dTiledMvm(W, x, 4, 4, 'wrap', { at: AT })
@@ -423,8 +423,8 @@ describe('W-07 CP-064 P3 — independent numerical verification', () => {
 
   it('P3-saturate-vs-wrap-differ-on-overflow: saturate and wrap differ when overflow occurs', () => {
     // Use a case where the exact dot product overflows INT32.
-    // 127*127*4 = 64516 per tile; need many tiles. Use 8 cols (2 tiles of 4): 129032 — no overflow.
-    // Use INT8_MIN*INT8_MIN = 16384 per element, 4 elements per tile, 2 tiles: 131072 — no overflow.
+    // 127*127*4 = 64516 per tile; need many tiles. Use 8 cols (2 tiles of 4): 129032 � no overflow.
+    // Use INT8_MIN*INT8_MIN = 16384 per element, 4 elements per tile, 2 tiles: 131072 � no overflow.
     // For a practical test: verify both modes match their own references (correct behavior).
     const W = randMatrix(4, 8, 0xC064_001E)
     const x = randVec(8, 0xC064_001F)
@@ -435,7 +435,7 @@ describe('W-07 CP-064 P3 — independent numerical verification', () => {
   })
 
   it('P3-tile-contrib-sums-to-full: tile contributions sum to full result for single row-band', () => {
-    // 4×8 on 4×4: 1 row-band, 2 col-tiles
+    // 4�8 on 4�4: 1 row-band, 2 col-tiles
     const W = randMatrix(4, 8, 0xC064_0020)
     const x = randVec(8, 0xC064_0021)
     const ev = combined2dTiledMvm(W, x, 4, 4, 'wrap', { at: AT })
@@ -444,9 +444,9 @@ describe('W-07 CP-064 P3 — independent numerical verification', () => {
   })
 })
 
-// ── P4: Measured hardware evidence ───────────────────────────────────────────
+// -- P4: Measured hardware evidence -------------------------------------------
 
-describe('W-07 CP-064 P4 — measured hardware evidence', () => {
+describe('W-07 CP-064 P4 � measured hardware evidence', () => {
   it('P4-accepted-write-cycle-tile0: tile 0 acceptedWriteCycle is 0', () => {
     const W = randMatrix(4, 4, 0xC064_0030)
     const x = randVec(4, 0xC064_0031)
@@ -538,11 +538,11 @@ describe('W-07 CP-064 P4 — measured hardware evidence', () => {
   })
 })
 
-// ── P5: Verification ──────────────────────────────────────────────────────────
+// -- P5: Verification ----------------------------------------------------------
 
-describe('W-07 CP-064 P5 — verification', () => {
+describe('W-07 CP-064 P5 � verification', () => {
   it('P5-version-is-0.13.0: HARDWARE_HARNESS_VERSION is exactly 0.13.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P5-scen-i-rtl-passes: Scenario I RTL simulation passes (Icarus Verilog)', () => {

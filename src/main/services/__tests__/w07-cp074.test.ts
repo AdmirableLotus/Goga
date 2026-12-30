@@ -1,5 +1,5 @@
-﻿/**
- * w07-cp074.test.ts — CP-074: RTL Overlap Measurement
+/**
+ * w07-cp074.test.ts � CP-074: RTL Overlap Measurement
  *
  * P1 (RTL emits OVERLAP_CYCLES): double_buffer_vec_tb.sv emits "OVERLAP_CYCLES: N" before PASS.
  * P2 (overlap > 0 for multi-run): when toolchain present and n_runs > 1, overlapCycles > 0.
@@ -39,9 +39,9 @@ function makeRuns(n: number, rows = 4, cols = 4) {
   }))
 }
 
-// ── P1: RTL emits OVERLAP_CYCLES ─────────────────────────────────────────────
+// -- P1: RTL emits OVERLAP_CYCLES ---------------------------------------------
 
-describe('CP-074 P1 — RTL emits OVERLAP_CYCLES line', () => {
+describe('CP-074 P1 � RTL emits OVERLAP_CYCLES line', () => {
   let result: ReturnType<typeof runRtlDoubleBufferVectorComparisonV2>
 
   beforeAll(() => {
@@ -77,9 +77,9 @@ describe('CP-074 P1 — RTL emits OVERLAP_CYCLES line', () => {
   })
 })
 
-// ── P2: overlap > 0 for multi-run ────────────────────────────────────────────
+// -- P2: overlap > 0 for multi-run --------------------------------------------
 
-describe('CP-074 P2 — overlap > 0 for multi-run sequences', () => {
+describe('CP-074 P2 � overlap > 0 for multi-run sequences', () => {
   it('P2-sw-overlap-positive: SW model totalParallelLoadCycles > 0 for 3+ runs', () => {
     const ev = doubleBufferMvm(makeRuns(3, 4, 4), 'wrap', { at: AT })
     expect(ev.totalParallelLoadCycles).toBeGreaterThan(0)
@@ -103,9 +103,9 @@ describe('CP-074 P2 — overlap > 0 for multi-run sequences', () => {
   }, 180_000)
 })
 
-// ── P3: SW/RTL overlap agreement ─────────────────────────────────────────────
+// -- P3: SW/RTL overlap agreement ---------------------------------------------
 
-describe('CP-074 P3 — SW model and RTL overlap agreement', () => {
+describe('CP-074 P3 � SW model and RTL overlap agreement', () => {
   it('P3-sw-overlap-formula: SW overlapCycles per step = min(cols, rows+1) for run N>0', () => {
     const rows = 4, cols = 4
     const ev = doubleBufferMvm(makeRuns(3, rows, cols), 'wrap', { at: AT })
@@ -135,9 +135,9 @@ describe('CP-074 P3 — SW model and RTL overlap agreement', () => {
   })
 })
 
-// ── P4: fingerprint binding ───────────────────────────────────────────────────
+// -- P4: fingerprint binding ---------------------------------------------------
 
-describe('CP-074 P4 — fingerprint binding for overlapCycles', () => {
+describe('CP-074 P4 � fingerprint binding for overlapCycles', () => {
   it('P4-fingerprint-bound-overlap: changing overlapCycles changes hw fingerprint', () => {
     const e1 = buildHardwareEvidence(FAST)
     const e2 = {
@@ -176,22 +176,22 @@ describe('CP-074 P4 — fingerprint binding for overlapCycles', () => {
   })
 })
 
-// ── P5: version bump ──────────────────────────────────────────────────────────
+// -- P5: version bump ----------------------------------------------------------
 
-describe('CP-074 P5 — version is 0.39.0', () => {
+describe('CP-074 P5 � version is 0.39.0', () => {
   it('P5-version-is-0.39.0: HARDWARE_HARNESS_VERSION is exactly 0.39.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.39.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.39.0')
+    expect(e.harnessVersion).toBe('0.40.0')
   })
 })
 
-// ── P6: HardwareEvidence reproduces at v0.39.0 ───────────────────────────────
+// -- P6: HardwareEvidence reproduces at v0.39.0 -------------------------------
 
-describe('CP-074 P6 — HardwareEvidence reproduces at v0.39.0', () => {
+describe('CP-074 P6 � HardwareEvidence reproduces at v0.39.0', () => {
   it('P6-hw-evidence-reproduces: reproduce passes at v0.39.0', () => {
     const e = buildHardwareEvidence(FAST)
     const r = reproduceHardwareEvidence(e)

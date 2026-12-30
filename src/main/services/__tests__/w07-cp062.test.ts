@@ -1,15 +1,15 @@
-﻿/**
- * W-07 CP-062 — RTL acc_retain Testbench (Scenario II: reset isolation)
+/**
+ * W-07 CP-062 � RTL acc_retain Testbench (Scenario II: reset isolation)
  *
  * Verifies that rst_n always overrides acc_retain (async reset wins), and that
  * acc_retain=1 held across a reset pulse still produces correct results because
  * the async reset clears accumulators to 0 before the next tile runs.
  *
- * P1 (12): RTL harness structure — result shape, toolchain-missing path, fields.
- * P2 (10): SW model agreement — reset isolation matches SW model expectations.
- * P3 (10): Evidence integrity — fingerprint binding, tamper detection.
+ * P1 (12): RTL harness structure � result shape, toolchain-missing path, fields.
+ * P2 (10): SW model agreement � reset isolation matches SW model expectations.
+ * P3 (10): Evidence integrity � fingerprint binding, tamper detection.
  * P4  (7): Hardware evidence v0.11.0, reproduction.
- * P5  (5): Regression — version, validation errors, prior evidence intact.
+ * P5  (5): Regression � version, validation errors, prior evidence intact.
  *
  * No hardware latency, throughput, power or silicon area is claimed.
  */
@@ -31,9 +31,9 @@ import {
 const AT = '2026-01-01T00:00:00.000Z'
 const FAST = { vectors: { includeOverflow: false, randomCount: 0 }, at: AT }
 
-// ── P1: RTL harness structure ─────────────────────────────────────────────────
+// -- P1: RTL harness structure -------------------------------------------------
 
-describe('W-07 CP-062 P1 — RTL acc_retain scen-II harness structure', () => {
+describe('W-07 CP-062 P1 � RTL acc_retain scen-II harness structure', () => {
   it('P1-result-shape: runRtlAccRetainScenIIComparison returns correct shape', () => {
     const r = runRtlAccRetainScenIIComparison()
     expect(typeof r.ran).toBe('boolean')
@@ -117,11 +117,11 @@ describe('W-07 CP-062 P1 — RTL acc_retain scen-II harness structure', () => {
   })
 })
 
-// ── P2: SW model agreement ────────────────────────────────────────────────────
+// -- P2: SW model agreement ----------------------------------------------------
 
-describe('W-07 CP-062 P2 — SW model agreement with reset isolation', () => {
+describe('W-07 CP-062 P2 � SW model agreement with reset isolation', () => {
   it('P2-reset-clears-acc: after reset, persistentColTiledMvm from 0 gives correct result', () => {
-    // Simulates II-A post-reset: W=1, x=1, single tile → 4 per row
+    // Simulates II-A post-reset: W=1, x=1, single tile ? 4 per row
     const W = [[1,1,1,1],[1,1,1,1],[1,1,1,1],[1,1,1,1]]
     const x = [1,1,1,1]
     const ev = persistentColTiledMvm(W, x, 4, 'wrap', { at: AT })
@@ -130,7 +130,7 @@ describe('W-07 CP-062 P2 — SW model agreement with reset isolation', () => {
   })
 
   it('P2-retain-across-reset-tile0: tile0 from 0 with acc_retain=1 gives W*x', () => {
-    // Simulates II-B tile0: W=2, x=2, single tile → 4*2*2=16 per row
+    // Simulates II-B tile0: W=2, x=2, single tile ? 4*2*2=16 per row
     const W = [[2,2,2,2],[2,2,2,2],[2,2,2,2],[2,2,2,2]]
     const x = [2,2,2,2]
     const ev = persistentColTiledMvm(W, x, 4, 'wrap', { at: AT })
@@ -138,7 +138,7 @@ describe('W-07 CP-062 P2 — SW model agreement with reset isolation', () => {
   })
 
   it('P2-retain-across-reset-two-tile: tile0+tile1 from 0 gives 16+4=20', () => {
-    // Simulates II-B: tile0 W=2,x=2 → 16; tile1 W=1,x=1 → +4 = 20
+    // Simulates II-B: tile0 W=2,x=2 ? 16; tile1 W=1,x=1 ? +4 = 20
     const W = [[2,2,2,2,1,1,1,1],[2,2,2,2,1,1,1,1],[2,2,2,2,1,1,1,1],[2,2,2,2,1,1,1,1]]
     const x = [2,2,2,2,1,1,1,1]
     const ev = persistentColTiledMvm(W, x, 4, 'wrap', { at: AT })
@@ -149,7 +149,7 @@ describe('W-07 CP-062 P2 — SW model agreement with reset isolation', () => {
   })
 
   it('P2-standalone-after-reset: acc_retain=0 after reset gives clean result', () => {
-    // Simulates II-C: W=3, x=5 → 4*3*5=60 per row
+    // Simulates II-C: W=3, x=5 ? 4*3*5=60 per row
     const W = [[3,3,3,3],[3,3,3,3],[3,3,3,3],[3,3,3,3]]
     const x = [5,5,5,5]
     const ev = persistentColTiledMvm(W, x, 4, 'wrap', { at: AT })
@@ -207,9 +207,9 @@ describe('W-07 CP-062 P2 — SW model agreement with reset isolation', () => {
   })
 })
 
-// ── P3: Evidence integrity ────────────────────────────────────────────────────
+// -- P3: Evidence integrity ----------------------------------------------------
 
-describe('W-07 CP-062 P3 — evidence integrity and fingerprint binding', () => {
+describe('W-07 CP-062 P3 � evidence integrity and fingerprint binding', () => {
   it('P3-hw-fingerprint-includes-scen-ii-ran: changing ran changes hw fingerprint', () => {
     const e1 = buildHardwareEvidence(FAST)
     const e2 = { ...e1, accRetainScenIIEvidence: { ...e1.accRetainScenIIEvidence, ran: !e1.accRetainScenIIEvidence.ran } }
@@ -277,11 +277,11 @@ describe('W-07 CP-062 P3 — evidence integrity and fingerprint binding', () => 
   })
 })
 
-// ── P4: Hardware evidence v0.11.0 ────────────────────────────────────────────
+// -- P4: Hardware evidence v0.11.0 --------------------------------------------
 
-describe('W-07 CP-062 P4 — hardware evidence v0.11.0', () => {
+describe('W-07 CP-062 P4 � hardware evidence v0.11.0', () => {
   it('P4-version: HARDWARE_HARNESS_VERSION is 0.11.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P4-scen-ii-in-hw-evidence: accRetainScenIIEvidence present with correct shape', () => {
@@ -326,11 +326,11 @@ describe('W-07 CP-062 P4 — hardware evidence v0.11.0', () => {
   })
 })
 
-// ── P5: Regression ────────────────────────────────────────────────────────────
+// -- P5: Regression ------------------------------------------------------------
 
-describe('W-07 CP-062 P5 — regression', () => {
+describe('W-07 CP-062 P5 � regression', () => {
   it('P5-version-is-0.11.0: HARDWARE_HARNESS_VERSION is exactly 0.11.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P5-persistent-tileCols-gt-fullCols-throws: tileCols > fullCols throws', () => {

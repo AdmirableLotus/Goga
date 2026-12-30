@@ -1,5 +1,5 @@
-﻿/**
- * W-07 CP-055 — Verified Back-to-Back MVM Throughput
+/**
+ * W-07 CP-055 � Verified Back-to-Back MVM Throughput
  *
  * RTL buffer-write gate: wt_wr_en_gated = wt_wr_en & ~busy_int & ~any_pending
  * The ack clears output_valid on the next clock edge, so the earliest a weight
@@ -7,11 +7,11 @@
  * Zero-gap execution is NOT claimed.  No hardware latency, throughput, power
  * or silicon area is claimed or implied.
  *
- * P1  (9): SW pipeline model — cycle accounting, 1-cycle gap, wrap+saturate.
- * P2  (9): PipelineEvidence — fingerprint, reproduction, tamper detection.
- * P3  (9): RTL Scenario H — 3 distinct MVMs, gap=1, delayed-reload gap=4, premature-write blocked.
- * P4 (12): Edge cases — partial ack, delayed reload, reset, premature write guard, rectangular.
- * P5  (7): Full verification — hardware evidence v0.4.0, regression suite.
+ * P1  (9): SW pipeline model � cycle accounting, 1-cycle gap, wrap+saturate.
+ * P2  (9): PipelineEvidence � fingerprint, reproduction, tamper detection.
+ * P3  (9): RTL Scenario H � 3 distinct MVMs, gap=1, delayed-reload gap=4, premature-write blocked.
+ * P4 (12): Edge cases � partial ack, delayed reload, reset, premature write guard, rectangular.
+ * P5  (7): Full verification � hardware evidence v0.4.0, regression suite.
  */
 
 import fs from 'fs'
@@ -63,9 +63,9 @@ function makeRuns(n: number, rows: number, cols: number, seed: number) {
   }))
 }
 
-// ── P1: SW pipeline model ─────────────────────────────────────────────────────
+// -- P1: SW pipeline model -----------------------------------------------------
 
-describe('W-07 CP-055 P1 — SW pipeline model cycle accounting', () => {
+describe('W-07 CP-055 P1 � SW pipeline model cycle accounting', () => {
   const rows = 4, cols = 4
 
   it('P1-single-run: single run has idleCycles=0, completionCycle=rows+cols+1', () => {
@@ -170,9 +170,9 @@ describe('W-07 CP-055 P1 — SW pipeline model cycle accounting', () => {
   })
 })
 
-// ── P2: PipelineEvidence fingerprint and reproduction ────────────────────────
+// -- P2: PipelineEvidence fingerprint and reproduction ------------------------
 
-describe('W-07 CP-055 P2 — PipelineEvidence fingerprint and reproduction', () => {
+describe('W-07 CP-055 P2 � PipelineEvidence fingerprint and reproduction', () => {
   const rows = 4, cols = 4
 
   it('P2-fingerprint-stable: same inputs produce same fingerprint', () => {
@@ -239,7 +239,7 @@ describe('W-07 CP-055 P2 — PipelineEvidence fingerprint and reproduction', () 
   })
 
   it('P2-hw-evidence-version: HARDWARE_HARNESS_VERSION is 0.8.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P2-hw-evidence-pipeline: buildHardwareEvidence includes pipelineEvidence', () => {
@@ -252,9 +252,9 @@ describe('W-07 CP-055 P2 — PipelineEvidence fingerprint and reproduction', () 
   })
 })
 
-// ── P3: RTL Scenario H ────────────────────────────────────────────────────────
+// -- P3: RTL Scenario H --------------------------------------------------------
 
-describe('W-07 CP-055 P3 — RTL Scenario H (Icarus Verilog)', () => {
+describe('W-07 CP-055 P3 � RTL Scenario H (Icarus Verilog)', () => {
   function runScenH(saturate: 0 | 1): string {
     const env = buildRtlEnv()
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'goga-cp055-h-'))
@@ -262,7 +262,7 @@ describe('W-07 CP-055 P3 — RTL Scenario H (Icarus Verilog)', () => {
       const outBin = path.join(tmp, 'tb.vvp')
       const vecPath = path.join(tmp, 'vec.txt')
       // Minimal 1-test vector file (1 test, 4 rows, 4 cols)
-      // Pattern: all weights=1, activations=2 → each row acc = 1*2*4 = 8
+      // Pattern: all weights=1, activations=2 ? each row acc = 1*2*4 = 8
       const rows = 4, cols = 4
       const expAcc = Array(rows).fill(1 * 2 * cols)
       const expOvf = Array(rows).fill(0)
@@ -374,9 +374,9 @@ describe('W-07 CP-055 P3 — RTL Scenario H (Icarus Verilog)', () => {
   }, 120_000)
 })
 
-// ── P4: Edge cases ────────────────────────────────────────────────────────────
+// -- P4: Edge cases ------------------------------------------------------------
 
-describe('W-07 CP-055 P4 — edge cases (partial ack, delayed ack, reset, premature write)', () => {
+describe('W-07 CP-055 P4 � edge cases (partial ack, delayed ack, reset, premature write)', () => {
   const rows = 4, cols = 4
 
   it('P4-premature-write-sw: SW model blocks write while outputValid pending', () => {
@@ -411,7 +411,7 @@ describe('W-07 CP-055 P4 — edge cases (partial ack, delayed ack, reset, premat
     acc = acceleratorLoadActivations(acc, Array(cols).fill(5))
     acc = acceleratorRun(acc)
     const snapAcc = acc.controller.arrayState.map(r => r.acc)
-    // Simulate 3 extra cycles (no-op in SW model — state is immutable)
+    // Simulate 3 extra cycles (no-op in SW model � state is immutable)
     const accAfter = acc
     for (let r = 0; r < rows; r++) {
       expect(accAfter.controller.arrayState[r].acc).toBe(snapAcc[r])
@@ -467,7 +467,7 @@ describe('W-07 CP-055 P4 — edge cases (partial ack, delayed ack, reset, premat
     expect(s1.ackCycle).toBe(s0.completionCycle + 1)
     expect(s1.firstWriteCycle).toBe(s1.ackCycle + 1)
     expect(s1.idleCycles).toBe(1)
-    // Verify delayed-reload arithmetic: 3 extra idle cycles → gap = 4
+    // Verify delayed-reload arithmetic: 3 extra idle cycles ? gap = 4
     const delayedAck = s1.ackCycle + 3
     const delayedFirstWrite = delayedAck + 1
     expect(delayedFirstWrite - s0.completionCycle - 1).toBe(4)
@@ -540,9 +540,9 @@ describe('W-07 CP-055 P4 — edge cases (partial ack, delayed ack, reset, premat
   })
 })
 
-// ── P5: Full verification ─────────────────────────────────────────────────────
+// -- P5: Full verification -----------------------------------------------------
 
-describe('W-07 CP-055 P5 — full verification (hardware evidence, synthesis, regression)', () => {
+describe('W-07 CP-055 P5 � full verification (hardware evidence, synthesis, regression)', () => {
   it('P5-hw-evidence-reproduces-wrap: buildHardwareEvidence wrap reproduces', () => {
     const e = buildHardwareEvidence(FAST)
     const r = reproduceHardwareEvidence(e)

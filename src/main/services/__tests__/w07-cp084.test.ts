@@ -1,8 +1,8 @@
-﻿/**
- * W-07 CP-084 — Corrective Hardening
+/**
+ * W-07 CP-084 � Corrective Hardening
  *
  * P1: Strict synthesis acceptance (SynthStatus enum, no vacuous allPassed=true)
- * P2: Complete 6-config matrix (4×4 wrap, 2×3 wrap, 3×2 wrap, 4×4 sat, 2×3 sat, 3×2 sat)
+ * P2: Complete 6-config matrix (4�4 wrap, 2�3 wrap, 3�2 wrap, 4�4 sat, 2�3 sat, 3�2 sat)
  *     + duplicate/invalid mode rejection
  * P3: Independent evidence binding (source hashes, script, params, tool versions, exit codes, logs)
  * P4: Fingerprint binding includes new CP-084 fields
@@ -19,15 +19,15 @@ import {
   type SynthStatus,
 } from '../maclab/hardware'
 
-// ── P5: version ──────────────────────────────────────────────────────────────
+// -- P5: version --------------------------------------------------------------
 
 describe('CP-084 P5 version', () => {
   it('HARDWARE_HARNESS_VERSION is 0.39.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 })
 
-// ── P1: SynthStatus type and allPassed fix ───────────────────────────────────
+// -- P1: SynthStatus type and allPassed fix -----------------------------------
 
 describe('CP-084 P1 SynthStatus and allPassed', () => {
   it('SynthStatus values are the four expected literals', () => {
@@ -83,7 +83,7 @@ describe('CP-084 P1 SynthStatus and allPassed', () => {
       { rows: 2, cols: 3, mode: 'wrap' },
     ])
     if (result.anyRan) {
-      // CP-088 P1: 2 of 6 manifest configs is diagnostic — never allPassed, even if both passed.
+      // CP-088 P1: 2 of 6 manifest configs is diagnostic � never allPassed, even if both passed.
       expect(result.allPassed).toBe(false)
       expect(result.aggregate.scope).toBe('diagnostic')
     } else {
@@ -92,7 +92,7 @@ describe('CP-084 P1 SynthStatus and allPassed', () => {
   })
 })
 
-// ── P2: 6-config matrix and rejection ────────────────────────────────────────
+// -- P2: 6-config matrix and rejection ----------------------------------------
 
 describe('CP-084 P2 6-config matrix and rejection', () => {
   it('accepts all 6 standard configs without rejection', () => {
@@ -173,7 +173,7 @@ describe('CP-084 P2 6-config matrix and rejection', () => {
   })
 })
 
-// ── P3: Independent evidence binding ─────────────────────────────────────────
+// -- P3: Independent evidence binding -----------------------------------------
 
 describe('CP-084 P3 independent evidence binding', () => {
   it('each run result has sourceHashes record', () => {
@@ -264,7 +264,7 @@ describe('CP-084 P3 independent evidence binding', () => {
   })
 })
 
-// ── P4: Fingerprint binding includes CP-084 fields ───────────────────────────
+// -- P4: Fingerprint binding includes CP-084 fields ---------------------------
 
 describe('CP-084 P4 fingerprint binding', () => {
   it('buildHardwareEvidence fingerprint is stable (deterministic)', () => {

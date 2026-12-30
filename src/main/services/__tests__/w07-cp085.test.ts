@@ -1,8 +1,8 @@
-﻿/**
- * W-07 CP-085 — CsDb GL Synthesis Reproduction
+/**
+ * W-07 CP-085 � CsDb GL Synthesis Reproduction
  *
- * P1: computeCsDbGlSynthFingerprint — deterministic hash over CsDbGlSynthResult
- * P2: reproduceCsDbGlSynthEvidence — re-runs synthesis and compares fingerprints
+ * P1: computeCsDbGlSynthFingerprint � deterministic hash over CsDbGlSynthResult
+ * P2: reproduceCsDbGlSynthEvidence � re-runs synthesis and compares fingerprints
  * P3: reproduceHardwareEvidence uses reproduceCsDbGlSynthEvidence (not bare fabrication guard)
  * P4: Version 0.39.0
  */
@@ -21,15 +21,15 @@ import {
 } from '../maclab/hardware'
 import { reproduceHardwareEvidence } from '../maclab/hardware'
 
-// ── P4: version ───────────────────────────────────────────────────────────────
+// -- P4: version ---------------------------------------------------------------
 
 describe('CP-085 P4 version', () => {
   it('HARDWARE_HARNESS_VERSION is 0.39.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 })
 
-// ── P1: computeCsDbGlSynthFingerprint ─────────────────────────────────────────
+// -- P1: computeCsDbGlSynthFingerprint -----------------------------------------
 
 describe('CP-085 P1 computeCsDbGlSynthFingerprint', () => {
   it('returns a non-empty string', () => {
@@ -39,7 +39,7 @@ describe('CP-085 P1 computeCsDbGlSynthFingerprint', () => {
     expect(fp.length).toBeGreaterThan(0)
   })
 
-  it('is deterministic — same result produces same fingerprint', () => {
+  it('is deterministic � same result produces same fingerprint', () => {
     const result = runRtlCsDbGlSynth([{ rows: 4, cols: 4, mode: 'wrap' }])
     expect(computeCsDbGlSynthFingerprint(result)).toBe(computeCsDbGlSynthFingerprint(result))
   })
@@ -134,7 +134,7 @@ describe('CP-085 P1 computeCsDbGlSynthFingerprint', () => {
   })
 })
 
-// ── P2: reproduceCsDbGlSynthEvidence ─────────────────────────────────────────
+// -- P2: reproduceCsDbGlSynthEvidence -----------------------------------------
 
 describe('CP-085 P2 reproduceCsDbGlSynthEvidence', () => {
   it('returns an object with reproducible, reasons, storedFingerprint, freshFingerprint', () => {
@@ -233,7 +233,7 @@ describe('CP-085 P2 reproduceCsDbGlSynthEvidence', () => {
   })
 })
 
-// ── P3: reproduceHardwareEvidence uses reproduceCsDbGlSynthEvidence ───────────
+// -- P3: reproduceHardwareEvidence uses reproduceCsDbGlSynthEvidence -----------
 
 describe('CP-085 P3 reproduceHardwareEvidence integration', () => {
   it('tampered csDbGlSynthEvidence allPassed=true anyRan=false is detected', () => {
@@ -242,7 +242,7 @@ describe('CP-085 P3 reproduceHardwareEvidence integration', () => {
       ...e,
       csDbGlSynthEvidence: { ...e.csDbGlSynthEvidence, allPassed: true, anyRan: false },
     }
-    // Recompute fingerprint so the outer fingerprint check passes — only the reproduction check catches it
+    // Recompute fingerprint so the outer fingerprint check passes � only the reproduction check catches it
     tampered.fingerprint = computeHardwareFingerprint(tampered)
     const result = reproduceHardwareEvidence(tampered)
     expect(result.reproducible).toBe(false)

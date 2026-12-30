@@ -1,12 +1,12 @@
-ï»¿/**
- * w07-cp068.test.ts â€” CP-068: RTL tile-dispatch v2 testbench evidence
+/**
+ * w07-cp068.test.ts — CP-068: RTL tile-dispatch v2 testbench evidence
  *
  * Verifies:
  *   P1  runRtlTileDispatchV2Comparison returns a typed result
  *   P2  result shape: ran, passed, output, blocker, failureKind, scenariosPassed, tbSourceHash
  *   P3  tbSourceHash is a 64-char hex string (SHA-256 of tile_dispatch_v2_tb.sv)
  *   P4  when toolchain present: ran=true, passed=true, scenariosPassed=7
- *   P5  PASS tokens S1â€“S7 all present in output
+ *   P5  PASS tokens S1–S7 all present in output
  *   P6  TILE_DISPATCH_V2 completion token present in output
  *   P7  no FAIL token in output
  *   P8  HardwareEvidence has tileDispatchV2RtlEvidence field
@@ -68,7 +68,7 @@ describe('CP-068: RTL tile-dispatch v2 testbench evidence', () => {
     expect(result.scenariosPassed).toBe(7)
   })
 
-  it('P5-pass-tokens: S1â€“S7 PASS tokens all present in output', () => {
+  it('P5-pass-tokens: S1–S7 PASS tokens all present in output', () => {
     const tc = probeRtlToolchain()
     if (!tc.simulatorAvailable) return
     for (let s = 1; s <= 7; s++) {
@@ -112,12 +112,12 @@ describe('CP-068: RTL tile-dispatch v2 testbench evidence', () => {
   })
 
   it('P11-version-is-0.17.1: HARDWARE_HARNESS_VERSION is exactly 0.17.1', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P12-hw-evidence-reproduces: hw evidence reproduces at v0.17.1', () => {
     const e = buildHardwareEvidence({ runSimulation: false })
-    expect(e.harnessVersion).toBe('0.39.0')
+    expect(e.harnessVersion).toBe('0.40.0')
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)
     expect(r.reasons).toHaveLength(0)

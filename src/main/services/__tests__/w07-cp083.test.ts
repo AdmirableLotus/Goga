@@ -1,11 +1,11 @@
-﻿/**
- * w07-cp083.test.ts — CP-083: CsDb gate-level synthesis cell-count evidence
+/**
+ * w07-cp083.test.ts � CP-083: CsDb gate-level synthesis cell-count evidence
  *
- * P1 — csDbGlSynthEvidence structure: field presence, stub values without runSimulation.
- * P2 — GL synth execution (toolchain-gated): passes when Yosys present.
- * P3 — csDbGlSynthEvidence wired into HardwareEvidence: fingerprint binding.
- * P4 — Tamper detection: altering csDbGlSynthEvidence breaks reproduce.
- * P5 — Version is 0.39.0.
+ * P1 � csDbGlSynthEvidence structure: field presence, stub values without runSimulation.
+ * P2 � GL synth execution (toolchain-gated): passes when Yosys present.
+ * P3 � csDbGlSynthEvidence wired into HardwareEvidence: fingerprint binding.
+ * P4 � Tamper detection: altering csDbGlSynthEvidence breaks reproduce.
+ * P5 � Version is 0.39.0.
  */
 
 import {
@@ -29,9 +29,9 @@ const CONFIGS = [
   { rows: 4, cols: 4, mode: 'saturate' as const },
 ]
 
-// ── P1: csDbGlSynthEvidence structure ─────────────────────────────────────────
+// -- P1: csDbGlSynthEvidence structure -----------------------------------------
 
-describe('CP-083 P1 — csDbGlSynthEvidence structure', () => {
+describe('CP-083 P1 � csDbGlSynthEvidence structure', () => {
   it('P1-field-present: HardwareEvidence has csDbGlSynthEvidence field', () => {
     const e = buildHardwareEvidence(FAST)
     expect('csDbGlSynthEvidence' in e).toBe(true)
@@ -72,9 +72,9 @@ describe('CP-083 P1 — csDbGlSynthEvidence structure', () => {
   })
 })
 
-// ── P2: GL synth execution (toolchain-gated) ──────────────────────────────────
+// -- P2: GL synth execution (toolchain-gated) ----------------------------------
 
-describe('CP-083 P2 — GL synth execution (toolchain-gated)', () => {
+describe('CP-083 P2 � GL synth execution (toolchain-gated)', () => {
   let result: ReturnType<typeof runRtlCsDbGlSynth>
 
   beforeAll(() => {
@@ -99,7 +99,7 @@ describe('CP-083 P2 — GL synth execution (toolchain-gated)', () => {
     const tc = probeRtlToolchain()
     if (!tc.synthesisAvailable) return
     expect(result.anyRan).toBe(true)
-    // CP-088 P1: a partial collection of the manifest is diagnostic only — allPassed=false.
+    // CP-088 P1: a partial collection of the manifest is diagnostic only � allPassed=false.
     expect(result.allPassed).toBe(false)
     expect(result.aggregate.scope).toBe('diagnostic')
     expect(result.aggregate.passedCount).toBe(result.runs.length)
@@ -162,9 +162,9 @@ describe('CP-083 P2 — GL synth execution (toolchain-gated)', () => {
   })
 })
 
-// ── P3: csDbGlSynthEvidence in HardwareEvidence ───────────────────────────────
+// -- P3: csDbGlSynthEvidence in HardwareEvidence -------------------------------
 
-describe('CP-083 P3 — csDbGlSynthEvidence in HardwareEvidence', () => {
+describe('CP-083 P3 � csDbGlSynthEvidence in HardwareEvidence', () => {
   it('P3-fingerprint-self-consistent: recomputed fingerprint matches stored', () => {
     const e = buildHardwareEvidence(FAST)
     expect(computeHardwareFingerprint(e)).toBe(e.fingerprint)
@@ -211,9 +211,9 @@ describe('CP-083 P3 — csDbGlSynthEvidence in HardwareEvidence', () => {
   })
 })
 
-// ── P4: Tamper detection ──────────────────────────────────────────────────────
+// -- P4: Tamper detection ------------------------------------------------------
 
-describe('CP-083 P4 — tamper detection', () => {
+describe('CP-083 P4 � tamper detection', () => {
   it('P4-fabrication-passed-true-ran-false-detected: passed=true ran=false in a run breaks reproduce', () => {
     const e = buildHardwareEvidence(FAST)
     const fakeRun = { rows: 4, cols: 4, mode: 'wrap' as const, ran: false, passed: true, totalCells: 0, glNetlistHash: '', checkPassed: false, blocker: null, failureKind: null }
@@ -269,16 +269,16 @@ describe('CP-083 P4 — tamper detection', () => {
   })
 })
 
-// ── P5: Version is 0.39.0 ────────────────────────────────────────────────────
+// -- P5: Version is 0.39.0 ----------------------------------------------------
 
-describe('CP-083 P5 — version is 0.39.0', () => {
+describe('CP-083 P5 � version is 0.39.0', () => {
   it('P5-version-is-0.39.0: HARDWARE_HARNESS_VERSION is exactly 0.39.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.39.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.39.0')
+    expect(e.harnessVersion).toBe('0.40.0')
   })
 
   it('P5-fingerprint-self-consistent: recomputed fingerprint matches stored', () => {

@@ -29,7 +29,7 @@
 import crypto from 'crypto'
 import { checkCsDbProtocol, PROTOCOL_REQUIRED_COVERAGE, protocolCoverageGaps, type ProtocolReport, type ProtocolCounts } from './csdbprotocol'
 
-export { checkCsDbProtocol, PROTOCOL_REQUIRED_COVERAGE, protocolCoverageGaps } from './csdbprotocol'
+export { checkCsDbProtocol, PROTOCOL_REQUIRED_COVERAGE, PROTOCOL_MIN_COVERAGE, protocolCoverageGaps, protocolCounterIssues } from './csdbprotocol'
 export type { ProtocolReport, ProtocolCounts, ProtocolInput, ProtocolPost } from './csdbprotocol'
 
 export const CSDB_CYCLE_MODEL_VERSION = 'cp091-1'

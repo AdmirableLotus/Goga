@@ -1,11 +1,11 @@
-﻿/**
- * w07-cp077.test.ts — CP-077: CsDbEvidence wired into HardwareEvidence
+/**
+ * w07-cp077.test.ts � CP-077: CsDbEvidence wired into HardwareEvidence
  *
- * P1 — csDbEvidence present and correct in HardwareEvidence.
- * P2 — Fingerprint binding: csDbEvidence fields change the hw fingerprint.
- * P3 — Reproduce: csDbEvidence reproduces independently.
- * P4 — Tamper detection: altering csDbEvidence breaks reproduce.
- * P5 — Version is 0.39.0.
+ * P1 � csDbEvidence present and correct in HardwareEvidence.
+ * P2 � Fingerprint binding: csDbEvidence fields change the hw fingerprint.
+ * P3 � Reproduce: csDbEvidence reproduces independently.
+ * P4 � Tamper detection: altering csDbEvidence breaks reproduce.
+ * P5 � Version is 0.39.0.
  */
 
 import {
@@ -36,9 +36,9 @@ function makeRuns(n: number, rows = 4, cols = 4) {
   }))
 }
 
-// ── P1: csDbEvidence present and correct ─────────────────────────────────────
+// -- P1: csDbEvidence present and correct -------------------------------------
 
-describe('CP-077 P1 — csDbEvidence in HardwareEvidence', () => {
+describe('CP-077 P1 � csDbEvidence in HardwareEvidence', () => {
   it('P1-field-present: HardwareEvidence has csDbEvidence field', () => {
     const e = buildHardwareEvidence(FAST)
     expect('csDbEvidence' in e).toBe(true)
@@ -100,9 +100,9 @@ describe('CP-077 P1 — csDbEvidence in HardwareEvidence', () => {
   })
 })
 
-// ── P2: Fingerprint binding ───────────────────────────────────────────────────
+// -- P2: Fingerprint binding ---------------------------------------------------
 
-describe('CP-077 P2 — fingerprint binding', () => {
+describe('CP-077 P2 � fingerprint binding', () => {
   it('P2-fingerprint-self-consistent: recomputed fingerprint matches stored', () => {
     const e = buildHardwareEvidence(FAST)
     expect(computeHardwareFingerprint(e)).toBe(e.fingerprint)
@@ -153,9 +153,9 @@ describe('CP-077 P2 — fingerprint binding', () => {
   })
 })
 
-// ── P3: Reproduce ─────────────────────────────────────────────────────────────
+// -- P3: Reproduce -------------------------------------------------------------
 
-describe('CP-077 P3 — reproduce', () => {
+describe('CP-077 P3 � reproduce', () => {
   it('P3-hw-evidence-reproduces: reproduceHardwareEvidence passes at v0.39.0', () => {
     const e = buildHardwareEvidence(FAST)
     const r = reproduceHardwareEvidence(e)
@@ -196,9 +196,9 @@ describe('CP-077 P3 — reproduce', () => {
   })
 })
 
-// ── P4: Tamper detection ──────────────────────────────────────────────────────
+// -- P4: Tamper detection ------------------------------------------------------
 
-describe('CP-077 P4 — tamper detection', () => {
+describe('CP-077 P4 � tamper detection', () => {
   it('P4-tamper-finalAcc-detected: altering csDbEvidence finalAcc breaks hw reproduce', () => {
     const e = buildHardwareEvidence(FAST)
     const tampered = {
@@ -288,16 +288,16 @@ describe('CP-077 P4 — tamper detection', () => {
   })
 })
 
-// ── P5: Version ───────────────────────────────────────────────────────────────
+// -- P5: Version ---------------------------------------------------------------
 
-describe('CP-077 P5 — version is 0.39.0', () => {
+describe('CP-077 P5 � version is 0.39.0', () => {
   it('P5-version-is-0.39.0: HARDWARE_HARNESS_VERSION is exactly 0.39.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.39.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.39.0')
+    expect(e.harnessVersion).toBe('0.40.0')
   })
 
   it('P5-fingerprint-self-consistent: recomputed fingerprint matches stored', () => {

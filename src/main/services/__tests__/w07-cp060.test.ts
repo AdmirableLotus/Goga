@@ -1,14 +1,14 @@
-﻿/**
- * W-07 CP-060 — Row×Column Persistent Tiled MVM
+/**
+ * W-07 CP-060 � Row�Column Persistent Tiled MVM
  *
  * Column tiles within each row-band accumulate persistently (no SW summation).
  * Row-bands reset between them. Combines CP-058 (2D tiling) + CP-059 (persistent acc).
  *
- * P1 (12): Correctness — accAfterTile, tileContrib, fullAcc matches BigInt.
- * P2 (10): Evidence integrity — W/x bound, tamper detection.
- * P3 (10): Fixed-size accelerator — padding, overflow, sticky flags, reset isolation.
+ * P1 (12): Correctness � accAfterTile, tileContrib, fullAcc matches BigInt.
+ * P2 (10): Evidence integrity � W/x bound, tamper detection.
+ * P3 (10): Fixed-size accelerator � padding, overflow, sticky flags, reset isolation.
  * P4  (7): Hardware evidence v0.9.0, reproduction in both modes.
- * P5  (5): Regression — validation errors, input freeze, version.
+ * P5  (5): Regression � validation errors, input freeze, version.
  *
  * No hardware latency, throughput, power or silicon area is claimed.
  */
@@ -66,9 +66,9 @@ function bigIntRef(W: number[][], x: number[], mode: 'wrap' | 'saturate'): numbe
   })
 }
 
-// ── P1: Correctness ───────────────────────────────────────────────────────────
+// -- P1: Correctness -----------------------------------------------------------
 
-describe('W-07 CP-060 P1 — row×col persistent MVM correctness', () => {
+describe('W-07 CP-060 P1 � row�col persistent MVM correctness', () => {
   it('P1-single-tile: 4x4 tileRows=4 tileCols=4 is one tile, fullAcc matches BigInt', () => {
     const W = makeMatrix(4, 4, 0xC060_0100)
     const x = makeVector(4, 0xC060_0101)
@@ -91,7 +91,7 @@ describe('W-07 CP-060 P1 — row×col persistent MVM correctness', () => {
     expect(ev.fullAcc).toEqual(bigIntRef(W, x, 'wrap'))
   })
 
-  it('P1-band0-acc-after-col0: accAfterTile of band0/col0 equals partial BigInt W[0:4,0:4]·x[0:4]', () => {
+  it('P1-band0-acc-after-col0: accAfterTile of band0/col0 equals partial BigInt W[0:4,0:4]�x[0:4]', () => {
     const W = makeMatrix(8, 8, 0xC060_0104)
     const x = makeVector(8, 0xC060_0105)
     const ev = rowColPersistentMvm(W, x, 4, 4, 'wrap', { at: AT })
@@ -176,7 +176,7 @@ describe('W-07 CP-060 P1 — row×col persistent MVM correctness', () => {
     const W = makeMatrix(8, 8, 0xC060_0116)
     const x = makeVector(8, 0xC060_0117)
     const ev = rowColPersistentMvm(W, x, 4, 4, 'wrap', { at: AT })
-    // band1/col0 accAfterTile should equal partial BigInt for W[4:8,0:4]·x[0:4] only
+    // band1/col0 accAfterTile should equal partial BigInt for W[4:8,0:4]�x[0:4] only
     const t = ev.tiles.find(t => t.rowBandIndex === 1 && t.colTileIndex === 0)!
     expect(t.accAfterTile).toEqual(bigIntRef(W.slice(4, 8).map(r => r.slice(0, 4)), x.slice(0, 4), 'wrap'))
   })
@@ -193,9 +193,9 @@ describe('W-07 CP-060 P1 — row×col persistent MVM correctness', () => {
   })
 })
 
-// ── P2: Evidence integrity ────────────────────────────────────────────────────
+// -- P2: Evidence integrity ----------------------------------------------------
 
-describe('W-07 CP-060 P2 — evidence integrity and tamper detection', () => {
+describe('W-07 CP-060 P2 � evidence integrity and tamper detection', () => {
   it('P2-W-bound-in-fingerprint: changing W produces different fingerprint', () => {
     const W = makeMatrix(8, 8, 0xC060_0200)
     const x = makeVector(8, 0xC060_0201)
@@ -305,9 +305,9 @@ describe('W-07 CP-060 P2 — evidence integrity and tamper detection', () => {
   })
 })
 
-// ── P3: Fixed-size accelerator, overflow, padding, reset isolation ────────────
+// -- P3: Fixed-size accelerator, overflow, padding, reset isolation ------------
 
-describe('W-07 CP-060 P3 — overflow, padding, reset isolation', () => {
+describe('W-07 CP-060 P3 � overflow, padding, reset isolation', () => {
   it('P3-completion-cycle: all tiles have completionCycle = tileRows+tileCols', () => {
     const W = makeMatrix(8, 8, 0xC060_0300)
     const x = makeVector(8, 0xC060_0301)
@@ -410,11 +410,11 @@ describe('W-07 CP-060 P3 — overflow, padding, reset isolation', () => {
   })
 })
 
-// ── P4: Hardware evidence v0.9.0 ─────────────────────────────────────────────
+// -- P4: Hardware evidence v0.9.0 ---------------------------------------------
 
-describe('W-07 CP-060 P4 — hardware evidence v0.9.0', () => {
+describe('W-07 CP-060 P4 � hardware evidence v0.9.0', () => {
   it('P4-version: HARDWARE_HARNESS_VERSION is 0.9.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P4-rc-persistent-in-hw-evidence: buildHardwareEvidence includes rowColPersistentMvmEvidence', () => {
@@ -465,9 +465,9 @@ describe('W-07 CP-060 P4 — hardware evidence v0.9.0', () => {
   })
 })
 
-// ── P5: Regression ────────────────────────────────────────────────────────────
+// -- P5: Regression ------------------------------------------------------------
 
-describe('W-07 CP-060 P5 — regression', () => {
+describe('W-07 CP-060 P5 � regression', () => {
   it('P5-tileRows-gt-fullRows-throws: tileRows > fullRows throws', () => {
     const W = makeMatrix(4, 4, 0xC060_0500)
     const x = makeVector(4, 0xC060_0501)

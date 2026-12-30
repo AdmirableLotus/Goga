@@ -1,14 +1,14 @@
-﻿/**
- * W-07 CP-065 — RTL Tile-Dispatch Controller
+/**
+ * W-07 CP-065 � RTL Tile-Dispatch Controller
  *
- * P1 (10): Production runner hardening — unexpected-label rejection in both
+ * P1 (10): Production runner hardening � unexpected-label rejection in both
  *          runners, strict PASS-label validation, fabrication guards.
- * P2 (10): RTL tile-dispatch simulation — TC-A through TC-F, persistent
+ * P2 (10): RTL tile-dispatch simulation � TC-A through TC-F, persistent
  *          accumulation, row-band reset, zero-pad, cycle measurements.
- * P3 (10): Independent BigInt verification — 5×7, 7×9, 8×8, 4×8, 8×4 on 4×4.
- * P4  (8): Measured cycle evidence — free-running counter, accepted-write,
+ * P3 (10): Independent BigInt verification � 5�7, 7�9, 8�8, 4�8, 8�4 on 4�4.
+ * P4  (8): Measured cycle evidence � free-running counter, accepted-write,
  *          tile-start, tile-done, inter-tile gap, fingerprint binding.
- * P5  (7): Full verification — RTL sims, Yosys synthesis, Vitest, tsc, build.
+ * P5  (7): Full verification � RTL sims, Yosys synthesis, Vitest, tsc, build.
  *
  * No hardware latency, throughput, power or silicon area is claimed.
  */
@@ -71,9 +71,9 @@ function randVec(cols: number, seed: number): number[] {
   return Array.from({ length: cols }, () => INT8_MIN + Math.floor(r() * 256))
 }
 
-// ── P1: Production runner hardening ──────────────────────────────────────────
+// -- P1: Production runner hardening ------------------------------------------
 
-describe('W-07 CP-065 P1 — production runner hardening', () => {
+describe('W-07 CP-065 P1 � production runner hardening', () => {
   it('P1-scen-i-rejects-unexpected-labels: runner rejects unexpected PASS I-* tokens', () => {
     // The runner now checks each token against the allowed set {I-A, I-B, I-C}.
     // We verify the runner's logic by checking that a fabricated output with
@@ -170,9 +170,9 @@ describe('W-07 CP-065 P1 — production runner hardening', () => {
   })
 })
 
-// ── P2: RTL tile-dispatch simulation ─────────────────────────────────────────
+// -- P2: RTL tile-dispatch simulation -----------------------------------------
 
-describe('W-07 CP-065 P2 — RTL tile-dispatch simulation', () => {
+describe('W-07 CP-065 P2 � RTL tile-dispatch simulation', () => {
   it('P2-tile-dispatch-runs-or-blocked: tile-dispatch sim passes or reports BLOCKED', () => {
     const r = runRtlTileDispatchComparison()
     if (r.ran) {
@@ -234,9 +234,9 @@ describe('W-07 CP-065 P2 — RTL tile-dispatch simulation', () => {
   })
 })
 
-// ── P3: Independent BigInt verification ──────────────────────────────────────
+// -- P3: Independent BigInt verification --------------------------------------
 
-describe('W-07 CP-065 P3 — independent BigInt verification', () => {
+describe('W-07 CP-065 P3 � independent BigInt verification', () => {
   it('P3-4x4-bigint: 4x4 on 4x4 matches BigInt reference', () => {
     const W = Array.from({ length: 4 }, () => Array(4).fill(1))
     const x = Array(4).fill(1)
@@ -344,9 +344,9 @@ describe('W-07 CP-065 P3 — independent BigInt verification', () => {
   })
 })
 
-// ── P4: Measured cycle evidence ───────────────────────────────────────────────
+// -- P4: Measured cycle evidence -----------------------------------------------
 
-describe('W-07 CP-065 P4 — measured cycle evidence', () => {
+describe('W-07 CP-065 P4 � measured cycle evidence', () => {
   it('P4-tile0-accepted-write-is-0: tile 0 acceptedWriteCycle is 0', () => {
     const W = randMatrix(4, 4, 0xC065_0020)
     const x = randVec(4, 0xC065_0021)
@@ -420,11 +420,11 @@ describe('W-07 CP-065 P4 — measured cycle evidence', () => {
   })
 })
 
-// ── P5: Full verification ─────────────────────────────────────────────────────
+// -- P5: Full verification -----------------------------------------------------
 
-describe('W-07 CP-065 P5 — full verification', () => {
+describe('W-07 CP-065 P5 � full verification', () => {
   it('P5-version-is-0.14.0: HARDWARE_HARNESS_VERSION is exactly 0.14.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P5-scen-i-rtl-passes: Scenario I RTL simulation passes', () => {

@@ -1,15 +1,15 @@
-﻿/**
- * W-07 CP-057 — Column-Tiled MVM
+/**
+ * W-07 CP-057 � Column-Tiled MVM
  *
  * Partitions a wide matrix (rows x fullCols) into column-tiles of tileCols columns each,
  * runs each tile on a single persistent fixed-size accelerator, and sums partial INT32
  * accumulators across tiles to produce the full result.
  *
- * P1 (12): Correctness — partial acc per tile, cross-tile sum, BigInt reference agreement.
- * P2 (12): Evidence integrity — W/x stored and bound, negative tamper tests.
- * P3 (11): Fixed-size accelerator — padding, completion cycle, single accelerator reuse.
+ * P1 (12): Correctness � partial acc per tile, cross-tile sum, BigInt reference agreement.
+ * P2 (12): Evidence integrity � W/x stored and bound, negative tamper tests.
+ * P3 (11): Fixed-size accelerator � padding, completion cycle, single accelerator reuse.
  * P4  (7): Hardware evidence v0.6.0, reproduction in both modes.
- * P5  (5): Regression — behavioral failures, full suite, typecheck.
+ * P5  (5): Regression � behavioral failures, full suite, typecheck.
  *
  * No hardware latency, throughput, power or silicon area is claimed.
  */
@@ -67,9 +67,9 @@ function bigIntRef(W: number[][], x: number[], mode: 'wrap' | 'saturate'): numbe
   })
 }
 
-// ── P1: Correctness ───────────────────────────────────────────────────────────
+// -- P1: Correctness -----------------------------------------------------------
 
-describe('W-07 CP-057 P1 — column-tiled MVM correctness', () => {
+describe('W-07 CP-057 P1 � column-tiled MVM correctness', () => {
   it('P1-single-tile-exact: 4x4 with tileCols=4 is one tile, fullAcc matches BigInt', () => {
     const W = makeMatrix(4, 4, 0xC057_0100)
     const x = makeVector(4, 0xC057_0101)
@@ -185,9 +185,9 @@ describe('W-07 CP-057 P1 — column-tiled MVM correctness', () => {
   })
 })
 
-// ── P2: Evidence integrity ────────────────────────────────────────────────────
+// -- P2: Evidence integrity ----------------------------------------------------
 
-describe('W-07 CP-057 P2 — evidence integrity and negative tamper tests', () => {
+describe('W-07 CP-057 P2 � evidence integrity and negative tamper tests', () => {
   it('P2-W-bound-in-fingerprint: changing W produces different fingerprint', () => {
     const W = makeMatrix(4, 8, 0xC057_0200)
     const x = makeVector(8, 0xC057_0201)
@@ -314,9 +314,9 @@ describe('W-07 CP-057 P2 — evidence integrity and negative tamper tests', () =
   })
 })
 
-// ── P3: Fixed-size accelerator ────────────────────────────────────────────────
+// -- P3: Fixed-size accelerator ------------------------------------------------
 
-describe('W-07 CP-057 P3 — fixed-size accelerator, padding, completion cycle', () => {
+describe('W-07 CP-057 P3 � fixed-size accelerator, padding, completion cycle', () => {
   it('P3-single-accelerator-reused: 4x8 uses one 4x4 accelerator for both tiles', () => {
     // Both tiles use the same tileCols=4 accelerator.
     // completionCycle for each tile = rows + tileCols = 4 + 4 = 8.
@@ -346,7 +346,7 @@ describe('W-07 CP-057 P3 — fixed-size accelerator, padding, completion cycle',
     const W = makeMatrix(4, 6, 0xC057_0304)
     const x = makeVector(6, 0xC057_0305)
     const ev = columnTiledMvm(W, x, 4, 'wrap', { at: AT })
-    // Tile 1 covers cols 4-5; its partialAcc must match BigInt(W[:,4:6] · x[4:6])
+    // Tile 1 covers cols 4-5; its partialAcc must match BigInt(W[:,4:6] � x[4:6])
     const W1 = W.map(row => row.slice(4, 6))
     const x1 = x.slice(4, 6)
     expect(ev.tiles[1].partialAcc).toEqual(bigIntRef(W1, x1, 'wrap'))
@@ -424,11 +424,11 @@ describe('W-07 CP-057 P3 — fixed-size accelerator, padding, completion cycle',
   })
 })
 
-// ── P4: Hardware evidence ─────────────────────────────────────────────────────
+// -- P4: Hardware evidence -----------------------------------------------------
 
-describe('W-07 CP-057 P4 — hardware evidence v0.6.0', () => {
+describe('W-07 CP-057 P4 � hardware evidence v0.6.0', () => {
   it('P4-version: HARDWARE_HARNESS_VERSION is 0.8.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P4-col-tiled-in-hw-evidence: buildHardwareEvidence includes columnTiledMvmEvidence', () => {
@@ -459,7 +459,7 @@ describe('W-07 CP-057 P4 — hardware evidence v0.6.0', () => {
   it('P4-col-tiled-in-fingerprint: changing columnTiledMvmEvidence changes hw fingerprint', () => {
     const e1 = buildHardwareEvidence(FAST)
     const e2 = buildHardwareEvidence({ ...FAST, acceleratorMode: 'saturate' })
-    // Different mode → different columnTiledMvmEvidence → different fingerprint
+    // Different mode ? different columnTiledMvmEvidence ? different fingerprint
     expect(e1.fingerprint).not.toBe(e2.fingerprint)
   })
 
@@ -478,9 +478,9 @@ describe('W-07 CP-057 P4 — hardware evidence v0.6.0', () => {
   })
 })
 
-// ── P5: Regression ────────────────────────────────────────────────────────────
+// -- P5: Regression ------------------------------------------------------------
 
-describe('W-07 CP-057 P5 — regression', () => {
+describe('W-07 CP-057 P5 � regression', () => {
   it('P5-tileCols-gt-fullCols-throws: tileCols > fullCols throws', () => {
     const W = makeMatrix(4, 4, 0xC057_0500)
     const x = makeVector(4, 0xC057_0501)
@@ -506,7 +506,7 @@ describe('W-07 CP-057 P5 — regression', () => {
   })
 
   it('P5-version-0.7.0: HARDWARE_HARNESS_VERSION is 0.8.0 (regression from 0.5.0)', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
     expect(HARDWARE_HARNESS_VERSION).not.toBe('0.5.0')
   })
 

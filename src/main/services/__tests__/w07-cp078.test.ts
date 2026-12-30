@@ -1,11 +1,11 @@
-﻿/**
- * w07-cp078.test.ts — CP-078: CsDb vector file format and RTL comparison
+/**
+ * w07-cp078.test.ts � CP-078: CsDb vector file format and RTL comparison
  *
- * P1 — emitCsDbVectorFile / parseCsDbVectorFile: format correctness and validation.
- * P2 — runRtlCsDbVectorComparison: RTL comparison (toolchain-gated).
- * P3 — csDbVecRtlEvidence wired into HardwareEvidence: field presence and fingerprint binding.
- * P4 — Tamper detection: altering csDbVecRtlEvidence breaks reproduce.
- * P5 — Version is 0.39.0.
+ * P1 � emitCsDbVectorFile / parseCsDbVectorFile: format correctness and validation.
+ * P2 � runRtlCsDbVectorComparison: RTL comparison (toolchain-gated).
+ * P3 � csDbVecRtlEvidence wired into HardwareEvidence: field presence and fingerprint binding.
+ * P4 � Tamper detection: altering csDbVecRtlEvidence breaks reproduce.
+ * P5 � Version is 0.39.0.
  */
 
 import crypto from 'crypto'
@@ -38,9 +38,9 @@ function makeRuns(n: number, rows = 4, cols = 4) {
   }))
 }
 
-// ── P1: emitCsDbVectorFile / parseCsDbVectorFile ──────────────────────────────
+// -- P1: emitCsDbVectorFile / parseCsDbVectorFile ------------------------------
 
-describe('CP-078 P1 — emitCsDbVectorFile / parseCsDbVectorFile', () => {
+describe('CP-078 P1 � emitCsDbVectorFile / parseCsDbVectorFile', () => {
   it('P1-emit-returns-string: emitCsDbVectorFile returns a non-empty string', () => {
     const text = emitCsDbVectorFile(makeRuns(3))
     expect(typeof text).toBe('string')
@@ -141,9 +141,9 @@ describe('CP-078 P1 — emitCsDbVectorFile / parseCsDbVectorFile', () => {
   })
 })
 
-// ── P2: runRtlCsDbVectorComparison ────────────────────────────────────────────
+// -- P2: runRtlCsDbVectorComparison --------------------------------------------
 
-describe('CP-078 P2 — runRtlCsDbVectorComparison', () => {
+describe('CP-078 P2 � runRtlCsDbVectorComparison', () => {
   let result: ReturnType<typeof runRtlCsDbVectorComparison>
 
   beforeAll(() => {
@@ -212,9 +212,9 @@ describe('CP-078 P2 — runRtlCsDbVectorComparison', () => {
   })
 })
 
-// ── P3: csDbVecRtlEvidence in HardwareEvidence ────────────────────────────────
+// -- P3: csDbVecRtlEvidence in HardwareEvidence --------------------------------
 
-describe('CP-078 P3 — csDbVecRtlEvidence in HardwareEvidence', () => {
+describe('CP-078 P3 � csDbVecRtlEvidence in HardwareEvidence', () => {
   it('P3-field-present: HardwareEvidence has csDbVecRtlEvidence field', () => {
     const e = buildHardwareEvidence(FAST)
     expect('csDbVecRtlEvidence' in e).toBe(true)
@@ -283,9 +283,9 @@ describe('CP-078 P3 — csDbVecRtlEvidence in HardwareEvidence', () => {
   })
 })
 
-// ── P4: Tamper detection ──────────────────────────────────────────────────────
+// -- P4: Tamper detection ------------------------------------------------------
 
-describe('CP-078 P4 — tamper detection', () => {
+describe('CP-078 P4 � tamper detection', () => {
   it('P4-fabrication-passed-true-ran-false-detected: passed=true ran=false breaks reproduce', () => {
     const e = buildHardwareEvidence(FAST)
     const tampered = {
@@ -341,16 +341,16 @@ describe('CP-078 P4 — tamper detection', () => {
   })
 })
 
-// ── P5: Version is 0.39.0 ────────────────────────────────────────────────────
+// -- P5: Version is 0.39.0 ----------------------------------------------------
 
-describe('CP-078 P5 — version is 0.39.0', () => {
+describe('CP-078 P5 � version is 0.39.0', () => {
   it('P5-version-is-0.39.0: HARDWARE_HARNESS_VERSION is exactly 0.39.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.39.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.39.0')
+    expect(e.harnessVersion).toBe('0.40.0')
   })
 
   it('P5-fingerprint-self-consistent: recomputed fingerprint matches stored', () => {

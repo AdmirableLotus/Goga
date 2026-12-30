@@ -1,5 +1,5 @@
-﻿/**
- * w07-cp073.test.ts — CP-073: Corrective Engineering Checkpoint
+/**
+ * w07-cp073.test.ts � CP-073: Corrective Engineering Checkpoint
  *
  * P1 (stepped bank FSMs): doubleBufferMvm uses clock-stepped bank states, not arithmetic timing.
  * P2 (input/config hashes): each step carries inputHash and configHash.
@@ -42,9 +42,9 @@ function makeRuns(n: number, rows = 4, cols = 4) {
   }))
 }
 
-// ── P1: stepped bank FSMs ─────────────────────────────────────────────────────
+// -- P1: stepped bank FSMs -----------------------------------------------------
 
-describe('CP-073 P1 — stepped bank FSM state', () => {
+describe('CP-073 P1 � stepped bank FSM state', () => {
   let ev: DoubleBufferMvmEvidence
 
   beforeAll(() => {
@@ -101,9 +101,9 @@ describe('CP-073 P1 — stepped bank FSM state', () => {
   })
 })
 
-// ── P2: input/config hashes ───────────────────────────────────────────────────
+// -- P2: input/config hashes ---------------------------------------------------
 
-describe('CP-073 P2 — input and config hashes', () => {
+describe('CP-073 P2 � input and config hashes', () => {
   it('P2-inputHash-present: each step has a non-empty inputHash', () => {
     const ev = doubleBufferMvm(makeRuns(3), 'wrap', { at: AT })
     for (const s of ev.steps) {
@@ -172,9 +172,9 @@ describe('CP-073 P2 — input and config hashes', () => {
   })
 })
 
-// ── P3: cycle trace ───────────────────────────────────────────────────────────
+// -- P3: cycle trace -----------------------------------------------------------
 
-describe('CP-073 P3 — cycle trace', () => {
+describe('CP-073 P3 � cycle trace', () => {
   it('P3-cycleTrace-present: each step has a cycleTrace array', () => {
     const ev = doubleBufferMvm(makeRuns(3), 'wrap', { at: AT })
     for (const s of ev.steps) {
@@ -228,9 +228,9 @@ describe('CP-073 P3 — cycle trace', () => {
   })
 })
 
-// ── P4: overlap correctness ───────────────────────────────────────────────────
+// -- P4: overlap correctness ---------------------------------------------------
 
-describe('CP-073 P4 — overlap correctness from stepped FSM', () => {
+describe('CP-073 P4 � overlap correctness from stepped FSM', () => {
   it('P4-run0-parallelLoadCycles-zero: run 0 parallelLoadCycles = 0', () => {
     const ev = doubleBufferMvm(makeRuns(3), 'wrap', { at: AT })
     expect(ev.steps[0].parallelLoadCycles).toBe(0)
@@ -277,9 +277,9 @@ describe('CP-073 P4 — overlap correctness from stepped FSM', () => {
   })
 })
 
-// ── P5: V2 RTL runner ─────────────────────────────────────────────────────────
+// -- P5: V2 RTL runner ---------------------------------------------------------
 
-describe('CP-073 P5 — V2 RTL runner shape and guards', () => {
+describe('CP-073 P5 � V2 RTL runner shape and guards', () => {
   let result: ReturnType<typeof runRtlDoubleBufferVectorComparisonV2>
 
   beforeAll(() => {
@@ -348,11 +348,11 @@ describe('CP-073 P5 — V2 RTL runner shape and guards', () => {
   })
 })
 
-// ── P6: HardwareEvidence v2 field ─────────────────────────────────────────────
+// -- P6: HardwareEvidence v2 field ---------------------------------------------
 
-describe('CP-073 P6 — HardwareEvidence v0.39.0 and doubleBufVecRtlV2Evidence', () => {
+describe('CP-073 P6 � HardwareEvidence v0.39.0 and doubleBufVecRtlV2Evidence', () => {
   it('P6-version-is-0.39.0: HARDWARE_HARNESS_VERSION is exactly 0.39.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.39.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
   })
 
   it('P6-hw-evidence-has-v2-field: HardwareEvidence has doubleBufVecRtlV2Evidence', () => {
@@ -406,7 +406,7 @@ describe('CP-073 P6 — HardwareEvidence v0.39.0 and doubleBufVecRtlV2Evidence',
 
   it('P6-hw-evidence-reproduces: hw evidence reproduces at v0.39.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.39.0')
+    expect(e.harnessVersion).toBe('0.40.0')
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)
     expect(r.reasons).toHaveLength(0)
