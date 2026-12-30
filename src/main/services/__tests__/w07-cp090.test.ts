@@ -52,7 +52,7 @@ const noEvidence = () => ({
 
 describe('CP-090 versions', () => {
   it('harness 0.39.0, cycle model cp091-1', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.41.0')
     expect(CSDB_CYCLE_MODEL_VERSION).toBe('cp091-1')
   })
 })

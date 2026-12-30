@@ -100,8 +100,8 @@ function evalWithTrace(opts: {
 // ── C1: version and field presence ───────────────────────────────────────────
 
 describe('CP-092 — version and field presence', () => {
-  it('harness version is 0.40.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
+  it('harness version is 0.41.0', () => {
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.41.0')
   })
 
   it('protocolCoverageGaps is exported from hardware.ts', () => {

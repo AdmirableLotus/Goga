@@ -54,7 +54,7 @@ function perfectTraceLog(plan: CsDbTracePlan, probes: boolean): string {
 describe('CP-089 SW cycle model', () => {
   // CP-090: the model was revised with the RTL fixes (cp091-1).
   it('harness version is 0.39.0 and model version is cp091-1', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.41.0')
     expect(CSDB_CYCLE_MODEL_VERSION).toBe('cp091-1')
   })
 

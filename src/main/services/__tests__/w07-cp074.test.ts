@@ -180,12 +180,12 @@ describe('CP-074 P4 — fingerprint binding for overlapCycles', () => {
 
 describe('CP-074 P5 — version is 0.39.0', () => {
   it('P5-version-is-0.39.0: HARDWARE_HARNESS_VERSION is exactly 0.39.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.41.0')
   })
 
   it('P5-hw-evidence-version: buildHardwareEvidence harnessVersion is 0.39.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.40.0')
+    expect(e.harnessVersion).toBe('0.41.0')
   })
 })
 

@@ -62,7 +62,7 @@ import { encodePreservedNetlist, decodePreservedNetlist, deriveFromNetlist, cros
 export { decodePreservedNetlist, encodePreservedNetlist } from './synthevidence'
 export { protocolCoverageGaps, protocolCounterIssues } from './csdbcycle'
 
-export const HARDWARE_HARNESS_VERSION = '0.40.0'
+export const HARDWARE_HARNESS_VERSION = '0.41.0'
 
 /** CP-086 P4 / CP-088 P2: the authoritative, deep-frozen six-configuration manifest
  *  (alias of HW_REQUIRED_CONFIGS). Reproduction always uses the complete manifest. */

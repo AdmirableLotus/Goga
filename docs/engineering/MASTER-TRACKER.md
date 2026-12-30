@@ -137,3 +137,67 @@ power and area are **not** claimed.
   single-config runners without the exact row/timing gate.
 - The saturate configs never hit a saturating event in a single tile.
 - Pending independent review; not merged.
+
+## W-07 CP-091 — protocol coverage, formal verification, machine-readable synthesis evidence, record-shape hardening, v0.39.0
+
+Branch `feature/w07-goga-mac`, base `f1b0bee`, commit `78f0e39`, harness `0.39.0`.
+
+**Overall: ACCEPTED on this host for the stated scope.**
+
+| Req | Requirement | Implementation | Tests | Evidence |
+|---|---|---|---|---|
+| P1 | Simultaneous weight+activation writes in every manifest plan | `buildCsDbTracePlan` driver | regression Q1 | `simultaneousWrites > 0` for all 6 configs |
+| P1 | DONE-before-output-valid window exercised in 2×3 | `buildCsDbTracePlan` | regression Q2 | `startsHeldInDoneWindow > 0` for 2×3 |
+| P1 | Reset with pending/retained results | `buildCsDbTracePlan` | regression Q3 | `resetsWithPendingOutput > 0`, `resetsWhileRetained > 0` |
+| P1 | Stress GL traces | `runCsDbTraceVerification('gl', CSDB_TRACE_STRESS_CONFIGS)` | regression Q4 | 3/3 stress GL configs passed |
+| P2 | Accumulator/overflow values checked outside a run | `checkCsDbProtocol` idle acc check | regression Q5 | `idleAccChecks > 40` |
+| P2 | Malformed records rejected | `protocolStimulusIssue`, `protocolPostIssue` | regression Q6 | 11 malformed cases rejected |
+| P2 | Coverage minimum counts (not just > 0) | `PROTOCOL_MIN_COVERAGE`, `protocolCoverageGaps` | regression Q7 | All 21 required counters meet minimums |
+| P3 | Record shape hardening | `hwRecordShapeIssue` | regression Q8 | String dims, null records, unknown modes → not PASSED |
+| P3 | Machine-readable netlist + statistics | `analyzeJsonNetlist`, `crossCheckJsonSynthEvidence` | regression Q9 | Port directions, connectivity, cell types derived |
+| P3 | Failed/inconsistent GL overflow blocks acceptance | `evaluateHardwareAcceptance` | regression Q10 | Failed GL overflow → `accepted=false` |
+| P3 | Quick vs release acceptance separated | `HardwareAcceptance.quick`, `.release` | regression Q11 | `quick.accepted=true`, `release.accepted=false` (no formal) |
+| P4 | Formal verification (SymbiYosys, 9 shapes) | `runCsDbFormalVerification`, `buildCsDbFormalSby` | regression Q12; `w07-cp091.test.ts` F1 | 9/9 proved; mutated RTL FAILS |
+| P5 | Full suite, typechecks, build | — | — | 193/193 files, 4321/4321 passed (1 skipped); both `tsc` clean; build exit 0 |
+
+## W-07 CP-092 — protocol coverage enforcement, strict counter validation, independent re-derivation, adversarial regression, v0.40.0
+
+Branch `feature/w07-goga-mac`, base `78f0e39`, commit `5b68a93`, harness `0.40.0`.
+
+**Three confirmed defects at `78f0e39` before any code changes:**
+1. `TraceRunRecord` had no `protocolCoverageGaps` field.
+2. `traceRunInconsistencies` did not re-derive coverage gaps from `protocol.counts`.
+3. `evaluateHardwareAcceptance` did not check coverage gaps in any trace section.
+
+| Req | Requirement | Implementation | Tests | Evidence |
+|---|---|---|---|---|
+| C1 | `protocolCoverageGaps` field on `TraceRunRecord`, populated from run | `runCsDbTraceVerification` populates via `protocolCoverageGaps(v.protocol.counts)` | `w07-cp092.test.ts` C1 (7 tests) | Field present; sufficient counts → `[]` |
+| C2 | `traceRunInconsistencies` rejects stored gaps that don't derive from counts | C2+C7 block in `traceRunInconsistencies` | `w07-cp092.test.ts` C2 (6 tests) | Mismatch → inconsistency |
+| C3 | `evaluateHardwareAcceptance` blocks on coverage gaps in all 4 trace sections | C3 loop over all four sections | `w07-cp092.test.ts` C2 (6 tests) | Non-empty gaps → `accepted=false` |
+| C5 | Live RTL trace has empty `protocolCoverageGaps` | `runCsDbTraceVerification` | `w07-cp092.test.ts` C5 (7 tests, skipped without iverilog) | 4×4 wrap: `[]` |
+| C6 | Strict counter validation (NaN, string, negative, fractional, unsafe) | `protocolCounterIssues` in `csdbprotocol.ts` | `w07-cp092.test.ts` C6 (11 tests) | All 6 bad-counter types rejected |
+| C7 | Independent re-derivation from `protocol.counts` | C2+C7 block in `traceRunInconsistencies` | `w07-cp092.test.ts` C7 (4 tests) | Forged counts caught |
+| C8 | Adversarial regression | `evaluateHardwareAcceptance`, `computeCsDbTraceFingerprint` | `w07-cp092.test.ts` C8 (12 tests) | Forged counters, fabricated gaps, null runs, fingerprint mutation all caught |
+| — | Two pre-existing null-guard bugs fixed | `derive()` and `deriveDesignFindings` null guards | — | No crash on null run records |
+| — | Full suite, typechecks, build | — | — | 193/193 files, 4321/4321 passed (1 skipped); both `tsc` clean; build exit 0 |
+
+## W-07 CP-093 — CP-092 regression evidence, v0.41.0
+
+Branch `feature/w07-goga-mac`, base `5b68a93`, harness `0.41.0`.
+
+**Scope: regression test file only + version bump. No production code changes.**
+
+Historical defects confirmed at `78f0e39` (CP-091) by source inspection:
+- `HARDWARE_HARNESS_VERSION = '0.39.0'` (no `protocolCoverageGaps` field, no coverage gap checks).
+
+| Req | Requirement | Tests | Evidence |
+|---|---|---|---|
+| Req 1 | Identical behavioral cases against CP-091 and CP-092 | `w07-cp092-regression.test.ts` D1–D3 | D1–D3 document CP-091 behavior; CP-092 fixes verified |
+| Req 2 | Genuine simulator evidence as positive control | `w07-cp092-regression.test.ts` Req 2 live (9 tests, skipped without iverilog) | Live 4×4 wrap run passes; tampering changes fingerprint and blocks acceptance |
+| Req 3 | Rejection through `evaluateHardwareAcceptance` and `aggregateHwRuns` | D1–D3, I1–I2 | All rejections verified through the actual acceptance function |
+| Req 4 | `startsHeldInDoneWindow` coverage across standard and stress configs | Req 4 (6 tests + 9 live stress tests) | SW plans for 2×8 and 3×6 exercise the window; live stress RTL runs confirm |
+| Req 5 | Missing coverage fields cause rejection, not merely no-throw | D1, D2, I1 | Insufficient counts → `accepted=false`; missing counter → `accepted=false` |
+| Req 6 | Recomputing fingerprint after tampering does not restore acceptance | I3 (3 tests) + Req 2 live | `fp2 ≠ fp1`; `computeCsDbTraceFingerprint(tampered) = fp2 ≠ fp1` |
+| Req 7 | CP-091 baseline controls recorded honestly | D1 Req 7, D3 Req 7, I1 Req 7 | CP-091 already rejected `protocol.ok=false`; not-passed runs with gaps don't block |
+| Req 8 | No production defects discovered | — | Scope remains test-only |
+| — | Full suite, typechecks, build | — | 194/194 files, 4373/4373 passed (1 skipped); both `tsc` clean; build exit 0 |

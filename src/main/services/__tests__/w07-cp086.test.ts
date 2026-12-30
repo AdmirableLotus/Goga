@@ -31,7 +31,7 @@ import { reproduceHardwareEvidence } from '../maclab/hardware'
 
 describe('CP-086 P9 version', () => {
   it('HARDWARE_HARNESS_VERSION is 0.39.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.40.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.41.0')
   })
 })
 
