@@ -352,7 +352,7 @@ describe('CP-073 P5 — V2 RTL runner shape and guards', () => {
 
 describe('CP-073 P6 — HardwareEvidence v0.39.0 and doubleBufVecRtlV2Evidence', () => {
   it('P6-version-is-0.39.0: HARDWARE_HARNESS_VERSION is exactly 0.39.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.41.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.42.0')
   })
 
   it('P6-hw-evidence-has-v2-field: HardwareEvidence has doubleBufVecRtlV2Evidence', () => {
@@ -406,7 +406,7 @@ describe('CP-073 P6 — HardwareEvidence v0.39.0 and doubleBufVecRtlV2Evidence', (
 
   it('P6-hw-evidence-reproduces: hw evidence reproduces at v0.39.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.41.0')
+    expect(e.harnessVersion).toBe('0.42.0')
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)
     expect(r.reasons).toHaveLength(0)

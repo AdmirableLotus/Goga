@@ -47,7 +47,7 @@ function mutatedRtl(file: string, from: string, to: string): string {
 }
 
 describe('CP-091 — version and configuration', () => {
-  it('harness version is 0.40.0', () => { expect(HARDWARE_HARNESS_VERSION).toBe('0.41.0') })
+  it('harness version is 0.40.0', () => { expect(HARDWARE_HARNESS_VERSION).toBe('0.42.0') })
   it('formal covers the six manifest shapes and the three stress shapes', () => {
     expect(CSDB_FORMAL_CONFIGS.map(c => `${c.rows}x${c.cols}x${c.mode}`).sort()).toEqual([
       '2x3xsaturate', '2x3xwrap', '2x8xsaturate', '2x8xwrap', '3x2xsaturate', '3x2xwrap', '3x6xwrap', '4x4xsaturate', '4x4xwrap',

@@ -653,6 +653,6 @@ describe.skipIf(!SIM)('CP-092 regression Req 4 live — stress RTL runs exercise
 
 describe('CP-093 — version', () => {
   it('harness version is 0.41.0', () => {
-    expect(H.HARDWARE_HARNESS_VERSION).toBe('0.41.0')
+    expect(H.HARDWARE_HARNESS_VERSION).toBe('0.42.0')
   })
 })

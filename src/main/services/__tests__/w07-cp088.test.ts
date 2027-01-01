@@ -51,7 +51,7 @@ const AT = '2026-12-23T00:00:00.000Z'
 // ── version ─────────────────────────────────────────────────────────────────────
 
 describe('CP-088 version', () => {
-  it('HARDWARE_HARNESS_VERSION is 0.39.0', () => { expect(HARDWARE_HARNESS_VERSION).toBe('0.41.0') })
+  it('HARDWARE_HARNESS_VERSION is 0.39.0', () => { expect(HARDWARE_HARNESS_VERSION).toBe('0.42.0') })
 })
 
 // ── P2: manifest ────────────────────────────────────────────────────────────────

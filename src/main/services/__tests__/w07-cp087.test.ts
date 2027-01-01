@@ -24,7 +24,7 @@ import {
 
 describe('CP-087 P9 version', () => {
   it('HARDWARE_HARNESS_VERSION is 0.39.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.41.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.42.0')
   })
 })
 

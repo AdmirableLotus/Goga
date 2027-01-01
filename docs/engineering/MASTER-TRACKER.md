@@ -201,3 +201,31 @@ Historical defects confirmed at `78f0e39` (CP-091) by source inspection:
 | Req 7 | CP-091 baseline controls recorded honestly | D1 Req 7, D3 Req 7, I1 Req 7 | CP-091 already rejected `protocol.ok=false`; not-passed runs with gaps don't block |
 | Req 8 | No production defects discovered | — | Scope remains test-only |
 | — | Full suite, typechecks, build | — | 194/194 files, 4373/4373 passed (1 skipped); both `tsc` clean; build exit 0 |
+
+## W-07 CP-094 — CP-093 regression evidence, v0.42.0
+
+Branch `feature/w07-goga-mac`, base `d8fb9c9`, harness `0.42.0`.
+
+**Scope: regression test file only + version bump. No production code changes.**
+
+CP-093 was test-only (no production defects). This file documents that the regression
+infrastructure introduced by CP-093 remains sound and every behavioral guarantee it
+documented still holds.
+
+Historical state at d8fb9c9 (CP-093):
+- `HARDWARE_HARNESS_VERSION = '0.41.0'`
+- `w07-cp092-regression.test.ts` added (52 tests documenting D1–D3 at 78f0e39)
+- No production symbols added or removed.
+
+| Req | Requirement | Tests | Evidence |
+|---|---|---|---|
+| Req 1 | CP-093 regression infrastructure APIs still present | `w07-cp093-regression.test.ts` Req 1 (11 tests) | All APIs present; version = 0.42.0 |
+| Req 2 | D1–D3 behavioral guarantees still hold | Req 2 D1–D3 (19 tests) | D1: gaps block all 4 sections; D2: re-derivation catches forged gaps; D3: all 4 sections checked |
+| Req 3 | I1–I3 defense-in-depth guarantees still hold | Req 3 I1–I3 (8 tests) | NaN/string/negative counters blocked; stress INCONSISTENT; fingerprint binding confirmed |
+| Req 4 | startsHeldInDoneWindow coverage enforcement still holds | Req 4 (5 tests) | 2×8 and 3×6 require it; 4×4 does not; missing count → INCONSISTENT |
+| Req 5 | Fingerprint binding of protocolCoverageGaps still holds | Req 5 (3 tests) | Empty vs non-empty → different fp; deterministic; missing field → no crash |
+| Req 6 | Live RTL positive control | Req 6 (7 tests, skipped without iverilog) | 4×4 wrap passes; 2×8 and 3×6 stress runs have startsHeldInDoneWindow > 0 |
+| Req 7 | CP-093 baseline controls recorded honestly | Req 1 + D2 Req 7 + D3 Req 7 | Test-only scope confirmed; C3 stored-field limitation documented |
+| Req 8 | No production defects discovered | — | Scope remains test-only |
+
+| — | Full suite, typechecks, build | — | 195/195 files, 4422/4422 passed (1 skipped); both `tsc` clean; build exit 0 |

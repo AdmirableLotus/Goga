@@ -346,12 +346,12 @@ describe('CP-072 P4 — HardwareEvidence integration', () => {
 
 describe('CP-072 P5 — reproduce and version', () => {
   it('P5-version-is-0.39.0: HARDWARE_HARNESS_VERSION is exactly 0.39.0', () => {
-    expect(HARDWARE_HARNESS_VERSION).toBe('0.41.0')
+    expect(HARDWARE_HARNESS_VERSION).toBe('0.42.0')
   })
 
   it('P5-hw-evidence-reproduces: hw evidence reproduces at v0.39.0', () => {
     const e = buildHardwareEvidence(FAST)
-    expect(e.harnessVersion).toBe('0.41.0')
+    expect(e.harnessVersion).toBe('0.42.0')
     const r = reproduceHardwareEvidence(e)
     expect(r.reproducible).toBe(true)
     expect(r.reasons).toHaveLength(0)
