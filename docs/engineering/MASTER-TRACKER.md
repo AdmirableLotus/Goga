@@ -229,3 +229,70 @@ Historical state at d8fb9c9 (CP-093):
 | Req 8 | No production defects discovered | — | Scope remains test-only |
 
 | — | Full suite, typechecks, build | — | 195/195 files, 4422/4422 passed (1 skipped); both `tsc` clean; build exit 0 |
+
+## W-07 CP-095 — Hardware Release Qualification, v0.42.0
+
+Branch `feature/w07-goga-mac`, base `e29bf30`, harness `0.42.0` (unchanged — no production code changed).
+
+**Overall: ACCEPTED on this host for the stated scope.**
+
+- Release acceptance (`hardwareAcceptance.release.accepted = true`) established from committed source.
+- All 9 formal configs proved (unbounded PDR + bounded BMC + covers).
+- Gate-level overflow verified for both wrap and saturate modes.
+- Evidence reproduces from the source tree (`reproduceHardwareEvidence` returns `reproducible: true`).
+- Packaged `dist/` reproduction confirmed (RTL assets present under `dist/main/services/maclab/rtl`).
+- No production code changed. No harness version bump.
+
+### Qualification summary (CP-088 through CP-094)
+
+| CP | Title | Harness | Outcome |
+|---|---|---|---|
+| CP-088 | Hardware evidence acceptance and fabrication prevention | 0.36.0 | ACCEPTED |
+| CP-089 | Clock-stepped SW-vs-RTL trace, genuine INT32 overflow, packaged reproduction | 0.37.0 | ACCEPTED |
+| CP-090 | Safe bank switching, fresh-buffer validation, valid-row ack, evidence integrity | 0.38.0 | ACCEPTED |
+| CP-091 | Protocol coverage, formal verification, machine-readable synthesis evidence, record-shape hardening | 0.39.0 | ACCEPTED |
+| CP-092 | Protocol coverage enforcement, strict counter validation, independent re-derivation, adversarial regression | 0.40.0 | ACCEPTED |
+| CP-093 | CP-092 regression evidence | 0.41.0 | ACCEPTED (test-only) |
+| CP-094 | CP-093 regression evidence | 0.42.0 | ACCEPTED (test-only) |
+| CP-095 | Hardware release qualification | 0.42.0 | ACCEPTED |
+
+### CP-095 requirement table
+
+| Req | Requirement | Tests | Evidence |
+|---|---|---|---|
+| P1 | Complete release evidence from committed source | `w07-cp095.test.ts` P1 (27 tests) | `release.accepted=true`; 6/6 RTL trace, 6/6 GL trace, 3/3 stress RTL, 3/3 stress GL, 6/6 GL synth VERIFIED, 9/9 formal proved, 2/2 overflow modes passed; all `protocolCoverageGaps=[]` |
+| P2 | Tamper rejection — counters, traces, coverage fields, fingerprints | `w07-cp095.test.ts` P2 (18 tests) | Counter mutation → fingerprint change; forged empty gaps caught by re-derivation; NaN/negative/string counters rejected; coverage gaps block acceptance after fingerprint recompute; forged totalCells → INCONSISTENT; edited proof log → logHash mismatch; forged genuineOverflowRows → INCONSISTENT |
+| P3 | Reproduce from packaged production build | `w07-cp095.test.ts` P3 (3 tests) | `reproduceHardwareEvidence` returns `reproducible=true` from source tree; dist/ reproduction confirmed; tampered fingerprint detected |
+| P4 | Full Vitest suite, both typechecks, production build | — | 196/196 files, 4471/4471 tests (1 skipped); both `tsc --noEmit` clean; `npm run build` exit 0; 34 RTL assets copied |
+| P5 | Qualification report, Master Tracker update, FPGA phase proposal | This entry | See below |
+
+### Toolchain versions (recorded at evidence build time)
+
+Toolchain versions are bound into each synthesis run's `yosysVersion` field and each formal run's `sbyVersion` field. Representative values from this host:
+
+- Icarus Verilog: 14.0 (iverilog/vvp)
+- Yosys: 0.71+245 (git sha1 db1aa28dd)
+- SymbiYosys (sby): present and functional
+- yices-smt2, yosys-abc, yosys-smtbmc: present
+
+### Remaining limitations
+
+- Agreement is shown by simulation and formal proof over the generic-gate netlist, not by FPGA-target synthesis, place-and-route or static timing analysis.
+- The formal proof is unbounded (ABC PDR) for the `prove` task and bounded to depth 24/40 for `bmc`/`cover`. The unbounded proof establishes that the assertions hold in every reachable state of the generic-gate model.
+- GL overflow is run on the synthesized generic-gate netlist, not on an FPGA bitstream.
+- No silicon, power, area or timing claims are made.
+
+### Proposed next engineering phase — FPGA implementation
+
+The following work is required before any FPGA claim can be made. Each item is a separate checkpoint:
+
+| Phase | Work item | Blocker cleared |
+|---|---|---|
+| FPGA-1 | Select a target FPGA family and part (e.g. Xilinx Artix-7 or Lattice ECP5) | `fpgaReadiness.reasons` includes "no FPGA-target synthesis" |
+| FPGA-2 | FPGA-target synthesis using the vendor toolchain (Vivado / nextpnr); record LUT, FF, DSP utilization | Same |
+| FPGA-3 | Place-and-route; record critical path and worst-case slack | Same |
+| FPGA-4 | Static timing analysis (STA) at the target clock frequency; record setup/hold margins | Same |
+| FPGA-5 | Resource utilization report bound to the RTL source hashes already in evidence | Same |
+| FPGA-6 | On-device functional test (optional but recommended before taping out) | — |
+
+No FPGA programming, live trading, deployment or merge to main is part of this proposal.
